@@ -1,0 +1,1365 @@
+//! 公开站点渲染：路由解析、模板上下文、缓存键、Feed/Sitemap/Robots/Healthz。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use pagella_core::models::{Comment, Content, Meta, SearchHit, User};
+use pagella_core::repo;
+use pagella_core::util::{fmt_rfc3339, fmt_rss, ip_prefix, now, tz_parse};
+use pagella_core::version::{APP_VERSION, RENDERER_VERSION};
+use pagella_theme::ThemeRuntime;
+
+use crate::cache::CachedResponse;
+use crate::http_util::csp_with_nonce;
+use crate::AppState;
+
+pub const CC_PAGE: &str = "public, max-age=0, must-revalidate";
+pub const CC_FEED: &str = "public, max-age=300";
+
+/// 公开路由（解析后的形态）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    Home { page: u32 },
+    PostById { id: i64, slug: Option<String> },
+    BySlug { slug: String },
+    Category { slug: String, page: u32 },
+    Tag { slug: String, page: u32 },
+    Archives { page: u32 },
+    Year { year: i32, page: u32 },
+    Month { year: i32, month: u32, page: u32 },
+    Search { q: String, page: u32 },
+    NotFound,
+}
+
+fn parse_page_no(s: &str) -> Option<u32> {
+    let n: u32 = s.parse().ok()?;
+    if n == 0 || n > 100_000 {
+        return None;
+    }
+    Some(n)
+}
+
+impl Route {
+    /// 把路径解析成路由；`/search` 的 q 由调用方另行注入。
+    pub fn parse_path(path: &str) -> Option<Route> {
+        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let r = match segs.as_slice() {
+            [] => Route::Home { page: 1 },
+            ["feed"] | ["feed", "atom"] | ["sitemap.xml"] | ["robots.txt"] | ["healthz"] => return None,
+            ["page", n] => Route::Home {
+                page: parse_page_no(n)?,
+            },
+            ["search"] => Route::Search {
+                q: String::new(),
+                page: 1,
+            },
+            ["category", slug] => Route::Category {
+                slug: (*slug).to_string(),
+                page: 1,
+            },
+            ["category", slug, "page", n] => Route::Category {
+                slug: (*slug).to_string(),
+                page: parse_page_no(n)?,
+            },
+            ["tag", slug] => Route::Tag {
+                slug: (*slug).to_string(),
+                page: 1,
+            },
+            ["tag", slug, "page", n] => Route::Tag {
+                slug: (*slug).to_string(),
+                page: parse_page_no(n)?,
+            },
+            ["archives"] => Route::Archives { page: 1 },
+            ["archives", "page", n] => Route::Archives {
+                page: parse_page_no(n)?,
+            },
+            ["archives", a] => {
+                if let Some(y) = parse_year(a) {
+                    Route::Year { year: y, page: 1 }
+                } else {
+                    Route::PostById {
+                        id: a.parse::<i64>().ok()?,
+                        slug: None,
+                    }
+                }
+            }
+            ["archives", a, "page", n] => Route::Year {
+                year: parse_year(a)?,
+                page: parse_page_no(n)?,
+            },
+            ["archives", a, b] => {
+                if let (Some(y), Some(m)) = (parse_year(a), b.parse::<u32>().ok()) {
+                    if (1..=12).contains(&m) {
+                        Route::Month {
+                            year: y,
+                            month: m,
+                            page: 1,
+                        }
+                    } else {
+                        return Some(Route::NotFound);
+                    }
+                } else {
+                    Route::PostById {
+                        id: a.parse::<i64>().ok()?,
+                        slug: Some((*b).to_string()),
+                    }
+                }
+            }
+            ["archives", a, b, "page", n] => {
+                let y = parse_year(a)?;
+                let m: u32 = b.parse().ok()?;
+                if !(1..=12).contains(&m) {
+                    return Some(Route::NotFound);
+                }
+                Route::Month {
+                    year: y,
+                    month: m,
+                    page: parse_page_no(n)?,
+                }
+            }
+            [slug] => {
+                if slug.contains('.') {
+                    Route::NotFound
+                } else {
+                    Route::BySlug {
+                        slug: (*slug).to_string(),
+                    }
+                }
+            }
+            _ => Route::NotFound,
+        };
+        Some(r)
+    }
+
+    /// 规范路径（缓存键与静态落盘路径共用，不含 query）。
+    pub fn canonical_path(&self) -> String {
+        match self {
+            Route::Home { page } => page_url("/", *page),
+            Route::PostById { id, slug } => match slug {
+                Some(s) => format!("/archives/{id}/{s}/"),
+                None => format!("/archives/{id}/"),
+            },
+            Route::BySlug { slug } => format!("/{slug}/"),
+            Route::Category { slug, page } => page_url(&format!("/category/{slug}/"), *page),
+            Route::Tag { slug, page } => page_url(&format!("/tag/{slug}/"), *page),
+            Route::Archives { page } => page_url("/archives/", *page),
+            Route::Year { year, page } => page_url(&format!("/archives/{year}/"), *page),
+            Route::Month { year, month, page } => {
+                page_url(&format!("/archives/{year}/{month:02}/"), *page)
+            }
+            Route::Search { .. } => "/search".to_string(),
+            Route::NotFound => "/__404".to_string(),
+        }
+    }
+
+    /// Tier 0 落盘集合：文章页 / 独立页面 / `/` / 分类 / 标签 / 归档第 1 页。
+    pub fn is_static_eligible(&self) -> bool {
+        match self {
+            Route::Home { page } => *page <= 1,
+            Route::PostById { .. } | Route::BySlug { .. } => true,
+            Route::Category { page, .. } | Route::Tag { page, .. } => *page <= 1,
+            Route::Archives { page } | Route::Year { page, .. } | Route::Month { page, .. } => {
+                *page <= 1
+            }
+            Route::Search { .. } | Route::NotFound => false,
+        }
+    }
+
+    /// 是否进 moka 缓存（search 为 no-store，不进）。
+    pub fn is_cacheable(&self) -> bool {
+        !matches!(self, Route::Search { .. } | Route::NotFound)
+    }
+}
+
+fn parse_year(s: &str) -> Option<i32> {
+    if s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()) {
+        let y: i32 = s.parse().ok()?;
+        if (1970..=2999).contains(&y) {
+            return Some(y);
+        }
+    }
+    None
+}
+
+fn page_url(base: &str, page: u32) -> String {
+    if page <= 1 {
+        base.to_string()
+    } else {
+        format!("{}page/{page}/", base)
+    }
+}
+
+/// 渲染上下文（非缓存部分）。
+pub struct RenderCtx {
+    pub nonce: String,
+    pub csrf_token: String,
+    pub tz: String,
+    pub user: Option<User>,
+    pub count_view: bool,
+}
+
+impl RenderCtx {
+    pub fn anonymous(nonce: &str, csrf_token: &str, tz: &str) -> Self {
+        RenderCtx {
+            nonce: nonce.to_string(),
+            csrf_token: csrf_token.to_string(),
+            tz: tz.to_string(),
+            user: None,
+            count_view: true,
+        }
+    }
+
+    pub fn for_static(_url_path: &str, tz: &str) -> Self {
+        RenderCtx {
+            nonce: "static".to_string(),
+            csrf_token: String::new(),
+            tz: tz.to_string(),
+            user: None,
+            count_view: false,
+        }
+    }
+}
+
+/// 文章/页面永久链接。
+pub fn permalink(c: &Content, site: &crate::SiteOptions) -> String {
+    if c.r#type == "page" {
+        return format!("/{}/", c.slug.trim_matches('/'));
+    }
+    match site.get_or("permalink_pattern", "/{slug}/").as_str() {
+        "/archives/{id}/" => format!("/archives/{}/", c.id),
+        "/archives/{id}/{slug}/" => format!("/archives/{}/{}/", c.id, c.slug),
+        _ => format!("/{}/", c.slug.trim_matches('/')),
+    }
+}
+
+fn meta_url(m: &Meta) -> String {
+    if m.r#type == "category" {
+        format!("/category/{}/", m.slug)
+    } else {
+        format!("/tag/{}/", m.slug)
+    }
+}
+
+fn meta_json(m: &Meta) -> Value {
+    json!({
+        "id": m.id,
+        "name": m.name,
+        "slug": m.slug,
+        "type": m.r#type,
+        "description": m.description,
+        "url": meta_url(m),
+    })
+}
+
+/// 卡片（列表项）。除规范字段外，同时提供 WordPress / Typecho 常见字段别名
+/// （`ID`/`cid`/`post_title`/`post_name`/`permalink`/`post_date`/`comment_count`/`commentsNum`/`categories`/`tags`），
+/// 便于移植主题时少改字段名。
+fn card(c: &Content, metas: &[Meta], site: &crate::SiteOptions) -> Value {
+    let url = permalink(c, site);
+    let cats: Vec<Value> = metas
+        .iter()
+        .filter(|m| m.r#type == "category")
+        .map(meta_json)
+        .collect();
+    let tags: Vec<Value> = metas
+        .iter()
+        .filter(|m| m.r#type == "tag")
+        .map(meta_json)
+        .collect();
+    json!({
+        "id": c.id,
+        "ID": c.id,
+        "cid": c.id,
+        "type": c.r#type,
+        "title": c.title,
+        "post_title": c.title,
+        "slug": c.slug,
+        "post_name": c.slug,
+        "url": url,
+        "permalink": url,
+        "created_at": c.created_at,
+        "post_date": c.created_at,
+        "modified_at": c.modified_at,
+        "excerpt": c.excerpt,
+        "post_excerpt": c.excerpt,
+        "comments_num": c.comments_num,
+        "comment_count": c.comments_num,
+        "commentsNum": c.comments_num,
+        "views": c.views,
+        "allow_comment": c.allow_comment != 0,
+        "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
+        "categories": cats,
+        "tags": tags,
+    })
+}
+
+fn pagination(page: u32, per_page: i64, total: i64, base: &str, query_suffix: &str) -> Value {
+    let per = per_page.max(1);
+    let total_pages = ((total + per - 1) / per).max(1) as u32;
+    let url_for = |p: u32| -> String {
+        let mut u = if p <= 1 {
+            base.to_string()
+        } else {
+            format!("{}page/{p}/", base)
+        };
+        if !query_suffix.is_empty() {
+            u.push('?');
+            u.push_str(query_suffix);
+        }
+        u
+    };
+    let mut items: Vec<Value> = Vec::new();
+    let start = page.saturating_sub(2).max(1);
+    let end = (start + 4).min(total_pages);
+    for p in start..=end {
+        items.push(json!({"n": p, "url": url_for(p), "current": p == page}));
+    }
+    json!({
+        "page": page,
+        "total_pages": total_pages,
+        "total": total,
+        "base": base,
+        "prev_url": if page > 1 { Some(url_for(page - 1)) } else { None::<String> },
+        "next_url": if page < total_pages { Some(url_for(page + 1)) } else { None::<String> },
+        "items": items,
+    })
+}
+
+/// 取名字首字（英文首字母大写），空串落回 fallback；用于纸墨印章。
+fn initial_of(s: &str, fallback: &str) -> String {
+    match s.trim().chars().next() {
+        Some(ch) => ch.to_uppercase().collect(),
+        None => fallback.to_string(),
+    }
+}
+
+fn site_json(site: &crate::SiteOptions) -> Value {
+    let name = site.get_or("site_name", "Pagella");
+    let desc = site.get_or("site_description", "");
+    let url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let locale = site.get_or("locale", "zh-CN");
+    json!({
+        "name": name,
+        "title": name,
+        "initial": initial_of(&name, "纸"),
+        "description": desc,
+        "tagline": desc,
+        "keywords": site.get_or("site_keywords", ""),
+        "url": url,
+        "home_url": format!("{url}/"),
+        "locale": locale.clone(),
+        "language": locale,
+        "charset": "UTF-8",
+        "theme": site.theme(),
+        "rss_items": site.int("rss_items", 20),
+    })
+}
+
+/// 插件 `filter.head` / `filter.footer` 返回值 → 注入 HTML。
+/// 约定返回 `{"html": "..."}`；也兼容直接返回 HTML 字符串。未挂钩子（原样返回）时为空串。
+fn plugin_inject(out: &str, input: &str) -> String {
+    if out == input || out.is_empty() {
+        return String::new();
+    }
+    match serde_json::from_str::<Value>(out) {
+        Ok(Value::Object(map)) => map
+            .get("html")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        Ok(Value::String(s)) => s,
+        _ => out.to_string(),
+    }
+}
+
+/// 给 `page` 补上 canonical/description 与 WordPress 风格条件标签（is_home/is_post/…）。
+fn enrich_page(mut page: Value, site_url: &str, site_desc: &str) -> Value {
+    if let Some(obj) = page.as_object_mut() {
+        let kind = obj
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let base_url = obj
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/")
+            .to_string();
+        obj.insert("canonical".into(), json!(format!("{site_url}{base_url}")));
+        obj.insert("description".into(), json!(site_desc));
+        obj.insert("is_home".into(), json!(kind == "home"));
+        obj.insert("is_post".into(), json!(kind == "post"));
+        obj.insert("is_page".into(), json!(kind == "page"));
+        obj.insert("is_category".into(), json!(kind == "category"));
+        obj.insert("is_tag".into(), json!(kind == "tag"));
+        obj.insert("is_search".into(), json!(kind == "search"));
+        obj.insert(
+            "is_archive".into(),
+            json!(matches!(kind.as_str(), "archives" | "year" | "month" | "category" | "tag")),
+        );
+        obj.insert("is_404".into(), json!(kind == "404"));
+    }
+    page
+}
+
+fn flatten_comments(mut list: Vec<Comment>, content_author_id: i64) -> Vec<Value> {
+    // 计算深度（按 parent 链；防御环）
+    let parents: HashMap<i64, i64> = list.iter().map(|c| (c.id, c.parent_id)).collect();
+    list.sort_by_key(|c| (c.created_at, c.id));
+    let mut out = Vec::with_capacity(list.len());
+    for c in &list {
+        let mut depth = 0u32;
+        let mut cur = c.parent_id;
+        while cur != 0 && depth < 8 {
+            depth += 1;
+            match parents.get(&cur) {
+                Some(p) => cur = *p,
+                None => break,
+            }
+        }
+        let is_author = c.author_id != 0 && content_author_id != 0 && c.author_id == content_author_id;
+        out.push(json!({
+            "id": c.id,
+            "parent": c.parent_id,
+            "depth": depth,
+            "author": c.author,
+            "initial": initial_of(&c.author, "客"),
+            "url": c.url,
+            "text": c.text,
+            "created_at": c.created_at,
+            "is_author": is_author,
+        }));
+    }
+    out
+}
+
+/// 渲染一个公开路由（命中缓存则直接返回）。
+pub async fn render_route(
+    st: &Arc<AppState>,
+    route: &Route,
+    rc: &RenderCtx,
+    allow_cache: bool,
+) -> Result<(CachedResponse, &'static str)> {
+    let site = st.site_opts();
+    if allow_cache && route.is_cacheable() && st.cfg.cache.html_cache {
+        let theme = site.theme();
+        let key = format!(
+            "p:{}:{}:{}:{}:-",
+            site.epoch(),
+            RENDERER_VERSION,
+            theme,
+            route.canonical_path()
+        );
+        let st2 = st.clone();
+        let route2 = route.clone();
+        let rc2 = RenderCtx {
+            nonce: rc.nonce.clone(),
+            csrf_token: rc.csrf_token.clone(),
+            tz: rc.tz.clone(),
+            user: rc.user.clone(),
+            count_view: rc.count_view,
+        };
+        let (res, hit) = st
+            .cache
+            .get_or_try(&key, || async move {
+                let st3 = st2.clone();
+                render_uncached(&st3, &route2, &rc2)
+                    .await
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
+        if hit {
+            st.stats
+                .cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            st.stats
+                .cache_misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let status = if hit { "hit" } else { "miss" };
+        return Ok(((*res).clone(), status));
+    }
+    let c = render_uncached(st, route, rc).await?;
+    Ok((c, "bypass"))
+}
+
+async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> Result<CachedResponse> {
+    let site = st.site_opts();
+    let rt = st.themes.runtime();
+    let tz = tz_parse(&rc.tz).unwrap_or(chrono_tz::UTC);
+    let tz_name = rc.tz.clone();
+    let csp = csp_with_nonce(&rc.nonce);
+    st.stats
+        .render_count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let per_page = site.int("posts_per_page", 10).max(1);
+
+    // 插件注入点：filter.head / filter.footer（每次未命中渲染求值一次）。
+    let route_kind = match route {
+        Route::Home { .. } => "home",
+        Route::PostById { .. } | Route::BySlug { .. } => "post",
+        Route::Category { .. } => "category",
+        Route::Tag { .. } => "tag",
+        Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
+        Route::Search { .. } => "search",
+        Route::NotFound => "404",
+    };
+    let head_in = json!({"page_type": route_kind, "url": route.canonical_path()}).to_string();
+    let head_out = st.plugins.run_filter("filter.head", &st.db, &head_in).await;
+    let plugin_head = plugin_inject(&head_out, &head_in);
+    let foot_in = "{}";
+    let foot_out = st.plugins.run_filter("filter.footer", &st.db, foot_in).await;
+    let plugin_footer = plugin_inject(&foot_out, foot_in);
+
+    // 主题小工具数据（侧栏可直接遍历，避免移植主题时另查库）。
+    let recent = repo::list_published(&st.db, "post", 5, 0).await.unwrap_or_default();
+    let widgets = json!({
+        "recent_posts": recent.iter().map(|p| json!({
+            "id": p.id, "title": p.title, "url": permalink(p, &site),
+            "created_at": p.created_at, "excerpt": p.excerpt,
+        })).collect::<Vec<_>>(),
+        "categories": repo::meta_list(&st.db, "category").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
+        "tags": repo::meta_list(&st.db, "tag").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
+    });
+    let user_ctx = match &rc.user {
+        Some(u) => json!({
+            "logged_in": true, "id": u.id, "name": u.name, "screen_name": u.screen_name,
+            "mail": u.mail, "role": u.role, "is_admin": u.role == "admin",
+        }),
+        None => json!({"logged_in": false, "id": 0, "name": "", "role": "", "is_admin": false}),
+    };
+    let site_url_trim = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let site_desc = site.get_or("site_description", "");
+
+    let base_ctx = |page: Value, extra: Value| -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("site".into(), site_json(&site));
+        m.insert("page".into(), enrich_page(page, &site_url_trim, &site_desc));
+        m.insert("timezone".into(), json!(tz_name));
+        m.insert("csp_nonce".into(), json!(rc.nonce));
+        m.insert("csrf_token".into(), json!(rc.csrf_token));
+        m.insert("theme_settings".into(), json!(rt.settings));
+        m.insert("current_year".into(), json!(pagella_core::util::fmt_local(now(), tz, "%Y")));
+        m.insert("now_ts".into(), json!(now()));
+        m.insert("archive_groups".into(), json!([]));
+        m.insert("widgets".into(), widgets.clone());
+        m.insert("user".into(), user_ctx.clone());
+        m.insert("plugin_head".into(), json!(plugin_head));
+        m.insert("plugin_footer".into(), json!(plugin_footer));
+        if let Some(obj) = extra.as_object() {
+            for (k, v) in obj {
+                m.insert(k.clone(), v.clone());
+            }
+        }
+        Value::Object(m)
+    };
+
+    match route {
+        Route::Home { page } => {
+            let page_no = (*page).max(1);
+            let total = repo::count_published(&st.db, "post").await?;
+            let offset = (page_no as i64 - 1) * per_page;
+            let posts = repo::list_published(&st.db, "post", per_page, offset).await?;
+            let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+            let rels = repo::rels_for_contents(&st.db, &ids).await?;
+            let cards: Vec<Value> = posts
+                .iter()
+                .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
+                .collect();
+            let ctx = base_ctx(
+                json!({"kind": "home", "title": site.get_or("site_name", "Pagella"), "page_no": page_no, "base_url": "/"}),
+                json!({
+                    "posts": cards,
+                    "pagination": pagination(page_no, per_page, total, "/", ""),
+                    "metas": [],
+                    "query": "",
+                }),
+            );
+            let html = rt.render("index.html", &ctx)?;
+            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), st.cfg.cache.static_br);
+            maybe_persist(st, route, rc, &c);
+            Ok(c)
+        }
+        Route::BySlug { slug } => {
+            // 先找文章，再找独立页面（同 slug 不同 type 各自唯一）
+            let found = match repo::content_by_slug(&st.db, "post", slug).await? {
+                Some(c) if c.status == "publish" => Some(c),
+                _ => match repo::content_by_slug(&st.db, "page", slug).await? {
+                    Some(c) if c.status == "publish" => Some(c),
+                    _ => None,
+                },
+            };
+            match found {
+                Some(c) => render_content(st, &c, route, rc, &site, &rt, tz, &csp, &base_ctx).await,
+                None => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
+            }
+        }
+        Route::PostById { id, slug } => {
+            let found = match repo::content_by_id(&st.db, *id).await? {
+                Some(c) if c.status == "publish" => c,
+                _ => return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
+            };
+            if let Some(s) = slug {
+                if s != &found.slug {
+                    return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+                }
+            }
+            render_content(st, &found, route, rc, &site, &rt, tz, &csp, &base_ctx).await
+        }
+        Route::Category { slug, page } | Route::Tag { slug, page } => {
+            let (mtype, kind) = match route {
+                Route::Category { .. } => ("category", "category"),
+                _ => ("tag", "tag"),
+            };
+            let page_no = (*page).max(1);
+            let Some(meta) = repo::meta_by_slug(&st.db, mtype, slug).await? else {
+                return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+            };
+            let total = repo::count_by_meta(&st.db, meta.id).await?;
+            let offset = (page_no as i64 - 1) * per_page;
+            let posts = repo::list_by_meta(&st.db, meta.id, per_page, offset).await?;
+            let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+            let rels = repo::rels_for_contents(&st.db, &ids).await?;
+            let cards: Vec<Value> = posts
+                .iter()
+                .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
+                .collect();
+            let base = format!("/{mtype}/{}/", meta.slug);
+            let ctx = base_ctx(
+                json!({
+                    "kind": kind,
+                    "title": meta.name,
+                    "page_no": page_no,
+                    "base_url": base,
+                    "meta": meta_json(&meta),
+                }),
+                json!({
+                    "posts": cards,
+                    "pagination": pagination(page_no, per_page, total, &base, ""),
+                    "metas": [meta_json(&meta)],
+                    "query": "",
+                }),
+            );
+            let html = rt.render("index.html", &ctx)?;
+            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), st.cfg.cache.static_br);
+            maybe_persist(st, route, rc, &c);
+            Ok(c)
+        }
+        Route::Archives { page } => render_listing(
+            st,
+            route,
+            rc,
+            &site,
+            &rt,
+            tz,
+            &csp,
+            &base_ctx,
+            "archives",
+            "归档",
+            "/archives/",
+            None,
+            (*page).max(1),
+            per_page,
+        )
+        .await,
+        Route::Year { year, page } => {
+            let Some((start, end)) = pagella_core::util::year_bounds(*year, tz) else {
+                return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+            };
+            let base = format!("/archives/{year}/");
+            render_listing(
+                st,
+                route,
+                rc,
+                &site,
+                &rt,
+                tz,
+                &csp,
+                &base_ctx,
+                "year",
+                &format!("{year} 年归档"),
+                &base,
+                Some((start, end)),
+                (*page).max(1),
+                per_page,
+            )
+            .await
+        }
+        Route::Month { year, month, page } => {
+            let Some((start, end)) = pagella_core::util::month_bounds(*year, *month, tz) else {
+                return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+            };
+            let base = format!("/archives/{year}/{month:02}/");
+            render_listing(
+                st,
+                route,
+                rc,
+                &site,
+                &rt,
+                tz,
+                &csp,
+                &base_ctx,
+                "month",
+                &format!("{year} 年 {month} 月归档"),
+                &base,
+                Some((start, end)),
+                (*page).max(1),
+                per_page,
+            )
+            .await
+        }
+        Route::Search { q, page } => {
+            let page_no = (*page).max(1);
+            let min_len = site.int("search_min_len", 2).max(1) as usize;
+            let q_trim = q.trim().to_string();
+            let mut posts: Vec<Value> = Vec::new();
+            let mut total = 0i64;
+            let mut too_short = false;
+            if !q_trim.is_empty() {
+                if q_trim.chars().count() < min_len {
+                    too_short = true;
+                } else {
+                    let offset = (page_no as i64 - 1) * per_page;
+                    let (hits, cnt) = repo::search(&st.db, &q_trim, per_page, offset).await?;
+                    total = cnt;
+                    for h in &hits {
+                        posts.push(search_card(h, &site));
+                    }
+                }
+            }
+            let qs = crate::http_util::encode_query(&[("q", &q_trim)]);
+            let ctx = base_ctx(
+                json!({
+                    "kind": "search",
+                    "title": format!("搜索：{q_trim}"),
+                    "page_no": page_no,
+                    "base_url": "/search",
+                }),
+                json!({
+                    "posts": posts,
+                    "pagination": pagination_search(page_no, per_page, total, &q_trim),
+                    "metas": [],
+                    "query": q_trim,
+                    "result_total": total,
+                    "too_short": too_short,
+                    "min_len": min_len,
+                    "search_qs": qs,
+                }),
+            );
+            let html = rt.render("index.html", &ctx)?;
+            // no-store：不进 moka、不落盘
+            Ok(CachedResponse::html(200, html, "no-store", Some(&csp), false))
+        }
+        Route::NotFound => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
+    }
+}
+
+fn pagination_search(page: u32, per_page: i64, total: i64, q: &str) -> Value {
+    let per = per_page.max(1);
+    let total_pages = ((total + per - 1) / per).max(1) as u32;
+    let url_for = |p: u32| -> String {
+        let qs = crate::http_util::encode_query(&[("q", q), ("page", &p.to_string())]);
+        format!("/search?{qs}")
+    };
+    let mut items: Vec<Value> = Vec::new();
+    let start = page.saturating_sub(2).max(1);
+    let end = (start + 4).min(total_pages);
+    for p in start..=end {
+        items.push(json!({"n": p, "url": url_for(p), "current": p == page}));
+    }
+    json!({
+        "page": page,
+        "total_pages": total_pages,
+        "total": total,
+        "base": "/search",
+        "prev_url": if page > 1 { Some(url_for(page - 1)) } else { None::<String> },
+        "next_url": if page < total_pages { Some(url_for(page + 1)) } else { None::<String> },
+        "items": items,
+    })
+}
+
+fn search_card(h: &SearchHit, site: &crate::SiteOptions) -> Value {
+    // FTS snippet 里的 <mark> 是唯一允许的标签：先整体转义再还原 mark
+    let snippet = pagella_render::escape_html(&h.snippet)
+        .replace("&lt;mark&gt;", "<mark>")
+        .replace("&lt;/mark&gt;", "</mark>");
+    let c = Content {
+        id: h.id,
+        title: h.title.clone(),
+        title_raw: h.title.clone(),
+        slug: h.slug.clone(),
+        r#type: "post".to_string(),
+        status: "publish".to_string(),
+        author_id: 0,
+        created_at: h.created_at,
+        modified_at: h.created_at,
+        text: String::new(),
+        html: String::new(),
+        html_hash: String::new(),
+        excerpt: h.excerpt.clone(),
+        comments_num: h.comments_num,
+        views: 0,
+        allow_comment: 1,
+        password: String::new(),
+        template: String::new(),
+        sort_order: 0,
+        cover_media_id: None,
+    };
+    let mut v = card(&c, &[], site);
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("snippet_html".into(), json!(snippet));
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_listing(
+    st: &Arc<AppState>,
+    route: &Route,
+    rc: &RenderCtx,
+    site: &crate::SiteOptions,
+    rt: &ThemeRuntime,
+    tz: chrono_tz::Tz,
+    csp: &str,
+    base_ctx: &(dyn Fn(Value, Value) -> Value + Send + Sync),
+    kind: &str,
+    title: &str,
+    base: &str,
+    range: Option<(i64, i64)>,
+    page_no: u32,
+    per_page: i64,
+) -> Result<CachedResponse> {
+    let offset = (page_no as i64 - 1) * per_page;
+    let (posts, total) = match range {
+        Some((start, end)) => (
+            repo::list_by_range(&st.db, start, end, per_page, offset).await?,
+            repo::count_by_range(&st.db, start, end).await?,
+        ),
+        None => (
+            repo::list_published(&st.db, "post", per_page, offset).await?,
+            repo::count_published(&st.db, "post").await?,
+        ),
+    };
+    let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let rels = repo::rels_for_contents(&st.db, &ids).await?;
+    let cards: Vec<Value> = posts
+        .iter()
+        .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), site))
+        .collect();
+    // 归档类页面按年分组（当前页内），组内计数取全站该年真实篇数
+    let archive_groups: Vec<Value> = match route {
+        Route::Archives { .. } => {
+            let mut groups: Vec<(i32, String, Vec<Value>)> = Vec::new();
+            for (p, cardv) in posts.iter().zip(cards.iter()) {
+                let ys = pagella_core::util::fmt_local(p.created_at, tz, "%Y");
+                let y: i32 = ys.parse().unwrap_or(0);
+                match groups.last_mut() {
+                    Some((gy, _, list)) if *gy == y => list.push(cardv.clone()),
+                    _ => groups.push((y, ys, vec![cardv.clone()])),
+                }
+            }
+            let mut out = Vec::with_capacity(groups.len());
+            for (y, ys, list) in groups {
+                let count = match pagella_core::util::year_bounds(y, tz) {
+                    Some((s, e)) => repo::count_by_range(&st.db, s, e)
+                        .await
+                        .unwrap_or(list.len() as i64),
+                    None => list.len() as i64,
+                };
+                out.push(json!({"title": format!("{ys} 年"), "year": y, "count": count, "posts": list}));
+            }
+            out
+        }
+        Route::Year { .. } => vec![json!({"title": title.trim_end_matches(" 年归档"), "count": total, "posts": cards})],
+        Route::Month { year, month, .. } => {
+            vec![json!({"title": format!("{year} 年 {month} 月"), "count": total, "posts": cards})]
+        }
+        _ => Vec::new(),
+    };
+    let ctx = base_ctx(
+        json!({"kind": kind, "title": title, "page_no": page_no, "base_url": base}),
+        json!({
+            "posts": cards,
+            "archive_groups": archive_groups,
+            "pagination": pagination(page_no, per_page, total, base, ""),
+            "metas": [],
+            "query": "",
+        }),
+    );
+    let html = rt.render("index.html", &ctx)?;
+    let c = CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br);
+    maybe_persist(st, route, rc, &c);
+    Ok(c)
+}
+
+/// 渲染文章或独立页面。
+#[allow(clippy::too_many_arguments)]
+async fn render_content(
+    st: &Arc<AppState>,
+    c: &Content,
+    route: &Route,
+    rc: &RenderCtx,
+    site: &crate::SiteOptions,
+    rt: &ThemeRuntime,
+    tz: chrono_tz::Tz,
+    csp: &str,
+    base_ctx: &(dyn Fn(Value, Value) -> Value + Send + Sync),
+) -> Result<CachedResponse> {
+    // 密码保护内容：仅支持纯密码 query `?pwd=` 的占位提示（当前实现简化）
+    let metas = repo::rels_for_content(&st.db, c.id).await?;
+    let author_name = sqlx::query_scalar::<_, String>("SELECT COALESCE(NULLIF(screen_name, ''), name) FROM users WHERE id = ?")
+        .bind(c.author_id)
+        .fetch_optional(&st.db.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "站长".to_string());
+    let url = permalink(c, site);
+    let mut toc: Vec<Value> = Vec::new();
+    // toc 从已入库 html 的锚点重建（避免重复渲染）
+    for item in extract_toc(&c.html) {
+        toc.push(item);
+    }
+    let is_post = c.r#type == "post";
+    let (prev, next) = if is_post {
+        repo::prev_next(&st.db, c.created_at, c.id).await?
+    } else {
+        (None, None)
+    };
+    let comments_limit = 200i64;
+    let comments_raw = repo::comments_approved(&st.db, c.id, comments_limit, 0).await?;
+    let comments = flatten_comments(comments_raw, c.author_id);
+    let allow_comment = c.allow_comment != 0;
+    let comment_open = allow_comment && c.password.is_empty();
+    let cat_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
+    let tag_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
+    let post_json = json!({
+        "id": c.id,
+        "ID": c.id,
+        "cid": c.id,
+        "type": c.r#type,
+        "title": c.title,
+        "post_title": c.title,
+        "slug": c.slug,
+        "post_name": c.slug,
+        "url": url,
+        "permalink": url,
+        "created_at": c.created_at,
+        "post_date": c.created_at,
+        "modified_at": c.modified_at,
+        "html": c.html,
+        "content": c.html,
+        "excerpt": c.excerpt,
+        "post_excerpt": c.excerpt,
+        "comments_num": c.comments_num,
+        "comment_count": c.comments_num,
+        "commentsNum": c.comments_num,
+        "views": c.views,
+        "allow_comment": allow_comment,
+        "has_password": !c.password.is_empty(),
+        "author": {"name": author_name, "initial": initial_of(&author_name, "作"), "url": ""},
+        "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
+        "categories": metas.iter().filter(|m| m.r#type == "category").map(meta_json).collect::<Vec<_>>(),
+        "tags": metas.iter().filter(|m| m.r#type == "tag").map(meta_json).collect::<Vec<_>>(),
+        "toc": toc,
+    });
+    let ctx = base_ctx(
+        json!({
+            "kind": if is_post { "post" } else { "page" },
+            "title": c.title,
+            "page_no": 1,
+            "base_url": url,
+        }),
+        json!({
+            "post": post_json,
+            "page_content": post_json,
+            "prev": prev.as_ref().map(|p| json!({"title": p.title, "url": permalink(p, site)})),
+            "next": next.as_ref().map(|p| json!({"title": p.title, "url": permalink(p, site)})),
+            "comments": comments,
+            "comment_open": comment_open,
+            "comment_cid": c.id,
+            "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
+            "posts": [],
+            "pagination": json!({"page":1,"total_pages":1,"total":0,"items":[]}),
+            "query": "",
+        }),
+    );
+    let template = if is_post {
+        if c.template.trim().is_empty() { "post.html" } else { c.template.trim() }
+    } else {
+        "page.html"
+    };
+    let html = rt.render(template, &ctx)?;
+
+    // 命中未缓存时：正文浏览计数 + action.post.view（input 为 post-info JSON）
+    if is_post && rc.count_view {
+        let _ = repo::increment_views(&st.db, c.id).await;
+        let view_info = json!({
+            "id": c.id,
+            "title": c.title,
+            "slug": c.slug,
+            "author_id": c.author_id,
+            "created_at": c.created_at,
+            "categories": cat_names,
+            "tags": tag_names,
+        });
+        st.plugins
+            .run_action("action.post.view", &st.db, &view_info.to_string())
+            .await;
+    }
+    let _ = tz;
+    let c_resp = CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br);
+    maybe_persist(st, route, rc, &c_resp);
+    Ok(c_resp)
+}
+
+/// 从入库 HTML 重建 TOC（h2/h3 的 id 与文本）。
+fn extract_toc(html: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = html[i..].find("<h") {
+        let start = i + rel;
+        let bytes = html.as_bytes();
+        if start + 3 >= html.len() || bytes[start + 1] != b'h' {
+            i = start + 2;
+            continue;
+        }
+        let lvl = bytes[start + 2];
+        if lvl != b'2' && lvl != b'3' {
+            i = start + 3;
+            continue;
+        }
+        let Some(gt_rel) = html[start..].find('>') else { break };
+        let open = &html[start..start + gt_rel + 1];
+        let Some(id_pos) = open.find("id=\"") else {
+            i = start + gt_rel + 1;
+            continue;
+        };
+        let rest = &open[id_pos + 4..];
+        let Some(id_end) = rest.find('"') else {
+            i = start + gt_rel + 1;
+            continue;
+        };
+        let id = rest[..id_end].to_string();
+        let close = format!("</h{}>", lvl as char);
+        let body_start = start + gt_rel + 1;
+        let Some(close_rel) = html[body_start..].find(&close) else { break };
+        let inner = &html[body_start..body_start + close_rel];
+        let text = pagella_render::strip_html(inner);
+        out.push(json!({"level": (lvl - b'0'), "id": id, "text": text}));
+        i = body_start + close_rel + close.len();
+    }
+    out
+}
+
+async fn render_not_found(
+    _st: &Arc<AppState>,
+    rc: &RenderCtx,
+    site: &crate::SiteOptions,
+    rt: &ThemeRuntime,
+    csp: &str,
+    base_ctx: &(dyn Fn(Value, Value) -> Value + Send + Sync),
+) -> Result<CachedResponse> {
+    let _ = (rc, site);
+    let ctx = base_ctx(
+        json!({"kind": "404", "title": "页面不存在", "page_no": 1, "base_url": ""}),
+        json!({
+            "posts": [],
+            "pagination": json!({"page":1,"total_pages":1,"total":0,"items":[]}),
+            "metas": [],
+            "query": "",
+        }),
+    );
+    let html = rt.render("404.html", &ctx)?;
+    Ok(CachedResponse::html(404, html, "no-store", Some(csp), false))
+}
+
+fn maybe_persist(st: &Arc<AppState>, route: &Route, rc: &RenderCtx, c: &CachedResponse) {
+    if rc.count_view && c.status == 200 && route.is_static_eligible() && st.cfg.cache.static_pages {
+        let html = String::from_utf8_lossy(&c.body_raw);
+        crate::static_pages::persist_inline(st, &route.canonical_path(), &html);
+    }
+}
+
+/// 渲染 Feed（RSS 2.0 / Atom）。缓存 300s。
+pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<CachedResponse> {
+    let site = st.site_opts();
+    let rt = st.themes.runtime();
+    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let n = site.int("rss_items", 20).clamp(1, 100);
+    let posts = repo::list_published(&st.db, "post", n, 0).await?;
+    let items: Vec<Value> = posts
+        .iter()
+        .map(|p| {
+            json!({
+                "title": p.title,
+                "url": format!("{}{}", site.get("site_url").trim_end_matches('/'), permalink(p, &site)),
+                "pub_rfc2822": fmt_rss(p.created_at, tz),
+                "updated_rfc3339": fmt_rfc3339(p.modified_at.max(p.created_at), tz),
+                "excerpt": p.excerpt,
+                "html": p.html,
+            })
+        })
+        .collect();
+    let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let ctx = json!({
+        "site": site_json(&site),
+        "site_url": site_url,
+        "posts": items,
+        "last_build_rfc2822": fmt_rss(now(), tz),
+        "last_build_rfc3339": fmt_rfc3339(now(), tz),
+    });
+    let csp = csp_with_nonce(nonce);
+    let (content_type, raw_xml) = if atom {
+        ("application/atom+xml; charset=utf-8", rt.render_or("feed_atom.xml.j2", ATOM_FALLBACK, &ctx)?)
+    } else {
+        ("application/rss+xml; charset=utf-8", rt.render_or("feed.xml.j2", RSS_FALLBACK, &ctx)?)
+    };
+    let xml = apply_feed_filter(st, raw_xml).await;
+    Ok(CachedResponse::new(
+        200,
+        content_type,
+        xml,
+        vec![("cache-control".into(), CC_FEED.into()), ("content-security-policy".into(), csp)],
+        st.cfg.cache.static_br,
+    ))
+}
+
+/// `filter.feed`：input `{"xml": "..."}` → 返回 `{"xml": "..."}`（兼容裸字符串）。
+async fn apply_feed_filter(st: &Arc<AppState>, xml: String) -> String {
+    let input = json!({"xml": &xml}).to_string();
+    let out = st.plugins.run_filter("filter.feed", &st.db, &input).await;
+    if out == input {
+        return xml;
+    }
+    match serde_json::from_str::<Value>(&out) {
+        Ok(Value::Object(map)) => map
+            .get("xml")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or(xml),
+        Ok(Value::String(s)) => s,
+        _ => out,
+    }
+}
+
+const RSS_FALLBACK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel>
+<title>{{ site.name }}</title>
+<link>{{ site_url }}/</link>
+<atom:link href="{{ site_url }}/feed/" rel="self" type="application/rss+xml"/>
+<description>{{ site.description }}</description>
+<language>{{ site.locale }}</language>
+<lastBuildDate>{{ last_build_rfc2822 }}</lastBuildDate>
+{% for p in posts %}<item>
+<title>{{ p.title }}</title>
+<link>{{ p.url }}</link>
+<guid isPermaLink="true">{{ p.url }}</guid>
+<pubDate>{{ p.pub_rfc2822 }}</pubDate>
+<description>{{ p.excerpt }}</description>
+</item>
+{% endfor %}</channel>
+</rss>
+"#;
+
+const ATOM_FALLBACK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+<title>{{ site.name }}</title>
+<link href="{{ site_url }}/" rel="alternate"/>
+<link href="{{ site_url }}/feed/atom/" rel="self"/>
+<id>{{ site_url }}/</id>
+<updated>{{ last_build_rfc3339 }}</updated>
+{% for p in posts %}<entry>
+<title>{{ p.title }}</title>
+<link href="{{ p.url }}" rel="alternate"/>
+<id>{{ p.url }}</id>
+<updated>{{ p.updated_rfc3339 }}</updated>
+<summary>{{ p.excerpt }}</summary>
+</entry>
+{% endfor %}</feed>
+"#;
+
+/// Sitemap（W3C Datetime）。
+pub async fn render_sitemap(st: &Arc<AppState>, nonce: &str) -> Result<CachedResponse> {
+    let site = st.site_opts();
+    let rt = st.themes.runtime();
+    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    if !site.bool("sitemap_enabled", true) {
+        return Ok(CachedResponse::new(
+            404,
+            "text/plain; charset=utf-8",
+            "sitemap disabled\n",
+            vec![("cache-control".into(), CC_FEED.into()), ("content-security-policy".into(), csp_with_nonce(nonce))],
+            false,
+        ));
+    }
+    let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let contents = repo::all_published_for_static(&st.db).await?;
+    let mut urls: Vec<Value> = vec![json!({"loc": format!("{site_url}/"), "lastmod": fmt_rfc3339(now(), tz)})];
+    for c in &contents {
+        urls.push(json!({
+            "loc": format!("{site_url}{}", permalink(c, &site)),
+            "lastmod": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
+        }));
+    }
+    for m in repo::meta_list(&st.db, "category").await? {
+        urls.push(json!({"loc": format!("{site_url}/category/{}/", m.slug)}));
+    }
+    for m in repo::meta_list(&st.db, "tag").await? {
+        urls.push(json!({"loc": format!("{site_url}/tag/{}/", m.slug)}));
+    }
+    let ctx = json!({"site": site_json(&site), "site_url": site_url, "urls": urls});
+    let xml = rt.render_or("sitemap.xml.j2", SITEMAP_FALLBACK, &ctx)?;
+    Ok(CachedResponse::new(
+        200,
+        "application/xml; charset=utf-8",
+        xml,
+        vec![("cache-control".into(), CC_FEED.into()), ("content-security-policy".into(), csp_with_nonce(nonce))],
+        st.cfg.cache.static_br,
+    ))
+}
+
+const SITEMAP_FALLBACK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+{% for u in urls %}<url><loc>{{ u.loc }}</loc>{% if u.lastmod %}<lastmod>{{ u.lastmod }}</lastmod>{% endif %}</url>
+{% endfor %}</urlset>
+"#;
+
+/// robots.txt。
+pub async fn render_robots(st: &Arc<AppState>, nonce: &str) -> Result<CachedResponse> {
+    let site = st.site_opts();
+    let rt = st.themes.runtime();
+    let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let sitemap_on = site.bool("sitemap_enabled", true);
+    let ctx = json!({"site": site_json(&site), "site_url": site_url, "sitemap_enabled": sitemap_on});
+    let txt = rt.render_or("robots.txt.j2", ROBOTS_FALLBACK, &ctx)?;
+    Ok(CachedResponse::new(
+        200,
+        "text/plain; charset=utf-8",
+        txt,
+        vec![("cache-control".into(), CC_FEED.into()), ("content-security-policy".into(), csp_with_nonce(nonce))],
+        false,
+    ))
+}
+
+const ROBOTS_FALLBACK: &str = "User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /search\n{% if sitemap_enabled %}Sitemap: {{ site_url }}/sitemap.xml\n{% endif %}";
+
+/// 维护模式页（503）。
+pub fn render_maintenance(st: &Arc<AppState>, nonce: &str) -> CachedResponse {
+    let site = st.site_opts();
+    let rt = st.themes.runtime();
+    let name = pagella_render::escape_html(&site.get_or("site_name", "Pagella"));
+    let desc = pagella_render::escape_html(&site.get_or("site_description", "站点维护中，请稍后访问。"));
+    let critical = format!("/assets/themes/{}/critical.css", rt.slug);
+    let css = format!("/assets/themes/{}/paper.css", rt.slug);
+    let html = format!(
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>{name} · 维护中</title><link rel=\"stylesheet\" href=\"{critical}\"><link rel=\"stylesheet\" href=\"{css}\"></head><body class=\"maint\"><main class=\"container\"><div class=\"seal\">维</div><h1>站点维护中</h1><p>{desc}</p><p class=\"muted\">预计很快恢复，请稍后刷新。</p></main></body></html>"
+    );
+    CachedResponse::html(503, html, "no-store", Some(&csp_with_nonce(nonce)), false)
+}
+
+/// `/healthz` JSON（no-store，不走缓存）。
+pub async fn render_healthz(st: &Arc<AppState>) -> Value {
+    let site = st.site_opts();
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&st.db.pool)
+        .await
+        .is_ok();
+    let schema = st.db.schema_version().await.unwrap_or(0);
+    let entries = st.cache.entry_count();
+    let hits = st.stats.cache_hits.load(std::sync::atomic::Ordering::Relaxed);
+    let misses = st.stats.cache_misses.load(std::sync::atomic::Ordering::Relaxed);
+    let rate = if hits + misses > 0 {
+        (hits as f64) / ((hits + misses) as f64)
+    } else {
+        0.0
+    };
+    let plugins: Vec<String> = st
+        .plugins
+        .list()
+        .into_iter()
+        .filter(|p| p.enabled && p.runnable)
+        .map(|p| p.id)
+        .collect();
+    json!({
+        "status": if db_ok { "ok" } else { "degraded" },
+        "version": APP_VERSION,
+        "schema": schema,
+        "theme": site.theme(),
+        "plugins": plugins,
+        "db": if db_ok { "ok" } else { "error" },
+        "cache_entries": entries,
+        "cache_hit_rate": (rate * 1000.0).round() / 1000.0,
+        "uptime_sec": now() - st.started_at,
+    })
+}
+
+/// 供后台与工具使用：把客户端 IP 转 ip_prefix（占位，保持 API 稳定）。
+pub fn ip_pref(ip: &str) -> String {
+    ip_prefix(ip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_parsing_and_canonical() {
+        assert_eq!(Route::parse_path("/"), Some(Route::Home { page: 1 }));
+        assert_eq!(Route::parse_path("/page/2/"), Some(Route::Home { page: 2 }));
+        assert_eq!(
+            Route::parse_path("/archives/2026/"),
+            Some(Route::Year { year: 2026, page: 1 })
+        );
+        assert_eq!(
+            Route::parse_path("/archives/2026/03/"),
+            Some(Route::Month { year: 2026, month: 3, page: 1 })
+        );
+        assert_eq!(
+            Route::parse_path("/archives/12/hello/"),
+            Some(Route::PostById { id: 12, slug: Some("hello".into()) })
+        );
+        assert_eq!(
+            Route::parse_path("/category/tech/page/2/"),
+            Some(Route::Category { slug: "tech".into(), page: 2 })
+        );
+        assert_eq!(Route::parse_path("/hello/"), Some(Route::BySlug { slug: "hello".into() }));
+        assert_eq!(Route::parse_path("/robots.txt"), None);
+        let r = Route::parse_path("/category/tech/page/2/").unwrap();
+        assert_eq!(r.canonical_path(), "/category/tech/page/2/");
+        assert!(Route::Home { page: 1 }.is_static_eligible());
+        assert!(!Route::Home { page: 2 }.is_static_eligible());
+        assert!(!Route::Search { q: "a".into(), page: 1 }.is_static_eligible());
+        assert!(Route::Month { year: 2026, month: 5, page: 1 }.is_static_eligible());
+        assert_eq!(Route::Home { page: 2 }.canonical_path(), "/page/2/");
+        assert_eq!(Route::Month { year: 2026, month: 3, page: 1 }.canonical_path(), "/archives/2026/03/");
+    }
+
+    #[test]
+    fn toc_extraction_and_snippet_escaping() {
+        let html = "<h1 id=\"a\">A</h1><h2 id=\"b\">B <em>c</em></h2><h3 id=\"d\">D</h3><h4 id=\"e\">E</h4>";
+        let toc = extract_toc(html);
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[0]["id"], "b");
+        assert_eq!(toc[0]["text"], "B c");
+        let site = crate::SiteOptions::default();
+        let hit = SearchHit {
+            id: 1,
+            title: "t".into(),
+            slug: "s".into(),
+            created_at: 0,
+            excerpt: String::new(),
+            snippet: "<mark>x</mark><script>alert(1)</script>".into(),
+            comments_num: 0,
+        };
+        let c = search_card(&hit, &site);
+        let s = c["snippet_html"].as_str().unwrap();
+        assert!(s.contains("<mark>x</mark>"));
+        assert!(!s.contains("<script>"));
+    }
+}

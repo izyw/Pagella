@@ -1,0 +1,99 @@
+/* 纸墨 · 文章页样式（异步层，仅文章 / 独立页面加载）
+   口径：设计方案 v12 §27.4.3 / §27.8.2；首屏与正文排版尺寸已内联于 post-critical.css，
+   本文件非阻塞加载，只负责文末、高亮配色与评论区/表单等首屏外样式。 */
+
+.stamp--sign { --sz: 36px; font-size: var(--t-lg); border-radius: 2px; }
+.article-meta a:hover { color: var(--accent); }
+.toc-fold li::marker { color: var(--ink-3); font-family: var(--font-mono); font-size: var(--t-xs); }
+.toc-fold a:hover, .toc li a:hover { color: var(--accent); }
+
+/* 正文链接交互与 token 四色高亮（配色层，不影响布局） */
+.prose a { transition: color var(--d-1) var(--ease-out); }
+.prose a:hover { color: var(--accent); }
+.code-copy { transition: color var(--d-1) var(--ease-out), border-color var(--d-1) var(--ease-out); }
+.code-copy:hover, .code-copy:focus-visible { color: var(--accent); border-color: var(--accent); }
+.tok-k { color: var(--hl-key); }
+.tok-s { color: var(--hl-str); }
+.tok-n { color: var(--hl-num); }
+.tok-f { color: var(--hl-fn); }
+.tok-c { color: var(--ink-3); font-style: italic; }
+.tok-p { color: inherit; }
+/* 兼容库里旧文章已入库的 hl-* 类名（同一色板，无需重渲染） */
+.hl-keyword, .hl-type { color: var(--hl-key); }
+.hl-string { color: var(--hl-str); }
+.hl-number { color: var(--hl-num); }
+.hl-function { color: var(--hl-fn); }
+.hl-comment { color: var(--ink-3); font-style: italic; }
+.hl-variable, .hl-plain { color: inherit; }
+
+/* 文末标签 / 作者方印 / 上下篇（首屏外） */
+.article-tags { margin-top: var(--s-6); display: flex; flex-wrap: wrap; gap: var(--s-3); font-size: var(--t-sm); }
+.article-tags a { color: var(--ink-2); text-decoration: none; }
+.article-tags a:hover { color: var(--accent); }
+.article-sign {
+  margin-top: var(--s-6); padding-top: var(--s-4); border-top: 1px solid var(--rule);
+  display: flex; align-items: center; gap: var(--s-3);
+}
+.article-sign .who { font-family: var(--font-serif); font-size: var(--t-base); font-weight: 600; line-height: 1.4; }
+.article-sign .what { font-size: var(--t-xs); color: var(--ink-3); line-height: 1.5; }
+.prev-next {
+  margin-top: var(--s-6); padding-top: var(--s-4); border-top: 1px solid var(--rule-2);
+  display: grid; grid-template-columns: 1fr 1fr; gap: var(--s-5);
+}
+.prev-next a { display: block; text-decoration: none; min-width: 0; }
+.prev-next .dir { font-size: var(--t-xs); color: var(--ink-3); line-height: 1.6; }
+.prev-next .ttl {
+  margin-top: var(--s-1); font-family: var(--font-serif); font-size: var(--t-base); font-weight: 600; line-height: 1.55; color: var(--ink);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  transition: color var(--d-1) var(--ease-out);
+}
+.prev-next a:hover .ttl { color: var(--accent); }
+.prev-next .nx { text-align: right; }
+
+/* ---------- 评论区（首屏外：content-visibility 跳过初始布局） ---------- */
+.comments {
+  content-visibility: auto; contain-intrinsic-size: auto 600px;
+  margin-top: var(--s-7); padding-top: var(--s-5); border-top: 1px solid var(--rule);
+}
+.comments h2 { font-size: var(--t-2xl); font-weight: 700; line-height: 1.35; }
+.comment-list { margin-top: var(--s-3); }
+.comment { display: grid; grid-template-columns: 32px minmax(0, 1fr); column-gap: var(--s-3); padding-block: var(--s-4); border-bottom: 1px solid var(--rule); }
+.comment:last-child { border-bottom: 0; }
+.seal {
+  width: 32px; height: 32px; display: grid; place-items: center;
+  background: var(--surface-2); border: 1px solid var(--rule); border-radius: var(--r-1);
+  font-family: var(--font-serif); font-size: var(--t-sm); font-weight: 600; color: var(--accent); line-height: 1;
+}
+.comment-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s-2); font-size: var(--t-sm); line-height: 1.5; }
+.comment-head .who { font-weight: 600; color: var(--ink); }
+.comment-head .when { font-family: var(--font-mono); font-size: var(--t-xs); color: var(--ink-3); }
+.comment-head .owner { font-size: var(--t-xs); color: var(--accent); font-weight: 600; }
+.comment-head .reply { margin-left: auto; font-size: var(--t-xs); color: var(--ink-2); text-decoration: none; }
+.comment-head .reply:hover { color: var(--accent); }
+.comment-text { margin-top: var(--s-1); font-size: var(--t-base); overflow-wrap: anywhere; white-space: pre-wrap; }
+.comment--child { margin-left: 48px; padding-left: var(--s-4); border-left: 1px solid var(--rule); }
+.comments-empty, .comments-closed { margin-top: var(--s-4); font-size: var(--t-sm); color: var(--ink-3); }
+
+.comment-form { margin-top: var(--s-6); }
+.comment-form h3 { font-size: var(--t-lg); font-weight: 700; margin-bottom: var(--s-4); }
+.hp-field { position: absolute; left: -9999px; width: 1px; height: 1px; overflow: hidden; }
+.field { margin-bottom: var(--s-4); }
+.field label { display: block; font-size: var(--t-sm); color: var(--ink-2); margin-bottom: var(--s-1); }
+.field input, .field textarea, .field select {
+  display: block; width: 100%; background: var(--paper); border: 1px solid var(--ink-3); border-radius: var(--r-2);
+  padding: 9px 12px; font-size: var(--t-sm); line-height: 1.5;
+  transition: border-color var(--d-1) var(--ease-out);
+}
+.field input::placeholder, .field textarea::placeholder, .search-form input::placeholder { color: var(--ink-3); opacity: .8; }
+.field textarea { min-height: 120px; resize: vertical; }
+.field input:focus-visible, .field textarea:focus-visible, .field select:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+.field input[aria-invalid="true"] { border-color: var(--danger); }
+.field .hint { margin-top: var(--s-1); font-size: var(--t-xs); color: var(--ink-3); }
+.field-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s-4); }
+@media (max-width: 640px) { .field-row { grid-template-columns: 1fr; gap: 0; } }
+
+@media (max-width: 639px) {
+  .prev-next { grid-template-columns: 1fr; gap: var(--s-4); }
+  .prev-next .nx { text-align: left; }
+  .comment--child { margin-left: 20px; padding-left: var(--s-3); }
+}

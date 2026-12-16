@@ -1,0 +1,45 @@
+slug = "default"
+name = "纸墨"
+version = "1.0.0"
+api = 1
+author = "Zime"
+description = "纸墨编辑风：单栏列表、宋体标题、细线分隔、朱砂印章。"
+parent = ""
+
+[[settings]]
+key = "accent"
+type = "color"
+label = "强调色"
+default = "#bc2823"
+description = "链接、焦点、当前项。建议中低饱和、高对比；暗色模式自动提亮。"
+
+[[settings]]
+key = "nav_links"
+type = "textarea"
+label = "顶部导航"
+default = "首页 | /"
+description = "每行一项：名称 | 路径"
+
+[[settings]]
+key = "footer_text"
+type = "text"
+label = "页脚文字"
+default = "由 Pagella 驱动"
+
+[[settings]]
+key = "show_author"
+type = "bool"
+label = "文章页显示作者"
+default = false
+
+[[settings]]
+key = "show_toc"
+type = "bool"
+label = "文章页显示目录"
+default = true
+
+[[settings]]
+key = "dark_mode"
+type = "bool"
+label = "显示明暗切换"
+default = true

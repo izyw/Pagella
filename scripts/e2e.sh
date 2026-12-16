@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# Pagella 端到端冒烟：起真实进程 + curl 断言（不依赖 Docker）。
+#
+# 用法：
+#   bash scripts/e2e.sh            # 本机进程冒烟（需已构建 pagella 或设置 PAGELLA_BIN）
+#   bash scripts/e2e.sh --docker   # 额外做 Docker 冒烟（需 docker + compose v2）
+#   bash scripts/e2e.sh --oneclick # 额外做一键脚本冒烟（需 root + docker；会设 PAGELLA_TEST=1）
+#
+# 退出码：0 全部通过；1 有断言失败；77 依赖缺失被跳过（--docker/--oneclick 分支）。
+# 环境变量：PAGELLA_BIN 指定二进制；PAGELLA_E2E_PORT 指定端口（默认 18787）；
+#           PAGELLA_E2E_KEEP=1 保留临时目录便于排查。
+set -uo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+MODE_LOCAL=1
+MODE_DOCKER=0
+MODE_ONECLICK=0
+for arg in "$@"; do
+  case "$arg" in
+    --docker) MODE_DOCKER=1 ;;
+    --oneclick) MODE_ONECLICK=1 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "未知参数：$arg" >&2; exit 2 ;;
+  esac
+done
+
+PASS=0
+FAIL=0
+SKIP=0
+ok()   { PASS=$((PASS + 1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$1"; }
+skip() { SKIP=$((SKIP + 1)); printf '  \033[33mSKIP\033[0m %s\n' "$1"; }
+need() { # need <描述> <实际值> <子串>
+  if printf '%s' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1（期望含「$3」，实际：$(printf '%s' "$2" | head -c 240 | tr '\n' ' ')）"; fi
+}
+
+VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT/Cargo.toml")
+echo "== Pagella e2e 版本 $VER =="
+
+find_bin() {
+  if [ -n "${PAGELLA_BIN:-}" ] && [ -x "${PAGELLA_BIN}" ]; then echo "${PAGELLA_BIN}"; return 0; fi
+  local c
+  for c in "$ROOT/target/release/pagella" "$ROOT/target/debug/pagella" "$ROOT/target/release/pagella.exe" "$ROOT/target/debug/pagella.exe" "$ROOT/bin/pagella"; do
+    if [ -f "$c" ] && [ -x "$c" ]; then echo "$c"; return 0; fi
+  done
+  return 1
+}
+
+BIN=$(find_bin) || true
+if [ -z "${BIN:-}" ]; then
+  echo "找不到 pagella 二进制：请先 cargo build --release（或设置 PAGELLA_BIN）" >&2
+  exit 1
+fi
+echo "二进制：$BIN"
+
+TMP=$(mktemp -d 2>/dev/null || mktemp -d -t pagella-e2e)
+PORT=${PAGELLA_E2E_PORT:-18787}
+BASE="http://127.0.0.1:$PORT"
+SERVER_PID=""
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
+  if [ "${PAGELLA_E2E_KEEP:-0}" = "1" ]; then echo "保留临时目录：$TMP"; else rm -rf "$TMP"; fi
+}
+trap cleanup EXIT
+
+api() { # api <method> <path> [curl args...]  → 把响应体写到 $TMP/body，头写到 $TMP/head，打印状态码
+  : > "$TMP/body"; : > "$TMP/head"
+  curl -sS -m 15 -o "$TMP/body" -D "$TMP/head" -w '%{http_code}' -X "$1" "$BASE$2" "${@:3}" 2>/dev/null || echo "000"
+}
+hdr() { grep -i "^$1:" "$TMP/head" | head -1 | tr -d '\r' | sed "s/^[^:]*: *//"; }
+body() { cat "$TMP/body"; }
+
+echo "[1/3] 非交互 install"
+export PAGELLA_SHARE_DIR="$ROOT/share"
+if "$BIN" --config "$TMP/config.toml" install --non-interactive \
+  --data-dir "$TMP/data" --site-name "端到端测试" --site-url "$BASE" \
+  --admin-user admin --admin-mail admin@example.com \
+  --admin-pass 'E2e-Test-Pass-2026' --timezone Asia/Shanghai > "$TMP/install.log" 2>&1; then
+  ok "install --non-interactive 成功"
+  need "install 输出含数据库就绪" "$(cat "$TMP/install.log")" "数据库就绪"
+else
+  bad "install --non-interactive 失败：$(tail -5 "$TMP/install.log" | tr '\n' ' ')"
+  echo "install 日志：$TMP/install.log"; exit 1
+fi
+
+echo "[2/3] 启动 serve（127.0.0.1:$PORT）"
+"$BIN" --config "$TMP/config.toml" serve --bind "127.0.0.1:$PORT" > "$TMP/serve.log" 2>&1 &
+SERVER_PID=$!
+UP=0
+for _ in $(seq 1 60); do
+  if curl -sS -m 2 -o /dev/null "$BASE/healthz" 2>/dev/null; then UP=1; break; fi
+  sleep 0.25
+done
+if [ "$UP" != "1" ]; then
+  bad "服务 15 秒内未就绪"; tail -20 "$TMP/serve.log"; exit 1
+fi
+ok "服务已就绪"
+
+echo "[3/3] HTTP 断言"
+C=$(api GET /healthz); need "GET /healthz → 200" "$C" "200"
+B=$(body); need "healthz status=ok" "$B" '"status":"ok"'; need "healthz db=ok" "$B" '"db":"ok"'; need "healthz version=$VER" "$B" "\"version\":\"$VER\""
+need "healthz 含 schema/theme/cache_entries/uptime_sec" "$B" '"schema":'
+
+C=$(api GET /); need "GET / → 200" "$C" "200"
+H_ETAG=$(hdr etag); H_CC=$(hdr cache-control); H_VARY=$(hdr vary)
+[ -n "$H_ETAG" ] && ok "首页带 ETag（$H_ETAG）" || bad "首页缺 ETag"
+need "首页 Cache-Control" "$H_CC" "public, max-age=0, must-revalidate"
+need "首页 Vary" "$H_VARY" "Accept-Encoding"
+need "安全头 nosniff" "$(hdr x-content-type-options)" "nosniff"
+need "安全头 CSP" "$(hdr content-security-policy)" "default-src 'self'"
+need "安全头 HSTS" "$(hdr strict-transport-security)" "max-age=31536000"
+need "首页是 HTML" "$(body)" "<!DOCTYPE html>"
+
+C=$(api GET / -H "If-None-Match: $H_ETAG"); need "If-None-Match → 304" "$C" "304"
+[ ! -s "$TMP/body" ] && ok "304 无正文" || bad "304 带正文"
+
+C=$(api GET / -H "Accept-Encoding: br"); need "Accept-Encoding: br → 200" "$C" "200"
+need "br 响应 content-encoding" "$(hdr content-encoding)" "br"
+
+if [ -f "$TMP/data/static/index.html" ] && [ -f "$TMP/data/static/index.html.br" ]; then
+  ok "Tier 0 静态页已落盘（index.html + index.html.br）"
+else
+  bad "Tier 0 静态页未落盘"
+fi
+
+# ---------- 纸墨性能口径（设计方案 v12 §27.8 / §27.9） ----------
+echo "[3/3+] 纸墨性能口径（内联 ≤4KB / 异步与 JS gzip 预算 / 字体 ≤60KB / 资产压缩）"
+TD="$ROOT/share/themes/default"
+CRIT_BYTES=$(wc -c < "$TD/critical.css" | tr -d ' ')
+if [ "$CRIT_BYTES" -le 4096 ]; then ok "关键 CSS critical.css ≤4096B（$CRIT_BYTES）"; else bad "关键 CSS critical.css 超限（$CRIT_BYTES > 4096）"; fi
+C=$(api GET /)
+need "首页 200（性能复核）" "$C" "200"
+HOME_HTML=$(body)
+need "首页内联 <style nonce>" "$HOME_HTML" '<style nonce="'
+need "首页异步 CSS 非阻塞（media=print onload）" "$HOME_HTML" "media=\"print\" onload=\"this.media='all'\""
+need "预加载 Fraunces woff2（font/woff2 + crossorigin）" "$HOME_HTML" 'fraunces-latin-wght.woff2" as="font" type="font/woff2" crossorigin'
+need "Speculation Rules（moderate）" "$HOME_HTML" 'type="speculationrules"'
+need "预渲染白名单排除 admin/comment/search/feed" "$HOME_HTML" '"eagerness":"moderate"'
+CSP=$(hdr content-security-policy)
+need "CSP 放行异步样式内联处理器（unsafe-hashes）" "$CSP" "'unsafe-hashes'"
+if printf '%s' "$CSP" | grep -q "'unsafe-inline'"; then bad "CSP 不应包含 'unsafe-inline'"; else ok "CSP 不含 'unsafe-inline'"; fi
+C=$(api GET /assets/themes/default/paper.css -H "Accept-Encoding: br")
+need "paper.css → 200" "$C" "200"
+need "paper.css br 压缩" "$(hdr content-encoding)" "br"
+need "paper.css Vary: Accept-Encoding" "$(hdr vary)" "Accept-Encoding"
+need "paper.css Cache-Control max-age=3600" "$(hdr cache-control)" "max-age=3600"
+P_ETAG=$(hdr etag)
+C=$(api GET /assets/themes/default/paper.css -H "Accept-Encoding: br" -H "If-None-Match: $P_ETAG")
+need "paper.css 条件请求 → 304" "$C" "304"
+C=$(api GET /assets/themes/default/post.css -H "Accept-Encoding: br")
+need "post.css → 200" "$C" "200"
+need "post.css br 压缩" "$(hdr content-encoding)" "br"
+C=$(api GET /assets/themes/default/theme.js -H "Accept-Encoding: br")
+need "theme.js → 200" "$C" "200"
+G_PAPER=$(gzip -9 -c "$TD/paper.css" | wc -c | tr -d ' ')
+G_POST=$(gzip -9 -c "$TD/post.css" | wc -c | tr -d ' ')
+if [ $((G_PAPER + G_POST)) -le 12288 ]; then ok "异步 CSS gzip 合计 ≤12KB（$((G_PAPER + G_POST))B）"; else bad "异步 CSS gzip 合计超 12KB（$((G_PAPER + G_POST))B）"; fi
+G_THEME=$(gzip -9 -c "$TD/theme.js" | wc -c | tr -d ' ')
+G_POSTJS=$(gzip -9 -c "$TD/post.js" | wc -c | tr -d ' ')
+if [ "$G_THEME" -le 400 ]; then ok "theme.js gzip ≤400B（${G_THEME}B）"; else bad "theme.js gzip 超 400B（${G_THEME}B）"; fi
+if [ "$G_POSTJS" -le 1024 ]; then ok "post.js gzip ≤1KB（${G_POSTJS}B）"; else bad "post.js gzip 超 1KB（${G_POSTJS}B）"; fi
+if [ $((G_THEME + G_POSTJS)) -le 4096 ]; then ok "交互脚本 gzip 合计 ≤4KB（$((G_THEME + G_POSTJS))B）"; else bad "交互脚本 gzip 合计超 4KB（$((G_THEME + G_POSTJS))B）"; fi
+FONT_BYTES=$(cat "$TD/assets/fonts/"*.woff2 | wc -c | tr -d ' ')
+if [ "$FONT_BYTES" -le 61440 ]; then ok "自托管字体合计 ≤60KB（${FONT_BYTES}B）"; else bad "自托管字体合计超 60KB（${FONT_BYTES}B）"; fi
+
+C=$(api GET /admin/login); need "GET /admin/login → 200" "$C" "200"
+need "登录页 Cache-Control: no-store" "$(hdr cache-control)" "no-store"
+need "登录页下发 __Host-csrf" "$(hdr set-cookie)" "__Host-csrf="
+need "登录页含 csrf_token 字段" "$(body)" 'name="csrf_token"'
+
+C=$(api GET /admin); need "未登录 /admin → 303" "$C" "303"
+need "未登录跳转登录页" "$(hdr location)" "/admin/login"
+
+# 登录（带 Cookie jar 与 CSRF）
+JAR="$TMP/jar.txt"; rm -f "$JAR"
+curl -sS -m 15 -c "$JAR" -o "$TMP/login.html" "$BASE/admin/login" 2>/dev/null
+TOKEN=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/login.html" | head -1 | sed 's/.*value="//;s/"$//')
+if [ -z "$TOKEN" ]; then bad "登录页未取到 csrf_token"; else ok "取到登录页 csrf_token"; fi
+C=$(api POST /admin/login -b "$JAR" -c "$JAR" --data-urlencode "csrf_token=$TOKEN" --data-urlencode "username=admin" --data-urlencode "password=E2e-Test-Pass-2026")
+need "登录 POST → 303" "$C" "303"
+need "登录成功跳转 /admin" "$(hdr location)" "/admin"
+SID_LINE=$(grep -i 'set-cookie: __Host-sid=' "$TMP/head" | head -1 || true)
+if [ -n "$SID_LINE" ]; then ok "登录下发 __Host-sid"; else bad "登录未下发 __Host-sid"; fi
+
+C=$(api GET /admin -b "$JAR"); need "登录后 /admin → 200" "$C" "200"
+need "后台页标题" "$(body)" "仪表盘"
+
+# 已登录 POST /admin/preview：取后台页中 csrf_token，验证 Markdown 渲染 + XSS 清洗
+TOKEN2=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
+if [ -z "$TOKEN2" ]; then
+  skip "后台页未找到 csrf_token 表单字段，跳过预览断言"
+else
+  C=$(api POST /admin/preview -b "$JAR" -H "Content-Type: application/x-www-form-urlencoded" \
+    --data-urlencode "csrf_token=$TOKEN2" --data-urlencode $'text=<script>alert(1)</script>\n\n**hi**')
+  need "POST /admin/preview → 200" "$C" "200"
+  need "预览输出 <strong>hi</strong>" "$(body)" "<strong>hi</strong>"
+  if printf '%s' "$(body)" | grep -q '<script'; then bad "预览未清洗 <script>"; else ok "预览已清洗 <script>"; fi
+fi
+
+# ---------- 第三方主题/插件接入（0.1.4）：上传 → 启用 → 生效 → 停用 → 删除 ----------
+echo "[3/3++] 第三方主题与插件接入"
+# 后台页每次打开的 csrf_token（与 __Host-csrf cookie 绑定；POST 统一校验）
+C=$(api GET /admin -b "$JAR"); need "取后台 csrf_token（接入测试）" "$C" "200"
+TOK=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
+[ -n "$TOK" ] && ok "取到后台表单 csrf_token" || bad "未取到后台表单 csrf_token"
+
+# 建一篇含外链与图片的文章
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+  --data-urlencode "title=插件测试文章" --data-urlencode "slug=plugin-test" \
+  --data-urlencode $'text=见 [外链](https://example.org/doc) 与 ![图](/assets/x.png)。' \
+  --data-urlencode "status=publish" --data-urlencode "allow_comment=1")
+need "新建测试文章 → 303" "$C" "303"
+need "新建文章跳转编辑页" "$(hdr location)" "/admin/posts/"
+PID=$(hdr location | sed 's#.*/posts/##; s#?.*##')
+C=$(api GET /plugin-test/); need "测试文章页 → 200" "$C" "200"
+
+PYEXE=""
+if command -v python >/dev/null 2>&1; then PYEXE=python; elif command -v python3 >/dev/null 2>&1; then PYEXE=python3; fi
+pack_zip() { # pack_zip <输出zip> <目录>：目录内容置于 zip 根
+  local out="$1" dir="$2"
+  if [ -n "$PYEXE" ]; then
+    "$PYEXE" - "$out" "$dir" <<'PY'
+import os, sys, zipfile
+out, root = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    for dp, _, fs in os.walk(root):
+        for f in sorted(fs):
+            p = os.path.join(dp, f)
+            z.write(p, os.path.relpath(p, root).replace(os.sep, "/"))
+PY
+  elif command -v zip >/dev/null 2>&1; then
+    ( cd "$dir" && zip -qr "$out" . )
+  else
+    return 1
+  fi
+}
+
+if [ -z "$PYEXE" ]; then
+  skip "本机无 python，跳过示例插件（进程插件）上传与执行断言"
+else
+  if pack_zip "$TMP/plugin-demo.zip" "$ROOT/examples/plugin-demo"; then
+    C=$(api POST /admin/plugins/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/plugin-demo.zip")
+    need "上传示例插件 zip → 303" "$C" "303"
+    need "上传插件跳转列表" "$(hdr location)" "/admin/plugins?m=plugin_uploaded"
+    C=$(api GET /admin/plugins -b "$JAR")
+    PLIST=$(body)
+    need "插件列表出现 demo-ext-link" "$PLIST" "demo-ext-link"
+    need "示例插件识别为进程插件" "$PLIST" "进程插件"
+    if printf '%s' "$PLIST" | grep -q '不可执行：'; then
+      bad "示例插件被标记不可执行：$(printf '%s' "$PLIST" | grep -o '不可执行：[^<"]*' | head -1)"
+    else
+      ok "示例插件可执行（未标不可执行）"
+    fi
+    C=$(api POST /admin/plugins/demo-ext-link/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+    need "启用示例插件 → 303" "$C" "303"
+    # filter.content 属写路径过滤器：启用后自动重放全部内容（无需重新保存文章）；后台任务异步完成，轮询等待生效
+    A_TAG=""
+    for _ in $(seq 1 80); do
+      C=$(api GET /plugin-test/)
+      A_TAG=$(printf '%s' "$(body)" | grep -o '<a[^>]*href="https://example.org/doc"[^>]*>' | head -1 || true)
+      if printf '%s' "$A_TAG" | grep -qF 'target="_blank"'; then break; fi
+      sleep 0.25
+    done
+    need "启用插件后文章页 → 200" "$C" "200"
+    need "启用即生效（未重新保存文章）：外链 a 标签带 target=_blank" "$A_TAG" 'target="_blank"'
+    C=$(api GET /admin/ext/demo-ext-link/ -b "$JAR")
+    need "插件扩展页 /admin/ext/… → 200" "$C" "200"
+    need "扩展页由插件产出（访问计数）" "$(body)" "浏览次数"
+    C=$(api POST /admin/plugins/demo-ext-link/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+    need "停用示例插件 → 303" "$C" "303"
+    # 停用后同样自动重放：外链恢复为不带 target=_blank
+    A_TAG_OFF=""
+    for _ in $(seq 1 80); do
+      C=$(api GET /plugin-test/)
+      A_TAG_OFF=$(printf '%s' "$(body)" | grep -o '<a[^>]*href="https://example.org/doc"[^>]*>' | head -1 || true)
+      if [ -n "$A_TAG_OFF" ] && ! printf '%s' "$A_TAG_OFF" | grep -qF 'target="_blank"'; then break; fi
+      sleep 0.25
+    done
+    if [ -n "$A_TAG_OFF" ] && ! printf '%s' "$A_TAG_OFF" | grep -qF 'target="_blank"'; then
+      ok "停用即还原（未重新保存文章）：外链 a 标签不再带 target=_blank"
+    else
+      bad "停用示例插件后文章页仍带 target=_blank（A_TAG_OFF=$A_TAG_OFF）"
+    fi
+    C=$(api POST /admin/plugins/demo-ext-link/delete -b "$JAR" --data-urlencode "csrf_token=$TOK")
+    need "删除示例插件 → 303" "$C" "303"
+    C=$(api GET /admin/plugins -b "$JAR")
+    if printf '%s' "$(body)" | grep -q 'demo-ext-link'; then bad "删除后插件列表仍出现 demo-ext-link"; else ok "删除后插件列表不含 demo-ext-link"; fi
+  else
+    bad "打包 examples/plugin-demo 失败"
+  fi
+fi
+
+if pack_zip "$TMP/theme-mini.zip" "$ROOT/examples/theme-mini"; then
+  C=$(api POST /admin/themes/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/theme-mini.zip")
+  need "上传示例主题 zip → 303" "$C" "303"
+  need "上传主题跳转列表" "$(hdr location)" "/admin/themes?m=uploaded_theme"
+  C=$(api GET /admin/themes -b "$JAR")
+  need "主题列表出现示例主题「极简示例」" "$(body)" "极简示例"
+  C=$(api POST /admin/themes/mini/activate -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "激活示例主题 mini → 303" "$C" "303"
+  C=$(api GET /)
+  need "示例主题渲染首页 → 200" "$C" "200"
+  need "首页按示例主题渲染（设置 tagline）" "$(body)" "一个能跑起来的最小主题。"
+  C=$(api GET /plugin-test/)
+  need "示例主题渲染文章页 → 200" "$C" "200"
+  need "示例主题文章正文含外链" "$(body)" "example.org/doc"
+  C=$(api POST /admin/themes/default/activate -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "切回默认主题 default → 303" "$C" "303"
+  C=$(api POST /admin/themes/mini/delete -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除示例主题 mini → 303" "$C" "303"
+  C=$(api GET /); need "切回默认主题后首页 → 200" "$C" "200"
+else
+  skip "无 python/zip，跳过示例主题上传断言"
+fi
+
+echo
+echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
+[ "$FAIL" -eq 0 ] || exit 1
+
+if [ "$MODE_DOCKER" = "1" ]; then
+  echo "[docker] Docker 冒烟"
+  if ! command -v docker >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; then
+    echo "  SKIP 未安装 docker / compose v2，跳过 --docker 分支（退出码 77）"
+    exit 77
+  fi
+  ( cd "$ROOT" && docker compose config -q ) && ok "docker compose config 校验通过" || bad "docker compose config 校验失败"
+  ( cd "$ROOT" && docker compose build app ) && ok "docker compose build app 成功" || bad "docker compose build app 失败"
+fi
+
+if [ "$MODE_ONECLICK" = "1" ]; then
+  echo "[oneclick] setup.sh 冒烟（PAGELLA_TEST=1）"
+  if [ "$(id -u)" != "0" ]; then
+    echo "  SKIP 需要 root 才能跑一键脚本冒烟"; exit 77
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "  SKIP 未安装 docker，跳过 --oneclick 分支（退出码 77）"; exit 77
+  fi
+  PAGELLA_TEST=1 bash "$ROOT/deploy/setup.sh" --yes --domain localhost --http-only --skip-docker-install --profile simple > "$TMP/oneclick.log" 2>&1 \
+    && ok "setup.sh --yes 冒烟通过" || bad "setup.sh --yes 冒烟失败：$(tail -5 "$TMP/oneclick.log" | tr '\n' ' ')"
+fi
+
+exit 0

@@ -1,0 +1,14 @@
+# 构建产物
+/target/
+# 发布包走 GitHub Releases，不入库
+/dist/
+# 本机部署验证的证书目录
+/certbot/
+# 本机 cargo 配置（target-dir 指向本机路径，不入库）
+/.cargo/
+# 本地部署密钥（deploy/.env.example 为模板，保留入库）
+/.env
+/.env.*
+# 日志与临时文件
+*.log
+*.tmp

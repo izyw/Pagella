@@ -1,0 +1,10 @@
+{% extends "layout.html" %}
+{% block content %}
+<h1>404 · 这一页不存在</h1>
+<p class="muted">可能已被移走，或从未存在。</p>
+<form action="/search" method="get" role="search">
+  <input type="search" name="q" placeholder="搜点别的？">
+  <button type="submit">搜索</button>
+</form>
+<p><a href="/">← 回到首页</a></p>
+{% endblock %}

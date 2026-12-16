@@ -1,0 +1,162 @@
+# Pagella HTTP 版 server 模板（0.1.6）
+# 由 pagella-web 镜像内置的官方入口做 envsubst 渲染到 /etc/nginx/conf.d/default.conf；
+# compose 里 NGINX_ENVSUBST_FILTER="^(DOMAIN)$" 限定只替换 ${DOMAIN}，$host 等 nginx 变量不受影响。
+# 规格：v11 第 15.4 / 13.6 / 23.5.3 节。本模板只监听 80，用于 ACME 签发与 HTTP 阶段验证；
+# 证书就绪后由 setup.sh 把 .env 的 NGINX_CONF 改为 nginx-https.conf.tmpl 并重启 web。
+
+upstream zime {
+    server 127.0.0.1:8787;
+    keepalive 64;
+}
+
+server {
+    listen 80 default_server backlog=4096 fastopen=256;
+    server_name ${DOMAIN};
+
+    root /var/lib/pagella;
+    server_tokens off;
+    client_max_body_size 12m;
+
+    # v11：动态 br 档位与静态预压缩对齐（13.2 的 q=4）；gzip_comp_level 保持默认 1 作兜底
+    brotli_static on;
+    gzip_static on;
+    brotli on;
+    gzip on;
+    brotli_comp_level 4;
+    gzip_vary on;
+
+    # ---- ACME webroot（certbot）----
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+    }
+
+    # ---- 禁止访问静态目录里的可执行/可解析脚本后缀（18 第 8 条）----
+    location ~* ^/(media|assets)/.*\.(php|phtml|phar|cgi|pl|py|sh|html?)$ {
+        deny all;
+    }
+
+    # ---- v11 前置限流三条（每个 location 写全反代参数）----
+    location = /search {
+        limit_req zone=zime_search burst=10 nodelay;
+        proxy_pass http://zime;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/admin/login(/2fa)?$ {
+        limit_req zone=zime_login burst=5 nodelay;
+        proxy_pass http://zime;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/comment/[0-9]+$ {
+        limit_req zone=zime_comment burst=6 nodelay;
+        proxy_pass http://zime;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # ---- 后台资源：/assets/admin/<x> → share/admin-assets/<x>（应用内同一映射）----
+    # 兼容规格 e2e 断言里的 /assets/admin.css（直接指向 admin-assets/admin.css）
+    location = /assets/admin.css {
+        alias /opt/pagella/share/admin-assets/admin.css;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    location = /assets/admin.js {
+        alias /opt/pagella/share/admin-assets/admin.js;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    location ^~ /assets/admin/ {
+        alias /opt/pagella/share/admin-assets/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # ---- 插件资源：/assets/plugins/<id>/<x> → share/plugins/<id>/assets/<x> ----
+    location ~ "^/assets/plugins/([a-z0-9-]{1,64})/(.+)$" {
+        alias /opt/pagella/share/plugins/$1/assets/$2;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # ---- 主题与其余静态资源：/assets/<x> → /opt/pagella/share/<x> ----
+    location /assets/ {
+        alias /opt/pagella/share/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # ---- 内部文件不对外：弱口令黑名单与迁移 SQL 也在 share/ 内，不能经 /assets/ 下载 ----
+    location ~ ^/assets/(weak-passwords\.txt|migrations/) {
+        return 404;
+    }
+
+    # ---- 媒体：/media/<x> → /var/lib/pagella/media/<x> ----
+    location /media/ {
+        alias /var/lib/pagella/media/;
+        add_header Cache-Control "public, max-age=2592000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # ---- v11 Tier 0 静态页：只能由内部 rewrite 进入 ----
+    location ^~ /static/ {
+        internal;
+        charset utf-8;
+        root /var/lib/pagella;
+        add_header Cache-Control "public, max-age=0, must-revalidate" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # ---- 回源：守卫 1（带 __Host-sid）/ 守卫 2（带查询串）与未命中静态页的请求 ----
+    location @zime {
+        proxy_pass http://zime;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_max_temp_file_size 8m;
+    }
+
+    # ---- 主 location：Tier 0 守卫 + 静态探针（本块内不写 add_header，避免屏蔽 server 级响应头）----
+    location / {
+        # 守卫命中时用 error_page 418 内部跳转到 @zime（rewrite 的替换串不支持命名 location）
+        error_page 418 = @zime;
+        if ($zime_has_sid) {
+            return 418;
+        }
+        if ($is_args) {
+            return 418;
+        }
+        if (-f $document_root/static$uri/index.html) {
+            rewrite ^ /static$uri/index.html last;
+        }
+        proxy_pass http://zime;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

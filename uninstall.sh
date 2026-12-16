@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Pagella 裸机卸载脚本（版本 0.1.6）
+#
+# 用法：sudo bash uninstall.sh [--purge] [--yes]
+#   --purge  同时删除数据目录 /var/lib/pagella 与配置目录 /etc/pagella（不可恢复！默认保留）
+#   --yes    非交互模式（不询问确认；--purge 时请务必确认已自行备份数据库）
+#
+# 默认行为（安全）：
+#   - 停止并禁用 systemd 服务、删除 unit 文件并 daemon-reload
+#   - 删除 /opt/pagella（二进制与 share）
+#   - 删除 /etc/nginx/conf.d/pagella.conf（若存在）
+#   - **保留** /var/lib/pagella（数据库、媒体、静态页、备份）与 /etc/pagella（配置）
+#   - 不删除 pagella 系统用户（避免影响保留数据目录的属主）
+
+set -euo pipefail
+
+PREFIX="/opt/pagella"
+DATA_DIR="/var/lib/pagella"
+CONF_DIR="/etc/pagella"
+UNIT_PATH="/etc/systemd/system/pagella.service"
+NGINX_CONF="/etc/nginx/conf.d/pagella.conf"
+SERVICE_USER="pagella"
+
+PURGE=0
+ASSUME_YES=0
+for arg in "$@"; do
+    case "$arg" in
+        --purge) PURGE=1 ;;
+        --yes|-y) ASSUME_YES=1 ;;
+        -h|--help)
+            sed -n '2,13p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "[uninstall] 未知参数：$arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+log()  { printf '[uninstall] %s\n' "$*"; }
+warn() { printf '[uninstall][WARN] %s\n' "$*" >&2; }
+err()  { printf '[uninstall][ERROR] %s\n' "$*" >&2; }
+
+if [ "$(id -u)" -ne 0 ]; then
+    err "请以 root 运行：sudo bash uninstall.sh"
+    exit 1
+fi
+
+if [ "$PURGE" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ]; then
+    printf '⚠ --purge 将删除 %s 与 %s（数据库、媒体、备份、配置全部不可恢复）。\n' "$DATA_DIR" "$CONF_DIR"
+    printf '先自行备份（例如：sudo /opt/pagella/bin/pagella backup 或 cp -a %s/db/ /your/backup），再输入 yes 继续：' "$DATA_DIR"
+    read -r ans || true
+    if [ "$ans" != "yes" ]; then
+        err "已取消"
+        exit 1
+    fi
+fi
+
+# 1) 停止并禁用服务
+if command -v systemctl >/dev/null 2>&1; then
+    if systemctl list-unit-files 2>/dev/null | grep -q '^pagella\.service'; then
+        systemctl disable --now pagella >/dev/null 2>&1 || warn "停止 pagella 服务失败（可能未在运行）"
+        log "已停止并禁用 pagella 服务"
+    fi
+    rm -f "$UNIT_PATH"
+    systemctl daemon-reload || true
+    systemctl reset-failed pagella >/dev/null 2>&1 || true
+    log "已移除 systemd unit：${UNIT_PATH}"
+else
+    warn "系统没有 systemctl，跳过服务停止"
+fi
+
+# 2) 删除程序目录
+if [ -d "$PREFIX" ]; then
+    rm -rf "$PREFIX"
+    log "已删除 ${PREFIX}"
+fi
+if [ -L /usr/local/bin/pagella ]; then
+    rm -f /usr/local/bin/pagella
+    log "已移除符号链接 /usr/local/bin/pagella"
+fi
+
+# 3) Nginx 配置
+if [ -f "$NGINX_CONF" ]; then
+    rm -f "$NGINX_CONF"
+    log "已删除 ${NGINX_CONF}（请自行执行 nginx -t && systemctl reload nginx）"
+fi
+
+# 4) 数据与配置
+if [ "$PURGE" -eq 1 ]; then
+    rm -rf "$DATA_DIR" "$CONF_DIR"
+    log "已按 --purge 删除 ${DATA_DIR} 与 ${CONF_DIR}"
+    if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+        userdel "$SERVICE_USER" >/dev/null 2>&1 || warn "删除用户 ${SERVICE_USER} 失败（可能有进程仍在运行）"
+    fi
+    if getent group "$SERVICE_USER" >/dev/null 2>&1; then
+        groupdel "$SERVICE_USER" >/dev/null 2>&1 || true
+    fi
+else
+    log "已保留数据目录 ${DATA_DIR} 与配置目录 ${CONF_DIR}（如需彻底删除请重跑并加 --purge）"
+fi
+
+log "卸载完成"

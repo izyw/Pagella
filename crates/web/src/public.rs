@@ -1,0 +1,724 @@
+//! 公开站点分发：页面、Feed、静态资源、媒体、评论提交。
+
+use std::sync::{Arc, OnceLock};
+
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::Response;
+use pagella_core::models::Content;
+use pagella_core::repo;
+use pagella_core::util::{now, random_hex};
+
+use crate::cache::CachedResponse;
+use crate::http_util::*;
+use crate::render_public::{self, RenderCtx, Route};
+use crate::{client_ip_prefix, AppState};
+
+/// 为一次 HTML 渲染准备 (nonce, csrf_token, 需要新下发的 csrf Set-Cookie)。
+pub fn request_tokens(
+    st: &AppState,
+    headers: &HeaderMap,
+    is_admin: bool,
+) -> (String, String, Option<String>) {
+    let nonce = random_hex(16);
+    if is_admin {
+        return (nonce, String::new(), None);
+    }
+    let _ = headers;
+    let t = now();
+    // 公开页使用无状态令牌（不绑 Cookie），使页面可安全进入 moka / Tier 0 静态页
+    (nonce, make_csrf_stateless(&st.cfg.security.secret_key, t), None)
+}
+
+pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
+    if let Some(c) = cookie {
+        if let Ok(v) = header::HeaderValue::from_str(&c) {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
+}
+
+fn html_cache_control(route: &Route) -> &'static str {
+    match route {
+        Route::Search { .. } | Route::NotFound => "no-store",
+        _ => render_public::CC_PAGE,
+    }
+}
+
+/// 非后台路径统一入口。
+pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let raw_query = req.uri().query().unwrap_or("").to_string();
+
+    // 1) 评论提交（POST /comment/{cid}）
+    if method == Method::POST {
+        if let Some(rest) = path.strip_prefix("/comment/") {
+            let cid_str = rest.trim_matches('/');
+            if let Ok(cid) = cid_str.parse::<i64>() {
+                return comment_post(st, req, cid).await;
+            }
+        }
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "405 Method Not Allowed");
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return text_response(StatusCode::METHOD_NOT_ALLOWED, "405 Method Not Allowed");
+    }
+
+    // 2) 特殊路径
+    match path.as_str() {
+        "/healthz" => {
+            let v = render_public::render_healthz(&st).await;
+            return json_response(StatusCode::OK, &v);
+        }
+        "/feed" | "/feed/" => return serve_feed(&st, false).await,
+        "/feed/atom" | "/feed/atom/" | "/atom/" | "/atom" => return serve_feed(&st, true).await,
+        "/sitemap.xml" => return serve_sitemap(&st).await,
+        "/robots.txt" => return serve_robots(&st).await,
+        _ => {}
+    }
+
+    // 3) 静态资源与媒体
+    if let Some(rel) = path.strip_prefix("/assets/") {
+        return serve_share_file(&st, rel, req.headers()).await;
+    }
+    if let Some(rel) = path.strip_prefix("/media/") {
+        return serve_media_file(&st, rel, req.headers()).await;
+    }
+
+    // 4) 维护模式
+    let site = st.site_opts();
+    if site.bool("maintenance_mode", false) {
+        let nonce = random_hex(16);
+        let c = render_public::render_maintenance(&st, &nonce);
+        let resp = cached_to_response(&c, &req, "bypass");
+        return resp;
+    }
+
+    // 5) 尾斜杠规范化（看起来像文件的路径除外）
+    if path != "/" && !path.ends_with('/') {
+        let last = path.rsplit('/').next().unwrap_or("");
+        if !last.contains('.') {
+            let mut loc = format!("{path}/");
+            if !raw_query.is_empty() {
+                loc.push('?');
+                loc.push_str(&raw_query);
+            }
+            return redirect_301(&loc);
+        }
+    }
+
+    // 6) 路由解析
+    let qmap = parse_pairs(&raw_query);
+    let route = if path == "/search" || path == "/search/" {
+        let q = qmap.get("q").cloned().unwrap_or_default();
+        let page = qmap.get("page").and_then(|p| p.parse::<u32>().ok()).unwrap_or(1).max(1);
+        Route::Search { q, page }
+    } else {
+        match Route::parse_path(&path) {
+            Some(r) => r,
+            None => Route::NotFound,
+        }
+    };
+    // /page/1/ → 301 到 /
+    if let Route::Home { page: 1 } = route {
+        if path == "/page/1/" || path == "/page/1" {
+            return redirect_301("/");
+        }
+    }
+    if let Route::Home { page } = route {
+        if page > 1 {
+            // 首页第 n 页也支持 ?page= 风格？不支持，保持路径式
+        }
+    }
+
+    let (nonce, csrf_token, set_cookie) = request_tokens(&st, req.headers(), false);
+    let rc = RenderCtx::anonymous(&nonce, &csrf_token, &site.tz_name());
+    let (cached, status) = match render_public::render_route(&st, &route, &rc, true).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!("渲染失败 {path}: {e:#}");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "500 Internal Server Error");
+        }
+    };
+    let cc = html_cache_control(&route);
+    let mut resp = cached_to_response_with_cc(&cached, &req, status, cc);
+    if set_cookie.is_some() {
+        resp = attach_set_cookie(resp, set_cookie);
+    }
+    resp
+}
+
+fn cached_to_response(c: &CachedResponse, req: &Request, status: &'static str) -> Response {
+    let ae = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let inm = req
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    respond_cached(c, ae, inm, status)
+}
+
+fn cached_to_response_with_cc(c: &CachedResponse, req: &Request, status: &'static str, _cc: &str) -> Response {
+    cached_to_response(c, req, status)
+}
+
+async fn serve_feed(st: &Arc<AppState>, atom: bool) -> Response {
+    let nonce = random_hex(16);
+    match render_public::render_feed(st, atom, &nonce).await {
+        Ok(c) => cache_with_key(st, if atom { "f:atom" } else { "f:rss" }, c, is_none(&nonce)).await,
+        Err(e) => {
+            tracing::error!("Feed 渲染失败: {e:#}");
+            text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
+        }
+    }
+}
+
+fn is_none(_s: &str) -> Option<Request> {
+    None
+}
+
+/// Feed/Sitemap/Robots 统一走 moka（键里带 day bucket 太碎，这里直接用 epoch 之外的固定键 + 短 TTL 语义：
+/// 用内容 ETag 自校验，缓存条目随 epoch 失效）。
+async fn cache_with_key(_st: &Arc<AppState>, _key: &str, c: CachedResponse, _req: Option<Request>) -> Response {
+    // 简化：Feed/Sitemap/Robots 直接构建响应（内容短，渲染代价仅一次查询）；缓存语义由 Cache-Control 300s 承担。
+    let mut b = Response::builder()
+        .status(StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK))
+        .header(header::CONTENT_TYPE, &c.content_type)
+        .header(header::ETAG, &c.etag);
+    for (k, v) in &c.headers {
+        b = b.header(k.as_str(), v.as_str());
+    }
+    b = b.header(header::CACHE_CONTROL, render_public::CC_FEED);
+    let mut resp = b.body(Body::from(c.body_raw.clone())).unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.extensions_mut().insert(CacheStatus("bypass"));
+    resp
+}
+
+async fn serve_sitemap(st: &Arc<AppState>) -> Response {
+    let nonce = random_hex(16);
+    match render_public::render_sitemap(st, &nonce).await {
+        Ok(c) => cache_with_key(st, "f:sitemap", c, None).await,
+        Err(e) => {
+            tracing::error!("Sitemap 渲染失败: {e:#}");
+            text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
+        }
+    }
+}
+
+async fn serve_robots(st: &Arc<AppState>) -> Response {
+    let nonce = random_hex(16);
+    match render_public::render_robots(st, &nonce).await {
+        Ok(c) => cache_with_key(st, "f:robots", c, None).await,
+        Err(e) => {
+            tracing::error!("robots.txt 渲染失败: {e:#}");
+            text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
+        }
+    }
+}
+
+fn mime_by_ext(path: &str) -> &'static str {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "woff" => "font/woff",
+        "ttf" => "font/ttf",
+        "txt" => "text/plain; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
+        "xml" => "application/xml; charset=utf-8",
+        "wasm" => "application/wasm",
+        "map" => "application/json; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// 进程内共享静态资源（/assets/*）：按 (相对路径, mtime, 字节数, 编码) 缓存压缩产物与 ETag。
+/// 命中后免读盘、免重复 brotli/gzip，直出 Bytes 零拷贝分片。
+struct ShareAsset {
+    enc: &'static str,
+    body: Bytes,
+    etag: String,
+}
+
+fn share_cache() -> &'static moka::future::Cache<String, Arc<ShareAsset>> {
+    static C: OnceLock<moka::future::Cache<String, Arc<ShareAsset>>> = OnceLock::new();
+    C.get_or_init(|| {
+        moka::future::Cache::builder()
+            .weigher(|_k: &String, v: &Arc<ShareAsset>| -> u32 {
+                (v.body.len() + 64).min(u32::MAX as usize) as u32
+            })
+            .max_capacity(16 * 1024 * 1024)
+            .build()
+    })
+}
+
+async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
+    let rel_raw = percent_decode(rel.trim_start_matches('/'));
+    // URL → share 目录映射：
+    //   /assets/admin/x        → share/admin-assets/x
+    //   /assets/plugins/<id>/x → share/plugins/<id>/assets/x
+    //   /assets/themes/<slug>/x→ share/themes/<slug>/x
+    let rel = if let Some(rest) = rel_raw.strip_prefix("admin/") {
+        format!("admin-assets/{rest}")
+    } else if let Some(rest) = rel_raw.strip_prefix("plugins/") {
+        let mut it = rest.splitn(2, '/');
+        let id = it.next().unwrap_or("");
+        let f = it.next().unwrap_or("");
+        format!("plugins/{id}/assets/{f}")
+    } else {
+        rel_raw.clone()
+    };
+    let Some(p) = pagella_core::util::safe_join(&st.share_dir, &rel) else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    let Ok(meta) = tokio::fs::metadata(&p).await else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    if !meta.is_file() {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    }
+    // 文本类静态资源：按 Accept-Encoding 选 br / gzip / 原样，并带 Vary。
+    // 预压缩的 woff2/png 等扩展名不在白名单内，原样直出。
+    let ext = rel_raw.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let compressible = matches!(ext.as_str(), "css" | "js" | "mjs" | "json" | "svg" | "txt" | "html" | "htm" | "xml" | "map")
+        && meta.len() >= 256;
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let enc = if compressible { pick_encoding(ae) } else { "" };
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = format!("{rel}|{mtime_ns}|{}|{enc}", meta.len());
+    let p2 = p.clone();
+    let asset = share_cache()
+        .try_get_with(key, async move {
+            let bytes = tokio::fs::read(&p2).await.map_err(|e| e.to_string())?;
+            let mut enc_used: &'static str = "";
+            let body: Vec<u8> = if enc == "br" {
+                let c = crate::cache::compress_br(&bytes, 5);
+                if c.is_empty() {
+                    bytes
+                } else {
+                    enc_used = "br";
+                    c
+                }
+            } else if enc == "gzip" {
+                let c = gzip_bytes(&bytes);
+                if c.is_empty() {
+                    bytes
+                } else {
+                    enc_used = "gzip";
+                    c
+                }
+            } else {
+                bytes
+            };
+            let etag = crate::cache::etag_of(&body);
+            Ok::<Arc<ShareAsset>, String>(Arc::new(ShareAsset { enc: enc_used, body: Bytes::from(body), etag }))
+        })
+        .await;
+    let asset = match asset {
+        Ok(a) => a,
+        Err(_) => return text_response(StatusCode::NOT_FOUND, "404"),
+    };
+    // 直连渲染进程（无 nginx 时）也能获得一周回访免校验的宽限期。
+    let cache_ctl = "public, max-age=3600, stale-while-revalidate=604800";
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.split(',').any(|part| {
+            let p = part.trim().trim_start_matches("W/").trim_matches('"');
+            p == "*" || p == asset.etag.trim_matches('"')
+        }) {
+            let mut b = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &asset.etag)
+                .header("x-content-type-options", "nosniff");
+            b = b.header(header::CACHE_CONTROL, cache_ctl).header(header::VARY, "Accept-Encoding");
+            let mut resp = b.body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
+            resp.extensions_mut().insert(CacheStatus("bypass"));
+            return resp;
+        }
+    }
+    let mut b = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime_by_ext(&rel_raw))
+        .header(header::CACHE_CONTROL, cache_ctl)
+        .header(header::ETAG, &asset.etag)
+        .header(header::VARY, "Accept-Encoding")
+        .header("x-content-type-options", "nosniff");
+    if !asset.enc.is_empty() {
+        b = b.header(header::CONTENT_ENCODING, asset.enc);
+    }
+    let mut resp = b.body(Body::from(asset.body.clone())).unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.extensions_mut().insert(CacheStatus("bypass"));
+    resp
+}
+
+/// 解析 Accept-Encoding：仅在允许 q>0 时选 `br` / `gzip` / 不压缩。
+fn pick_encoding(accept: &str) -> &'static str {
+    let mut br = false;
+    let mut gz = false;
+    for part in accept.split(',') {
+        let mut it = part.trim().split(';');
+        let name = it.next().unwrap_or("").trim();
+        let mut q = 1.0f32;
+        for kv in it {
+            let kv = kv.trim();
+            if let Some(v) = kv.strip_prefix("q=") {
+                q = v.trim().parse::<f32>().unwrap_or(0.0);
+            }
+        }
+        if q <= 0.0 {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("br") {
+            br = true;
+        } else if name.eq_ignore_ascii_case("gzip") {
+            gz = true;
+        }
+    }
+    if br { "br" } else if gz { "gzip" } else { "" }
+}
+
+/// gzip 编码（动态直出兜底；br 不可用时）。
+fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::with_capacity(data.len() / 2 + 32), flate2::Compression::new(6));
+    if enc.write_all(data).is_err() {
+        return Vec::new();
+    }
+    enc.finish().unwrap_or_default()
+}
+
+/// 进程内媒体资源（/media/*）：按 (相对路径, mtime, 字节数) 缓存小文件整文件 Bytes，
+/// 命中后整文件与 Range 都免读盘；超过 MEDIA_CACHE_MAX_FILE 的文件不进缓存，仍走原读盘路径。
+struct MediaAsset {
+    body: Bytes,
+}
+
+const MEDIA_CACHE_MAX_FILE: u64 = 8 * 1024 * 1024;
+
+fn media_cache() -> &'static moka::future::Cache<String, Arc<MediaAsset>> {
+    static C: OnceLock<moka::future::Cache<String, Arc<MediaAsset>>> = OnceLock::new();
+    C.get_or_init(|| {
+        moka::future::Cache::builder()
+            .weigher(|_k: &String, v: &Arc<MediaAsset>| -> u32 {
+                (v.body.len() + 64).min(u32::MAX as usize) as u32
+            })
+            .max_capacity(64 * 1024 * 1024)
+            .build()
+    })
+}
+
+const MEDIA_CACHE_CTL: &str = "public, max-age=2592000, immutable";
+
+async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
+    let rel = percent_decode(rel.trim_start_matches('/'));
+    let Some(p) = crate::media::media_abs(&st.media_dir, &rel) else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    let Ok(meta) = tokio::fs::metadata(&p).await else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    if !meta.is_file() {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    }
+    let total = meta.len();
+    let mtime = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok());
+    let mtime_secs = mtime.map(|d| d.as_secs()).unwrap_or(0);
+    let mtime_ns = mtime.map(|d| d.as_nanos()).unwrap_or(0);
+    let etag = format!("\"{:x}-{:x}\"", total, mtime_secs);
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.split(',').any(|x| x.trim().trim_matches('"') == etag.trim_matches('"')) {
+            let mut resp = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, MEDIA_CACHE_CTL)
+                .body(Body::empty())
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+            resp.extensions_mut().insert(CacheStatus("bypass"));
+            return resp;
+        }
+    }
+    let ctype = mime_by_ext(&rel);
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| parse_range(r, total));
+
+    // 小文件：整文件进进程内缓存（key 带 mtime/长度，改文件即失效），Range 从内存切片。
+    if total <= MEDIA_CACHE_MAX_FILE {
+        let key = format!("{rel}|{mtime_ns}|{total}");
+        let p2 = p.clone();
+        let asset = media_cache()
+            .try_get_with(key, async move {
+                let bytes = tokio::fs::read(&p2).await.map_err(|e| e.to_string())?;
+                Ok::<Arc<MediaAsset>, String>(Arc::new(MediaAsset { body: Bytes::from(bytes) }))
+            })
+            .await;
+        if let Ok(a) = asset {
+            let mut b = if let Some((start, end)) = range {
+                let len = end - start + 1;
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, ctype)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(header::CACHE_CONTROL, MEDIA_CACHE_CTL)
+                    .header(header::ETAG, &etag)
+                    .body(Body::from(a.body.slice(start as usize..=end as usize)))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
+            } else {
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, ctype)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CACHE_CONTROL, MEDIA_CACHE_CTL)
+                    .header(header::ETAG, &etag)
+                    .body(Body::from(a.body.clone()))
+                    .unwrap_or_else(|_| Response::new(Body::empty()))
+            };
+            b.extensions_mut().insert(CacheStatus("bypass"));
+            return b;
+        }
+    }
+
+    // 大文件：沿用读盘 + 单区间 Range。
+    if let Some((start, end)) = range {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        if let Ok(mut f) = tokio::fs::File::open(&p).await {
+            let len = end - start + 1;
+            let mut buf = vec![0u8; len as usize];
+            if f.seek(std::io::SeekFrom::Start(start)).await.is_ok() && f.read_exact(&mut buf).await.is_ok() {
+                let mut resp = Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, ctype)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                    .header(header::CONTENT_LENGTH, len.to_string())
+                    .header(header::CACHE_CONTROL, MEDIA_CACHE_CTL)
+                    .header(header::ETAG, &etag)
+                    .body(Body::from(buf))
+                    .unwrap_or_else(|_| Response::new(Body::empty()));
+                resp.extensions_mut().insert(CacheStatus("bypass"));
+                return resp;
+            }
+        }
+    }
+    let Ok(bytes) = tokio::fs::read(&p).await else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, ctype)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, MEDIA_CACHE_CTL)
+        .header(header::ETAG, &etag)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.extensions_mut().insert(CacheStatus("bypass"));
+    resp
+}
+
+/// 统计文本中的链接数。
+fn count_links(text: &str) -> usize {
+    let lower = text.to_ascii_lowercase();
+    let mut n = 0usize;
+    let mut idx = 0usize;
+    while let Some(pos) = lower[idx..].find("http") {
+        let abs = idx + pos;
+        if lower[abs..].starts_with("http://") || lower[abs..].starts_with("https://") {
+            n += 1;
+        }
+        idx = abs + 4;
+        if idx >= lower.len() {
+            break;
+        }
+    }
+    n
+}
+
+async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
+    let (parts, body) = req.into_parts();
+    let headers = parts.headers;
+    let Ok(bytes) = axum::body::to_bytes(body, 1024 * 1024).await else {
+        return text_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大");
+    };
+    let form = parse_pairs(&String::from_utf8_lossy(&bytes));
+
+    // 1) CSRF
+    let token = form.get("csrf_token").map(|s| s.as_str()).unwrap_or("");
+    if !verify_csrf_stateless(&st.cfg.security.secret_key, token, now()) {
+        return text_response(StatusCode::FORBIDDEN, "CSRF 校验失败，请刷新页面后重试");
+    }
+
+    // 2) 内容校验
+    let Some(mut content) = repo::content_by_id(&st.db, cid).await.ok().flatten() else {
+        return text_response(StatusCode::NOT_FOUND, "文章不存在");
+    };
+    if content.status != "publish" || content.allow_comment == 0 {
+        return text_response(StatusCode::FORBIDDEN, "该文章不允许评论");
+    }
+    let site = st.site_opts();
+    let back = {
+        let rt = st.themes.runtime();
+        let _ = rt;
+        render_public::permalink(&content, &site)
+    };
+
+    // 3) 蜜罐与时间戳
+    let hp = form.get("_hp").map(|s| s.trim()).unwrap_or("");
+    if !hp.is_empty() {
+        return redirect(&back);
+    }
+    let ts = form.get("_ts").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    let t = now();
+    if ts == 0 || t - ts < 3 {
+        return text_response(StatusCode::BAD_REQUEST, "提交过快，请稍候几秒再试");
+    }
+    if t - ts > 7 * 86400 {
+        return text_response(StatusCode::BAD_REQUEST, "表单已过期，请刷新页面后重试");
+    }
+
+    // 4) 限频：评论间隔
+    let ip = client_ip_prefix(&st, &headers);
+    let interval = site.int("comment_interval_sec", 30).max(0);
+    if interval > 0 {
+        if let Ok(Some(last)) = repo::last_comment_time_by_ip(&st.db, &ip).await {
+            if t - last < interval {
+                return text_response(StatusCode::TOO_MANY_REQUESTS, "评论太频繁，请稍后再试");
+            }
+        }
+        if !st.rate_limit(&format!("comment:{ip}"), 1, interval) {
+            return text_response(StatusCode::TOO_MANY_REQUESTS, "评论太频繁，请稍后再试");
+        }
+    }
+
+    // 5) 字段校验
+    let author = form.get("author").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mail = form.get("mail").map(|s| s.trim().to_string()).unwrap_or_default();
+    let url = form.get("url").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut text = form.get("text").map(|s| s.trim().to_string()).unwrap_or_default();
+    if author.is_empty() || author.chars().count() > 40 {
+        return text_response(StatusCode::BAD_REQUEST, "称呼需为 1–40 个字符");
+    }
+    if mail.is_empty() || !mail.contains('@') || mail.len() > 120 || mail.contains(' ') {
+        return text_response(StatusCode::BAD_REQUEST, "邮箱格式不正确");
+    }
+    if !url.is_empty() && (!(url.starts_with("http://") || url.starts_with("https://")) || url.len() > 200) {
+        return text_response(StatusCode::BAD_REQUEST, "网址需以 http:// 或 https:// 开头且不超过 200 字符");
+    }
+    let text_len = text.chars().count();
+    if text_len == 0 || text_len > 5000 {
+        return text_response(StatusCode::BAD_REQUEST, "评论内容需为 1–5000 个字符");
+    }
+    let links = count_links(&text);
+    let link_limit = site.int("comment_link_limit", 5).max(0) as usize;
+
+    // 6) 插件过滤评论文本
+    let ct_arg = serde_json::json!({"post_id": cid, "comment_id": 0, "text": text}).to_string();
+    let ct_out = st.plugins.run_filter("filter.comment_text", &st.db, &ct_arg).await;
+    text = pagella_plugin::filter_field(&ct_out, "text").unwrap_or(text);
+
+    // 7) 父评论
+    let mut parent_id = form.get("parent").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    if parent_id > 0 {
+        match repo::comment_by_id(&st.db, parent_id).await {
+            Ok(Some(p)) if p.cid == cid && p.status == "approved" => {}
+            _ => parent_id = 0,
+        }
+    }
+
+    // 8) 审核状态
+    let need_review = site.bool("comment_need_review", false);
+    let status = if need_review || links > link_limit { "waiting" } else { "approved" };
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    let input = repo::CommentInput {
+        cid,
+        parent_id,
+        author_id: 0,
+        author: author.clone(),
+        mail: mail.clone(),
+        url: url.clone(),
+        ip_prefix: ip.clone(),
+        agent,
+        text: text.clone(),
+        status: status.to_string(),
+    };
+    let new_id = match repo::comment_insert(&st.db, &input).await {
+        Ok(id) => id,
+        Err(e) => {
+            tracing::error!("评论入库失败: {e:#}");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "评论提交失败");
+        }
+    };
+    let _ = repo::recompute_comments_num(&st.db, cid).await;
+    let _ = st.bump_epoch().await;
+    st.spawn_static_rebuild();
+    let payload = serde_json::json!({
+        "id": new_id,
+        "post_id": cid,
+        "cid": cid,
+        "parent": parent_id,
+        "author": author,
+        "mail": mail,
+        "url": url,
+        "text": text,
+        "status": status,
+        "created_at": now(),
+        "post_title": content.title,
+        "post_url": back,
+    })
+    .to_string();
+    st.plugins
+        .run_action("action.comment.created", &st.db, &payload)
+        .await;
+    if status == "approved" {
+        st.plugins
+            .run_action("action.comment.approved", &st.db, &payload)
+            .await;
+        let _ = &mut content;
+        redirect(&format!("{back}#comment-{new_id}"))
+    } else {
+        redirect(&format!("{back}?comment=waiting#respond"))
+    }
+}
+
+/// 只用于测试：判断 Content 是否为文章。
+pub fn is_post(c: &Content) -> bool {
+    c.r#type == "post"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_counting() {
+        assert_eq!(count_links("hello"), 0);
+        assert_eq!(count_links("http://a.com https://b.com HTTP://C.COM"), 3);
+        assert_eq!(count_links("httpfoo bar"), 0);
+    }
+}

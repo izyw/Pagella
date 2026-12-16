@@ -1,0 +1,408 @@
+//! HTTP 小工具：Cookie / CSRF / 表单解析 / 响应构造 / 安全头。
+
+use std::collections::HashMap;
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use crate::cache::CachedResponse;
+use pagella_core::util::{constant_time_eq, hmac_sha256_hex, sign_cookie, verify_cookie};
+
+pub const SID_COOKIE: &str = "__Host-sid";
+pub const CSRF_COOKIE: &str = "__Host-csrf";
+pub const TWOFA_COOKIE: &str = "__Host-2fa";
+
+/// 解析 Cookie 请求头。
+pub fn cookie_map(headers: &HeaderMap) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for hv in headers.get_all(header::COOKIE).iter() {
+        let Ok(s) = hv.to_str() else { continue };
+        for part in s.split(';') {
+            let part = part.trim();
+            if let Some((k, v)) = part.split_once('=') {
+                out.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+    cookie_map(headers).remove(name).filter(|v| !v.is_empty())
+}
+
+/// 构造 Set-Cookie（统一 `__Host-` 口径：Secure + Path=/ + HttpOnly + SameSite=Lax，无 Domain）。
+pub fn set_cookie(name: &str, value: &str, max_age: Option<i64>, http_only: bool) -> String {
+    let mut s = format!("{name}={value}; Path=/; Secure; SameSite=Lax");
+    if http_only {
+        s.push_str("; HttpOnly");
+    }
+    if let Some(age) = max_age {
+        s.push_str(&format!("; Max-Age={age}"));
+    }
+    s
+}
+
+pub fn clear_cookie(name: &str) -> String {
+    let mut s = format!("{name}=; Path=/; Secure; SameSite=Lax; Max-Age=0");
+    if name.starts_with("__Host-") {
+        s.push_str("; HttpOnly");
+    }
+    s
+}
+
+/// percent 解码（`+` 视作空格由调用方处理）。
+pub fn percent_decode(s: &str) -> String {
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .to_string()
+}
+
+/// 解析 `a=1&b=2` 形式的 query 或 urlencoded 表单。
+pub fn parse_pairs(s: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = percent_decode(&k.replace('+', " "));
+        let val = percent_decode(&v.replace('+', " "));
+        if !key.is_empty() {
+            out.insert(key, val);
+        }
+    }
+    out
+}
+
+/// 把查询串编码成 `k=v&...`（值做严格 percent 编码）。
+pub fn encode_query(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| {
+            format!(
+                "{}={}",
+                percent_encoding::utf8_percent_encode(k, percent_encoding::NON_ALPHANUMERIC),
+                percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+pub fn path_encode_seg(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+}
+
+/// CSRF 同步令牌：`{ts_hex}.{hmac(secret, "csrf:{cookie}:{ts_hex}")}`，绑定 `__Host-csrf` 随机值。
+pub fn make_csrf(secret: &str, cookie_val: &str, now_ts: i64) -> String {
+    let ts = format!("{now_ts:x}");
+    let mac = hmac_sha256_hex(
+        secret.as_bytes(),
+        format!("csrf:{cookie_val}:{ts}").as_bytes(),
+    );
+    format!("{ts}.{mac}")
+}
+
+/// 校验 CSRF 令牌（有效期 4 小时，允许 120 秒时钟偏差）。
+pub fn verify_csrf(secret: &str, cookie_val: Option<&str>, token: &str, now_ts: i64) -> bool {
+    let Some(cookie_val) = cookie_val.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let Some((ts_hex, mac)) = token.split_once('.') else {
+        return false;
+    };
+    let Ok(ts) = i64::from_str_radix(ts_hex, 16) else {
+        return false;
+    };
+    if now_ts - ts > 4 * 3600 || ts - now_ts > 120 {
+        return false;
+    }
+    let expect = hmac_sha256_hex(
+        secret.as_bytes(),
+        format!("csrf:{cookie_val}:{ts_hex}").as_bytes(),
+    );
+    constant_time_eq(mac.as_bytes(), expect.as_bytes())
+}
+
+/// 公开页（文章评论表单）的无状态 CSRF 令牌：仅绑时间戳，不绑 Cookie，
+/// 以便页面可被 moka / Tier 0 静态页全站共享；窗口 7 天（评论成功后静态页会随 epoch 重建刷新）。
+pub const PUBLIC_CSRF_TTL_SECS: i64 = 7 * 86400;
+
+pub fn make_csrf_stateless(secret: &str, now_ts: i64) -> String {
+    let ts = format!("{now_ts:x}");
+    let mac = hmac_sha256_hex(secret.as_bytes(), format!("csrf:pub:{ts}").as_bytes());
+    format!("{ts}.{mac}")
+}
+
+pub fn verify_csrf_stateless(secret: &str, token: &str, now_ts: i64) -> bool {
+    let Some((ts_hex, mac)) = token.split_once('.') else {
+        return false;
+    };
+    let Ok(ts) = i64::from_str_radix(ts_hex, 16) else {
+        return false;
+    };
+    if now_ts - ts > PUBLIC_CSRF_TTL_SECS || ts - now_ts > 120 {
+        return false;
+    }
+    let expect = hmac_sha256_hex(secret.as_bytes(), format!("csrf:pub:{ts_hex}").as_bytes());
+    constant_time_eq(mac.as_bytes(), expect.as_bytes())
+}
+
+/// 2FA 待验证凭据（绑定用户 id，5 分钟有效）。
+pub fn make_2fa_ticket(secret: &str, uid: i64, now_ts: i64) -> String {
+    sign_cookie(secret, &format!("2fa:{uid}:{now_ts}"))
+}
+
+pub fn verify_2fa_ticket(secret: &str, ticket: &str, now_ts: i64) -> Option<i64> {
+    let v = verify_cookie(secret, ticket)?;
+    let parts: Vec<&str> = v.split(':').collect();
+    if parts.len() != 3 || parts[0] != "2fa" {
+        return None;
+    }
+    let uid: i64 = parts[1].parse().ok()?;
+    let ts: i64 = parts[2].parse().ok()?;
+    if now_ts - ts > 300 || ts - now_ts > 60 {
+        return None;
+    }
+    Some(uid)
+}
+
+/// 重置密码令牌：绑定当前口令哈希片段，改密后自动失效。
+pub fn make_reset_token(secret: &str, uid: i64, pw_hash: &str, now_ts: i64) -> String {
+    let bound = format!("reset:{uid}:{now_ts}:{}", &pw_hash[..pw_hash.len().min(16)]);
+    sign_cookie(secret, &bound)
+}
+
+pub fn verify_reset_token(secret: &str, token: &str, pw_hash: &str, now_ts: i64) -> Option<i64> {
+    let v = verify_cookie(secret, token)?;
+    let parts: Vec<&str> = v.split(':').collect();
+    if parts.len() != 4 || parts[0] != "reset" {
+        return None;
+    }
+    let uid: i64 = parts[1].parse().ok()?;
+    let ts: i64 = parts[2].parse().ok()?;
+    let bound = parts[3];
+    if now_ts - ts > 1800 || ts - now_ts > 60 {
+        return None;
+    }
+    if bound != &pw_hash[..pw_hash.len().min(16)] {
+        return None;
+    }
+    Some(uid)
+}
+
+/// 构建 CSP（带 nonce）。
+/// 说明：`'unsafe-hashes'` + 该条 sha256 仅放行异步 CSS 的固定内联处理器
+/// `onload="this.media='all'"`（见主题 partials/head.html、defer_css.html），
+/// 不开放其它内联脚本；执行内容恒为常量，不接受外部数据。
+pub fn csp_with_nonce(nonce: &str) -> String {
+    format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}' 'unsafe-hashes' 'sha256-MhtPZXr7+LpJUY5qtMutB+qWfQtMaPccfe7QXtCcEYc='; style-src 'self' 'nonce-{nonce}'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    )
+}
+
+/// 无 nonce 的兜底 CSP（非 HTML 响应）。
+pub fn csp_base() -> String {
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'".to_string()
+}
+
+/// 安全响应头（除 CSP/HSTS 外）。
+pub fn security_headers() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+        ("cross-origin-opener-policy", "same-origin"),
+        ("cross-origin-resource-policy", "same-origin"),
+        ("strict-transport-security", "max-age=31536000; includeSubDomains"),
+    ]
+}
+
+/// 解析 Range: bytes=start-end（单区间）。返回 (start, end_inclusive)。
+pub fn parse_range(h: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = h.strip_prefix("bytes=")?;
+    let (a, b) = spec.split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    if a.is_empty() {
+        let n: u64 = b.trim().parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let n = n.min(total);
+        Some((total - n, total - 1))
+    } else {
+        let start: u64 = a.trim().parse().ok()?;
+        if start >= total {
+            return None;
+        }
+        let end = if b.trim().is_empty() {
+            total - 1
+        } else {
+            b.trim().parse::<u64>().ok()?.min(total - 1)
+        };
+        if end < start {
+            return None;
+        }
+        Some((start, end))
+    }
+}
+
+pub fn body_response(status: StatusCode, content_type: &str, body: impl Into<Body>) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .body(body.into())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+pub fn html_response(status: StatusCode, html: String, nonce: &str, cache_control: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, cache_control)
+        .header("content-security-policy", csp_with_nonce(nonce))
+        .body(Body::from(html))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+pub fn text_response(status: StatusCode, text: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(text.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+pub fn json_response(status: StatusCode, v: &serde_json::Value) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(v.to_string()))
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+pub fn redirect(location: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::SEE_OTHER)
+        .header(header::LOCATION, location)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+pub fn redirect_301(location: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(header::LOCATION, location)
+        .body(Body::empty())
+        .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// 用 `CachedResponse` 应答：处理 If-None-Match → 304 与 Accept-Encoding: br。
+pub fn respond_cached(c: &CachedResponse, accept_encoding: &str, if_none_match: Option<&str>, cache_status: &'static str) -> Response {
+    let mut etag_matches = false;
+    if let Some(inm) = if_none_match {
+        let want = c.etag.trim_matches('"');
+        for part in inm.split(',') {
+            let p = part.trim().trim_start_matches("W/").trim_matches('"');
+            if p == "*" || p == want {
+                etag_matches = true;
+                break;
+            }
+        }
+    }
+    if etag_matches {
+        let mut b = Response::builder().status(StatusCode::NOT_MODIFIED);
+        b = b.header(header::ETAG, &c.etag);
+        for (k, v) in &c.headers {
+            if !k.eq_ignore_ascii_case("content-type") {
+                b = b.header(k.as_str(), v.as_str());
+            }
+        }
+        b = b.header(header::VARY, "Accept-Encoding");
+        let mut resp = b.body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
+        resp.extensions_mut().insert(CacheStatus(cache_status));
+        return resp;
+    }
+    let use_br = !c.body_br.is_empty() && accept_encoding.split(',').any(|e| e.trim().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("br"));
+    let body = if use_br { c.body_br.clone() } else { c.body_raw.clone() };
+    let mut b = Response::builder()
+        .status(StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK))
+        .header(header::CONTENT_TYPE, &c.content_type)
+        .header(header::ETAG, &c.etag);
+    for (k, v) in &c.headers {
+        if !k.eq_ignore_ascii_case("etag") {
+            b = b.header(k.as_str(), v.as_str());
+        }
+    }
+    if use_br {
+        b = b.header(header::CONTENT_ENCODING, "br");
+    }
+    b = b.header(header::VARY, "Accept-Encoding");
+    let mut resp = b.body(Body::from(body)).unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.extensions_mut().insert(CacheStatus(cache_status));
+    resp
+}
+
+/// 响应扩展：缓存状态（hit / miss / bypass），供访问日志读取。
+#[derive(Clone, Copy, Debug)]
+pub struct CacheStatus(pub &'static str);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csrf_roundtrip_and_expiry() {
+        let secret = "00112233445566778899aabbccddeeff";
+        let now = 1_800_000_000i64;
+        let tok = make_csrf(secret, "cookieval", now);
+        assert!(verify_csrf(secret, Some("cookieval"), &tok, now + 10));
+        assert!(!verify_csrf(secret, Some("other"), &tok, now + 10));
+        assert!(!verify_csrf(secret, None, &tok, now + 10));
+        assert!(!verify_csrf(secret, Some("cookieval"), &tok, now + 5 * 3600));
+        assert!(!verify_csrf(secret, Some("cookieval"), "garbage", now));
+    }
+
+    #[test]
+    fn form_and_query_parsing() {
+        let m = parse_pairs("q=%E4%B8%AD%E6%96%87+a&page=2&empty=");
+        assert_eq!(m.get("q").unwrap(), "中文 a");
+        assert_eq!(m.get("page").unwrap(), "2");
+        assert_eq!(m.get("empty").unwrap(), "");
+    }
+
+    #[test]
+    fn range_parsing() {
+        assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+    }
+
+    #[test]
+    fn twofa_and_reset_tokens() {
+        let secret = "aa";
+        let now = 1_800_000_000i64;
+        let t = make_2fa_ticket(secret, 7, now);
+        assert_eq!(verify_2fa_ticket(secret, &t, now + 10), Some(7));
+        assert_eq!(verify_2fa_ticket(secret, &t, now + 1000), None);
+        let r = make_reset_token(secret, 7, "$argon2id$v=19$abcdefghijklmnop", now);
+        assert_eq!(verify_reset_token(secret, &r, "$argon2id$v=19$abcdefghijklmnop", now + 10), Some(7));
+        assert_eq!(verify_reset_token(secret, &r, "$argon2id$v=19$CHANGEDHASHxxxxxx", now + 10), None);
+        assert_eq!(verify_reset_token(secret, &r, "$argon2id$v=19$abcdefghijklmnop", now + 4000), None);
+    }
+
+    #[test]
+    fn csrf_cookie_format() {
+        let c = set_cookie(SID_COOKIE, "abc", Some(60), true);
+        assert!(c.contains("Path=/") && c.contains("Secure") && c.contains("HttpOnly") && c.contains("SameSite=Lax") && !c.contains("Domain"));
+    }
+}

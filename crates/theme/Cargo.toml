@@ -1,0 +1,22 @@
+[package]
+name = "pagella-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pagella 主题系统：theme.toml 清单、minijinja 模板环境、白名单过滤器与函数、在线文件编辑与备份"
+
+[dependencies]
+pagella-core = { path = "../core" }
+pagella-render = { path = "../render" }
+minijinja = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+chrono = { workspace = true }
+chrono-tz = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }

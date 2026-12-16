@@ -1,0 +1,63 @@
+{% extends "layout.html" %}
+{% set defer_css = "post.css" %}
+{% block extra_css %}{% include "partials/defer_css.html" %}{% endblock %}
+{% block main_class %}article-layout{% endblock %}
+{% block content %}
+<article>
+  <h1 class="article-title">{{ post.title }}</h1>
+  <p class="article-meta">
+    {% if settings('show_author') == '1' %}<span class="stamp stamp--author" aria-hidden="true">{{ post.author.initial|default('作') }}</span><span class="who">{{ post.author.name }}</span><span class="dot" aria-hidden="true">·</span>{% endif %}
+    <time datetime="{{ post.created_at|date('%Y-%m-%dT%H:%M:%S') }}">{{ post.created_at|date("%Y-%m-%d %H:%M") }}</time>
+    {% for m in post.metas %}<span class="dot" aria-hidden="true">·</span><a href="{{ m.url }}">{% if m.type == 'tag' %}#{% endif %}{{ m.name }}</a>{% endfor %}
+    {% if post.comments_num > 0 %}<span class="dot" aria-hidden="true">·</span><a href="#comments">{{ post.comments_num }} 条评论</a>{% endif %}
+  </p>
+
+  {% if settings('show_toc') != '0' and post.toc and post.toc|length > 0 %}
+  <details class="toc-fold">
+    <summary>本文目录</summary>
+    <ol>
+      {% for t in post.toc %}<li class="lv{{ t.level }}"><a href="#{{ t.id }}">{{ t.text }}</a></li>{% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+
+  <div class="prose">{{ post.html|safe }}</div>
+
+  <p class="article-tags">{% for m in post.metas %}{% if m.type == 'tag' %}<a href="{{ m.url }}">#{{ m.name }}</a> {% endif %}{% endfor %}</p>
+
+  <div class="article-sign">
+    <span class="stamp stamp--sign" aria-hidden="true">{{ site.initial|default('纸') }}</span>
+    <div>
+      <p class="who">{{ site.name }}</p>
+      <p class="what">{% for m in post.metas %}{% if m.type == 'category' %}{{ m.name }} · {% endif %}{% endfor %}{{ site.description }}</p>
+    </div>
+  </div>
+
+  {% if prev or next %}
+  <nav class="prev-next" aria-label="上下篇">
+    {% if prev %}<a href="{{ prev.url }}"><span class="dir">← 较新</span><p class="ttl">{{ prev.title }}</p></a>{% else %}<span></span>{% endif %}
+    {% if next %}<a class="nx" href="{{ next.url }}"><span class="dir">较旧 →</span><p class="ttl">{{ next.title }}</p></a>{% endif %}
+  </nav>
+  {% endif %}
+
+  <section class="comments" id="comments" aria-labelledby="comments-title">
+    <h2 id="comments-title">评论{% if post.comments_num > 0 %}（{{ post.comments_num }}）{% endif %}</h2>
+    {% include "partials/comment_list.html" %}
+    {% if comment_open %}
+    {% include "partials/comment_form.html" %}
+    {% else %}
+    <p class="comments-closed">评论已关闭。</p>
+    {% endif %}
+  </section>
+</article>
+
+{% if settings('show_toc') != '0' and post.toc and post.toc|length > 0 %}
+<nav class="toc" aria-label="目录">
+  <p class="toc-title">目录</p>
+  <ol>
+    {% for t in post.toc %}<li class="lv{{ t.level }}"><a href="#{{ t.id }}">{{ t.text }}</a></li>{% endfor %}
+  </ol>
+</nav>
+{% endif %}
+{% endblock %}
+{% block scripts %}<script src="{{ theme_url() }}/post.js" defer></script>{% endblock %}

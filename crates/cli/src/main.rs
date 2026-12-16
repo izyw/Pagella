@@ -1,0 +1,956 @@
+//! `pagella` 单一二进制入口（§6 / §8.3）：install / migrate / serve / backup / cache / health / version。
+//! 约定：`println!` 只允许出现在本 crate（§6）。
+
+use std::io::{BufRead, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use pagella_core::config::Config;
+use pagella_core::repo;
+use pagella_core::util::{now, password_hash, password_is_weak, random_hex, slugify_ascii, tz_parse};
+use pagella_core::version::{version_line, APP_VERSION};
+use pagella_core::Db;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[derive(Parser, Debug)]
+#[command(name = "pagella", version, about = "Pagella —— 单机极致性能动态博客")]
+struct Cli {
+    /// 配置文件路径（默认取 PAGELLA_CONFIG，其次 /etc/pagella/config.toml，再退到 ./config.toml）
+    #[arg(long, global = true, env = "PAGELLA_CONFIG")]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// 初始化：写配置、建库、创建管理员
+    Install(InstallArgs),
+    /// 幂等迁移数据库
+    Migrate,
+    /// 启动 HTTP 服务
+    Serve {
+        /// 额外监听地址（覆盖 config.server.bind）
+        #[arg(long)]
+        bind: Option<String>,
+    },
+    /// 立即备份数据库（VACUUM INTO）
+    Backup,
+    /// 缓存相关操作
+    Cache {
+        #[command(subcommand)]
+        op: CacheCmd,
+    },
+    /// 生成压测数据集（文章 + 评论）
+    Seed(SeedArgs),
+    /// 用户管理
+    User {
+        #[command(subcommand)]
+        op: UserCmd,
+    },
+    /// 主题管理
+    Theme {
+        #[command(subcommand)]
+        op: ThemeCmd,
+    },
+    /// 插件管理
+    Plugin {
+        #[command(subcommand)]
+        op: PluginCmd,
+    },
+    /// 探活（请求本机 /healthz，退出码 0 表示健康）
+    Health,
+    /// 打印版本信息
+    Version,
+}
+
+#[derive(Parser, Debug)]
+struct SeedArgs {
+    /// 生成文章数
+    #[arg(long, default_value_t = 1000)]
+    posts: usize,
+    /// 生成评论数
+    #[arg(long, default_value_t = 50000)]
+    comments: usize,
+    /// 作者登录名（默认取第一位 admin）
+    #[arg(long)]
+    author: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum UserCmd {
+    /// 新建用户
+    Add {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        mail: String,
+        #[arg(long)]
+        pass: String,
+        #[arg(long, default_value = "editor")]
+        role: String,
+        #[arg(long, default_value = "Asia/Shanghai")]
+        timezone: String,
+    },
+    /// 重置密码
+    Passwd {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        pass: String,
+    },
+    /// 列出全部用户
+    List,
+}
+
+#[derive(Subcommand, Debug)]
+enum ThemeCmd {
+    /// 列出已发现的主题
+    List,
+    /// 校验主题能否激活
+    Check { slug: String },
+    /// 激活主题（并递增 content_epoch）
+    Activate { slug: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum PluginCmd {
+    /// 列出插件
+    List,
+    /// 启用插件
+    Enable { id: String },
+    /// 停用插件
+    Disable { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum CacheCmd {
+    /// 清空内存缓存并递增 content_epoch
+    Flush,
+    /// 全站级重建静态页（Tier 0）+ 预热
+    Rebuild,
+}
+
+#[derive(Parser, Debug)]
+struct InstallArgs {
+    #[arg(long)]
+    site_name: Option<String>,
+    #[arg(long)]
+    site_url: Option<String>,
+    #[arg(long)]
+    admin_user: Option<String>,
+    #[arg(long)]
+    admin_mail: Option<String>,
+    #[arg(long)]
+    admin_pass: Option<String>,
+    #[arg(long)]
+    timezone: Option<String>,
+    /// 数据目录（默认 /var/lib/pagella）；给出时据此推导 database/cache/media 路径
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// 非交互模式（缺参数直接报错而不是提示）
+    #[arg(long)]
+    non_interactive: bool,
+}
+
+/// root 执行 `install` 时把配置与数据文件交给 pagella 系统用户（裸机 systemd 场景）。
+/// 解析失败或非 root（chown 返回 EPERM）时静默跳过。
+#[cfg(unix)]
+fn fix_owner_pagella(paths: &[PathBuf]) {
+    fn uid_of(user: &str) -> Option<(u32, u32)> {
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        let uid = passwd.lines().find_map(|l| {
+            let mut it = l.split(':');
+            let name = it.next()?;
+            if name != user {
+                return None;
+            }
+            it.nth(1)?.parse::<u32>().ok()
+        })?;
+        let group = std::fs::read_to_string("/etc/group").ok()?;
+        let gid = group.lines().find_map(|l| {
+            let mut it = l.split(':');
+            let name = it.next()?;
+            if name != user {
+                return None;
+            }
+            it.nth(1)?.parse::<u32>().ok()
+        })?;
+        Some((uid, gid))
+    }
+    let Some((uid, gid)) = uid_of("pagella") else {
+        return;
+    };
+    for p in paths {
+        let _ = std::os::unix::fs::chown(p, Some(uid), Some(gid));
+    }
+}
+
+#[cfg(not(unix))]
+fn fix_owner_pagella(_paths: &[PathBuf]) {}
+
+fn default_config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("PAGELLA_CONFIG") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let sys = PathBuf::from("/etc/pagella/config.toml");
+    if sys.exists() {
+        return sys;
+    }
+    let local = PathBuf::from("config.toml");
+    if local.exists() {
+        return local;
+    }
+    sys
+}
+
+fn resolve_config(arg: &Option<PathBuf>) -> PathBuf {
+    arg.clone().unwrap_or_else(default_config_path)
+}
+
+/// share 目录：PAGELLA_SHARE_DIR > 可执行文件同级 ../share > /opt/pagella/share > ./share
+fn resolve_share_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("PAGELLA_SHARE_DIR") {
+        if !p.trim().is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join("../share");
+            if cand.is_dir() {
+                return cand.canonicalize().unwrap_or(cand);
+            }
+            let cand2 = dir.join("share");
+            if cand2.is_dir() {
+                return cand2;
+            }
+        }
+    }
+    let opt = PathBuf::from("/opt/pagella/share");
+    if opt.is_dir() {
+        return opt;
+    }
+    PathBuf::from("share")
+}
+
+fn init_tracing(cfg: &Config) {
+    let level = std::env::var("RUST_LOG").unwrap_or_else(|_| cfg.log.level.clone());
+    let builder = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .or_else(|_| tracing_subscriber::EnvFilter::try_new(&level))
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+    );
+    if cfg.log.json {
+        let _ = builder.json().try_init();
+    } else {
+        let _ = builder.try_init();
+    }
+}
+
+fn prompt(label: &str, default: Option<&str>) -> Result<String> {
+    match default {
+        Some(d) => print!("{label} [{d}]: "),
+        None => print!("{label}: "),
+    }
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).context("读取标准输入失败")?;
+    let v = line.trim().to_string();
+    if v.is_empty() {
+        if let Some(d) = default {
+            return Ok(d.to_string());
+        }
+        bail!("{label} 不能为空");
+    }
+    Ok(v)
+}
+
+fn need(value: Option<String>, label: &str, default: Option<&str>, non_interactive: bool) -> Result<String> {
+    if let Some(v) = value {
+        if !v.trim().is_empty() {
+            return Ok(v.trim().to_string());
+        }
+    }
+    if non_interactive {
+        if let Some(d) = default {
+            return Ok(d.to_string());
+        }
+        bail!("缺少必填参数：{label}");
+    }
+    prompt(label, default)
+}
+
+fn write_config(cfg: &Config, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| format!("创建配置目录失败：{}", parent.display()))?;
+        }
+    }
+    let text = format!(
+        "# Pagella 配置文件（由 `pagella install` 生成，权限 0640）\n# 字段说明见 config.example.toml；环境变量 PAGELLA__SECTION__KEY 可覆盖。\n{}",
+        cfg.to_toml()?
+    );
+    std::fs::write(path, text).with_context(|| format!("写配置失败：{}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640));
+    }
+    Ok(())
+}
+
+async fn cmd_install(args: InstallArgs, cfg_path: &Path) -> Result<()> {
+    let cfg_existed = cfg_path.exists();
+    let mut cfg = if cfg_existed {
+        Config::load_lenient(cfg_path)?
+    } else {
+        Config::default()
+    };
+    if let Some(d) = &args.data_dir {
+        cfg.database.path = d.join("blog.db").to_string_lossy().to_string();
+        cfg.cache.static_dir = d.join("static").to_string_lossy().to_string();
+        cfg.media.dir = d.join("media").to_string_lossy().to_string();
+    }
+
+    // 1) 目录权限检查
+    let data_dir = cfg.data_dir();
+    for d in [&data_dir, &PathBuf::from(&cfg.cache.static_dir), &PathBuf::from(&cfg.media.dir)] {
+        std::fs::create_dir_all(d).with_context(|| format!("无法创建目录（权限不足？）：{}", d.display()))?;
+    }
+    if let Some(parent) = cfg_path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            std::fs::create_dir_all(parent).with_context(|| format!("无法创建配置目录：{}", parent.display()))?;
+        }
+    }
+    // 写权限探测
+    let probe = cfg_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).join(".zime_write_probe");
+    std::fs::write(&probe, b"ok").with_context(|| format!("配置目录不可写：{}", probe.display()))?;
+    let _ = std::fs::remove_file(&probe);
+
+    // 2) 交互/参数收集
+    let ni = args.non_interactive;
+    let site_name = need(args.site_name, "站点名称", Some("我的博客"), ni)?;
+    let site_url = need(args.site_url, "站点 URL（如 https://blog.example.com）", Some(&cfg.server.public_url), ni)?;
+    let admin_user = need(args.admin_user, "管理员用户名", Some("admin"), ni)?;
+    let admin_mail = need(args.admin_mail, "管理员邮箱", Some("admin@example.com"), ni)?;
+    let admin_pass = match args.admin_pass {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => need(None, "管理员密码（至少 10 位）", None, ni)?,
+    };
+    let timezone = need(args.timezone, "站点时区", Some("Asia/Shanghai"), ni)?;
+    if !site_url.starts_with("http://") && !site_url.starts_with("https://") {
+        bail!("站点 URL 必须以 http:// 或 https:// 开头");
+    }
+    tz_parse(&timezone).map_err(|e| anyhow::anyhow!("时区非法：{timezone}（{e}）"))?;
+    if admin_user.len() < 2 || admin_user.len() > 32 {
+        bail!("管理员用户名长度需在 2–32 之间");
+    }
+    if admin_pass.chars().count() < 10 {
+        bail!("管理员密码至少 10 位");
+    }
+    if password_is_weak(&admin_pass) {
+        bail!("管理员密码命中弱口令表，请换一个更复杂的密码");
+    }
+    if !admin_mail.contains('@') {
+        bail!("管理员邮箱格式不正确");
+    }
+
+    // 3) secret_key（64 字节 hex = 128 字符），缺则生成
+    if cfg.security.secret_key.trim().is_empty() {
+        cfg.security.secret_key = random_hex(64);
+    }
+    cfg.server.public_url = site_url.trim_end_matches('/').to_string();
+    cfg.validate()?;
+
+    // 4) 写配置
+    write_config(&cfg, cfg_path)?;
+    println!("✓ 已写入配置：{}", cfg_path.display());
+
+    // 5) 建库 + 迁移
+    let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+    let schema = db.migrate().await?;
+    repo::opt_ensure_defaults(&db).await?;
+    println!("✓ 数据库就绪：{}（schema {}）", cfg.database.path, schema);
+
+    // 6) 写入站点选项
+    repo::opt_set(&db, "site_name", &site_name).await?;
+    repo::opt_set(&db, "site_url", cfg.server.public_url.trim_end_matches('/')).await?;
+    repo::opt_set(&db, "site_timezone", &timezone).await?;
+    println!("✓ 站点设置：{site_name} / {} / {timezone}", cfg.server.public_url);
+
+    // 7) 管理员账号（幂等：同名账号已存在则跳过，不覆盖密码）
+    let hash = tokio::task::spawn_blocking({
+        let pw = admin_pass.clone();
+        let mem = cfg.security.argon2_memory_kib;
+        let it = cfg.security.argon2_iterations;
+        let par = cfg.security.argon2_parallelism;
+        move || password_hash(&pw, mem, it, par)
+    })
+    .await
+    .context("密码哈希任务失败")??;
+    if let Some(existing) = repo::user_by_login(&db, &admin_user).await? {
+        println!("• 账号「{}」已存在（id {}，角色 {}），保留原密码与资料", existing.name, existing.id, existing.role);
+        if existing.role != "admin" {
+            println!("  提示：该账号不是 admin，可在后台或数据库中调整角色");
+        }
+    } else {
+        let slug = slugify_ascii(&admin_user);
+        let slug = if slug.is_empty() { format!("u-{}", random_hex(3)) } else { slug };
+        let uid = repo::user_create(&db, &admin_user, &slug, &admin_mail, &hash, "admin", &timezone).await?;
+        repo::audit(&db, uid, "user.create", &format!("user:{uid}"), "0.0.0", "install 创建管理员").await?;
+        println!("✓ 已创建管理员：{admin_user}（id {uid}，邮箱 {admin_mail}）");
+    }
+
+    // 8) root 执行时把配置与数据文件交给 pagella 系统用户（systemd 以该用户运行）
+    {
+        let mut owned = vec![
+            cfg_path.to_path_buf(),
+            PathBuf::from(&cfg.database.path),
+            PathBuf::from(format!("{}-wal", cfg.database.path)),
+            PathBuf::from(format!("{}-shm", cfg.database.path)),
+            data_dir.clone(),
+            PathBuf::from(&cfg.cache.static_dir),
+            PathBuf::from(&cfg.media.dir),
+        ];
+        if let Some(parent) = cfg_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                owned.push(parent.to_path_buf());
+            }
+        }
+        fix_owner_pagella(&owned);
+    }
+
+    println!();
+    println!("下一步：");
+    println!("  1) systemd：sudo systemctl enable --now pagella   （或直接运行 `pagella serve`）");
+    println!("  2) Nginx：将包内 etc/nginx.conf.example 复制到 /etc/nginx/conf.d/pagella.conf 并 nginx -s reload");
+    println!("  3) 后台入口：{}/admin", cfg.server.public_url.trim_end_matches('/'));
+    println!("  当前版本：{}", version_line());
+    Ok(())
+}
+
+async fn cmd_migrate(cfg: &Config) -> Result<()> {
+    let db_path = PathBuf::from(&cfg.database.path);
+    let existed = db_path.exists();
+    let cur_schema = if existed {
+        let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+        let cur = db.schema_version().await?;
+        if cur > 0 {
+            let bak = db_path.with_extension("db.bak");
+            let _ = std::fs::remove_file(&bak);
+            let _ = std::fs::copy(&db_path, &bak);
+            println!("• 已保留迁移前副本：{}", bak.display());
+        }
+        let s = db.migrate().await?;
+        s
+    } else {
+        let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+        db.migrate().await?
+    };
+    println!("✓ 迁移完成：schema {cur_schema}（{}）", cfg.database.path);
+    Ok(())
+}
+
+async fn cmd_serve(cfg: Config, bind: Option<String>) -> Result<()> {
+    if cfg.security.secret_key.trim().is_empty() {
+        bail!("config.security.secret_key 缺失：拒绝启动（请先运行 `pagella install`）");
+    }
+    cfg.validate()?;
+    init_tracing(&cfg);
+    let share_dir = resolve_share_dir();
+    let mut cfg = cfg;
+    if let Some(b) = bind {
+        cfg.server.bind = b;
+    }
+    let listeners = cfg.server.bind.clone();
+    let workers = cfg.server.workers;
+    let data_dir = cfg.data_dir();
+    let static_dir = cfg.cache.static_dir.clone();
+    let state = pagella_web::AppState::bootstrap(cfg, share_dir).await?;
+
+    // 冷启动预热静态页（Tier 0 默认开；目录为空时在后台补建）
+    if state.cfg.cache.static_pages && state.cfg.cache.html_cache {
+        let probe_exists = !state.static_dir.join("index.html").exists()
+            && !pagella_web::static_pages::file_for(&state.static_dir, "/").exists();
+        if probe_exists {
+            state.spawn_static_rebuild();
+        }
+    }
+    println!(
+        "pagella {} 已启动：监听 {}（workers={}，数据 {}，静态页 {}，static_pages={}）",
+        APP_VERSION,
+        listeners,
+        if workers == 0 { "自动".to_string() } else { workers.to_string() },
+        data_dir.display(),
+        static_dir,
+        state.cfg.cache.static_pages
+    );
+    pagella_web::serve(state).await
+}
+
+async fn cmd_backup(cfg: &Config) -> Result<()> {
+    let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+    let tz_name = repo::opt_get(&db, "site_timezone").await?.unwrap_or_else(|| "Asia/Shanghai".into());
+    let tz = tz_parse(&tz_name).unwrap_or_else(|_| tz_parse("Asia/Shanghai").unwrap());
+    let stamp = pagella_core::util::fmt_local(now(), tz, "%Y%m%d-%H%M%S");
+    let dir = cfg.data_dir().join("backup");
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建备份目录失败：{}", dir.display()))?;
+    let name = format!("blog-{APP_VERSION}-{stamp}.db");
+    let mut path = dir.join(&name);
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("blog-{APP_VERSION}-{stamp}-{n}.db"));
+        n += 1;
+    }
+    db.backup_to(&path).await?;
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    println!("✓ 备份完成：{}（{} 字节）", path.display(), size);
+    Ok(())
+}
+
+async fn cmd_cache(cfg: &Config, op: CacheCmd) -> Result<()> {
+    match op {
+        CacheCmd::Flush => {
+            let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+            let e = repo::opt_incr_epoch(&db).await?;
+            println!("✓ 已清空缓存并递增 content_epoch → {e}");
+            Ok(())
+        }
+        CacheCmd::Rebuild => {
+            let share_dir = resolve_share_dir();
+            let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+            state.cache.clear();
+            let n = pagella_web::static_pages::rebuild_all(&state).await?;
+            println!("✓ 已重建静态页：{n} 个");
+            Ok(())
+        }
+    }
+}
+
+fn cmd_health(cfg: &Config) -> Result<()> {
+    let bind = &cfg.server.bind;
+    let addr = bind.replace("0.0.0.0", "127.0.0.1").replace("[::]", "127.0.0.1");
+    let mut stream = TcpStream::connect_timeout(
+        &addr.parse().with_context(|| format!("server.bind 解析失败：{bind}"))?,
+        Duration::from_secs(2),
+    )
+    .with_context(|| format!("无法连接 {addr}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let req = format!("GET /healthz HTTP/1.1\r\nHost: {}\r\nUser-Agent: pagella-health\r\nConnection: close\r\n\r\n", addr);
+    stream.write_all(req.as_bytes()).context("发送健康检查请求失败")?;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    use std::io::Read;
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let status_line = text.lines().next().unwrap_or("");
+    if status_line.contains(" 200") {
+        if let Some(pos) = text.find("\r\n\r\n") {
+            println!("{}", text[pos + 4..].trim());
+        } else {
+            println!("ok");
+        }
+        Ok(())
+    } else {
+        bail!("健康检查失败：{status_line}")
+    }
+}
+
+/// 简易 xorshift64* 伪随机数（seed 命令用，避免额外依赖）。
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed | 1)
+    }
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+}
+
+fn seed_markdown(rng: &mut Rng, idx: usize, with_code: bool) -> String {
+    const OPEN: [&str; 6] = [
+        "写这篇记录的时候，窗外正下着细雨。",
+        "这是一篇用于压测与验收的种子文章，编号 {i}。",
+        "很多时候，一个系统真正的瓶颈并不在代码里，而在数据量与访问模式的组合里。",
+        "把复杂的事情拆开来看，往往只剩下几件朴素的小事。",
+        "今天的主题依然围绕慢查询、缓存与一致性的取舍展开。",
+        "整理了一些近期实践中的零散想法，留作备忘。",
+    ];
+    const BODY: [&str; 8] = [
+        "第一件要确认的事，是把「读路径」与「写路径」彻底分开：读路径只做拼接与清洗，写路径才做渲染与落盘。",
+        "缓存的失效策略比缓存本身更重要，键里带上内容纪元，就能把「全量清空」变成「自然过期」。",
+        "数据库连接参数往往被忽略，WAL、busy_timeout 与 mmap_size 的组合，直接决定了并发下的延迟分布。",
+        "模板渲染是最容易被低估的部分，把模板编译成字节码缓存起来，单次渲染的开销可以压到几百微秒。",
+        "静态页落盘之后，源站几乎不用再参与首页请求，只有带会话或查询串的访问才会回源。",
+        "任何一次性能优化，都应该先有可复现的基准数据，再去动代码，否则很容易优化了错误的方向。",
+        "安全与性能并不矛盾：参数化查询、输出转义、限流与预压缩，都是可以同时做好的事情。",
+        "把默认值设对，比提供一堆开关更有价值；好的默认值本身就是最好的文档。",
+    ];
+    let mut out = String::new();
+    let n_para = 3 + rng.below(3);
+    for p in 0..n_para {
+        let open = OPEN[rng.below(OPEN.len())].replace("{i}", &idx.to_string());
+        out.push_str(&open);
+        let n_sent = 2 + rng.below(3);
+        for _ in 0..n_sent {
+            out.push_str(BODY[rng.below(BODY.len())]);
+        }
+        if p == 1 {
+            out.push_str("\n\n## 一点补充\n\n");
+            out.push_str("- 先测量，再优化；\n- 先正确，再快速；\n- 先默认，再可选。\n\n");
+        } else {
+            out.push_str("\n\n");
+        }
+    }
+    if with_code {
+        out.push_str("```rust\nfn main() {\n    let url = \"sqlite://blog.db\";\n    println!(\"hello pagella: {url}\");\n}\n```\n\n");
+    }
+    out.push_str("> 以上内容由 `pagella seed` 生成，仅用于基准测试。\n");
+    out
+}
+
+async fn cmd_seed(cfg: &Config, args: SeedArgs) -> Result<()> {
+    let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+    let _ = db.migrate().await?;
+    repo::opt_ensure_defaults(&db).await?;
+    let users = repo::user_list(&db).await?;
+    let author = match &args.author {
+        Some(name) => users
+            .iter()
+            .find(|u| u.name == *name)
+            .cloned()
+            .with_context(|| format!("找不到用户：{name}"))?,
+        None => users
+            .iter()
+            .find(|u| u.role == "admin")
+            .or_else(|| users.first())
+            .cloned()
+            .context("数据库里还没有任何用户，请先执行 `pagella install`")?,
+    };
+    let seed0 = (now() as u64) ^ (args.posts as u64).rotate_left(17) ^ (args.comments as u64).rotate_left(31);
+    let mut rng = Rng::new(seed0);
+    const TAGS: [&str; 12] = ["Rust", "SQLite", "性能", "缓存", "Nginx", "Docker", "随笔", "记录", "Web", "安全", "模板", "工具"];
+    let base = now() - (args.posts as i64) * 7200;
+    let mut post_ids: Vec<(i64, i64)> = Vec::with_capacity(args.posts);
+    let mut used_tags: Vec<i64> = Vec::new();
+    let t0 = std::time::Instant::now();
+    for i in 1..=args.posts {
+        let title = format!("种子文章 {i:04}：{}, 与一点实践", TAGS[rng.below(TAGS.len())]);
+        let text = seed_markdown(&mut rng, i, i % 3 == 0);
+        let rendered = pagella_render::render_markdown(&text);
+        let excerpt = pagella_render::excerpt_from_html(&rendered.html, 150);
+        let hh = pagella_render::html_hash(&text, &[]);
+        let created = base + (i as i64) * 7200 + (rng.below(3600) as i64);
+        let input = repo::ContentInput {
+            title: title.clone(),
+            title_raw: title.clone(),
+            slug: format!("seed-{i:04}"),
+            r#type: "post".to_string(),
+            status: "publish".to_string(),
+            author_id: author.id,
+            created_at: created,
+            modified_at: created,
+            text,
+            html: rendered.html,
+            html_hash: hh,
+            excerpt,
+            allow_comment: 1,
+            password: String::new(),
+            template: String::new(),
+            sort_order: 0,
+            cover_media_id: None,
+        };
+        let cid = repo::content_create(&db, &input).await?;
+        let n_tags = 1 + rng.below(4);
+        let mut ids: Vec<i64> = Vec::with_capacity(n_tags);
+        for _ in 0..n_tags {
+            let t = TAGS[rng.below(TAGS.len())];
+            let mid = repo::meta_find_or_create(&db, "tag", t).await?;
+            if !ids.contains(&mid) {
+                ids.push(mid);
+            }
+            used_tags.push(mid);
+        }
+        repo::set_rels(&db, cid, &ids).await?;
+        post_ids.push((cid, created));
+    }
+    for mid in used_tags {
+        let _ = repo::meta_recount(&db, mid).await;
+    }
+    println!("✓ 已生成文章 {} 篇（{:.1}s）", post_ids.len(), t0.elapsed().as_secs_f64());
+
+    const C_TEXT: [&str; 8] = [
+        "写得很清楚，收藏了。",
+        "刚好最近也在看这部分，受益匪浅。",
+        "这个思路很赞，回头试一下。",
+        "有个小问题想请教：并发下的表现如何？",
+        "排版舒服，读起来不累。",
+        "赞同「先测量再优化」这句。",
+        "期待后续的实践记录。",
+        "学到了，感谢分享。",
+    ];
+    let mut touched: Vec<i64> = Vec::new();
+    if !post_ids.is_empty() {
+        for j in 1..=args.comments {
+            let (cid, created) = post_ids[rng.below(post_ids.len())];
+            let created_at = created + 60 + (rng.below(86400 * 30) as i64);
+            let created_at = created_at.min(now());
+            let ci = repo::CommentInput {
+                cid,
+                parent_id: 0,
+                author_id: 0,
+                author: format!("读者{}", rng.below(9000) + 1000),
+                mail: format!("reader{}@example.com", j),
+                url: String::new(),
+                ip_prefix: format!("10.{}.{}", rng.below(256), rng.below(256)),
+                agent: "pagella-seed".to_string(),
+                text: C_TEXT[rng.below(C_TEXT.len())].to_string(),
+                status: if rng.below(100) < 95 { "approved".to_string() } else { "waiting".to_string() },
+            };
+            let id = repo::comment_insert_at(&db, &ci, created_at).await?;
+            let _ = id;
+            if !touched.contains(&cid) {
+                touched.push(cid);
+            }
+        }
+        for cid in touched {
+            let _ = repo::recompute_comments_num(&db, cid).await;
+        }
+        println!("✓ 已生成评论 {} 条（{:.1}s）", args.comments, t0.elapsed().as_secs_f64());
+    }
+    println!("完成。下一步：`pagella cache rebuild` 预热静态页与缓存。");
+    Ok(())
+}
+
+async fn cmd_user(cfg: &Config, op: UserCmd) -> Result<()> {
+    let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+    match op {
+        UserCmd::List => {
+            let users = repo::user_list(&db).await?;
+            println!("{:<4} {:<16} {:<22} {:<8} {:<18} {}", "ID", "登录名", "邮箱", "角色", "时区", "2FA");
+            for u in users {
+                println!(
+                    "{:<4} {:<16} {:<22} {:<8} {:<18} {}",
+                    u.id,
+                    u.name,
+                    u.mail,
+                    u.role,
+                    u.timezone,
+                    if u.totp_enabled != 0 { "开" } else { "关" }
+                );
+            }
+            Ok(())
+        }
+        UserCmd::Add { name, mail, pass, role, timezone } => {
+            if !["admin", "editor", "author", "contributor"].contains(&role.as_str()) {
+                bail!("角色只能是 admin / editor / author / contributor");
+            }
+            if pass.chars().count() < 10 {
+                bail!("密码至少 10 位");
+            }
+            if password_is_weak(&pass) {
+                bail!("密码命中弱口令表，请换一个更复杂的密码");
+            }
+            tz_parse(&timezone).map_err(|e| anyhow::anyhow!("时区非法：{timezone}（{e}）"))?;
+            if repo::user_by_login(&db, &name).await?.is_some() {
+                bail!("账号已存在：{name}");
+            }
+            let hash = {
+                let pw = pass.clone();
+                let mem = cfg.security.argon2_memory_kib;
+                let it = cfg.security.argon2_iterations;
+                let par = cfg.security.argon2_parallelism;
+                tokio::task::spawn_blocking(move || password_hash(&pw, mem, it, par)).await??
+            };
+            let slug = slugify_ascii(&name);
+            let slug = if slug.is_empty() { format!("u-{}", random_hex(3)) } else { slug };
+            let uid = repo::user_create(&db, &name, &slug, &mail, &hash, &role, &timezone).await?;
+            println!("✓ 已创建用户 {name}（id {uid}，角色 {role}）");
+            Ok(())
+        }
+        UserCmd::Passwd { name, pass } => {
+            if pass.chars().count() < 10 {
+                bail!("密码至少 10 位");
+            }
+            if password_is_weak(&pass) {
+                bail!("密码命中弱口令表，请换一个更复杂的密码");
+            }
+            let Some(u) = repo::user_by_login(&db, &name).await? else {
+                bail!("找不到账号：{name}");
+            };
+            let hash = {
+                let pw = pass.clone();
+                let mem = cfg.security.argon2_memory_kib;
+                let it = cfg.security.argon2_iterations;
+                let par = cfg.security.argon2_parallelism;
+                tokio::task::spawn_blocking(move || password_hash(&pw, mem, it, par)).await??
+            };
+            repo::user_set_password(&db, u.id, &hash).await?;
+            let _ = repo::session_delete_user(&db, u.id, None).await;
+            println!("✓ 已重置 {name} 的密码，并清空其全部会话");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_theme(cfg: &Config, op: ThemeCmd) -> Result<()> {
+    let share_dir = resolve_share_dir();
+    let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+    let active = state.site_opts().theme();
+    match op {
+        ThemeCmd::List => {
+            for t in state.themes.discover(&active) {
+                println!(
+                    "{} {:<12} {:<10} v{:<8} api{} {}",
+                    if t.active { "*" } else { " " },
+                    t.slug,
+                    t.name,
+                    t.version,
+                    t.api,
+                    if t.builtin { "（内置）" } else { "" }
+                );
+            }
+            Ok(())
+        }
+        ThemeCmd::Check { slug } => {
+            let m = state.themes.validate_for_activation(&slug)?;
+            println!("✓ 主题 {slug} 校验通过：{} v{}（api {}，作者 {}）", m.name, m.version, m.api, m.author);
+            Ok(())
+        }
+        ThemeCmd::Activate { slug } => {
+            let _ = state.themes.validate_for_activation(&slug)?;
+            repo::opt_set(&state.db, "theme", &slug).await?;
+            let e = repo::opt_incr_epoch(&state.db).await?;
+            println!("✓ 已激活主题 {slug}（content_epoch → {e}）；重启服务或执行 `pagella cache rebuild` 后生效");
+            Ok(())
+        }
+    }
+}
+
+async fn cmd_plugin(cfg: &Config, op: PluginCmd) -> Result<()> {
+    let share_dir = resolve_share_dir();
+    let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+    match op {
+        PluginCmd::List => {
+            for p in state.plugins.list() {
+                println!(
+                    "{} {:<16} v{:<8} api{} {:<6} {}",
+                    if p.enabled { "*" } else { " " },
+                    p.id,
+                    p.version,
+                    p.api,
+                    if p.runnable { "可运行" } else { "不可执行" },
+                    p.name
+                );
+            }
+            Ok(())
+        }
+        PluginCmd::Enable { id } => {
+            let Some(p) = state.plugins.list().into_iter().find(|x| x.id == id) else {
+                bail!("找不到插件：{id}");
+            };
+            if !p.runnable {
+                bail!("插件 {id} 不可执行：{}", if p.reason.is_empty() { "缺少可执行入口".to_string() } else { p.reason.clone() });
+            }
+            repo::opt_set(&state.db, &format!("plugin.{id}.enabled"), "1").await?;
+            let _ = repo::opt_incr_epoch(&state.db).await;
+            println!("✓ 已启用插件 {id}（重启服务后生效）");
+            Ok(())
+        }
+        PluginCmd::Disable { id } => {
+            repo::opt_set(&state.db, &format!("plugin.{id}.enabled"), "0").await?;
+            let _ = repo::opt_incr_epoch(&state.db).await;
+            println!("✓ 已停用插件 {id}（重启服务后生效）");
+            Ok(())
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let cfg_path = resolve_config(&cli.config);
+    let result: Result<()> = async {
+        match cli.cmd {
+            Cmd::Install(args) => cmd_install(args, &cfg_path).await,
+            Cmd::Migrate => {
+                let cfg = Config::load_lenient(&cfg_path)?;
+                cmd_migrate(&cfg).await
+            }
+            Cmd::Serve { bind } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_serve(cfg, bind).await
+            }
+            Cmd::Backup => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_backup(&cfg).await
+            }
+            Cmd::Cache { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_cache(&cfg, op).await
+            }
+            Cmd::Seed(args) => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_seed(&cfg, args).await
+            }
+            Cmd::User { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_user(&cfg, op).await
+            }
+            Cmd::Theme { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_theme(&cfg, op).await
+            }
+            Cmd::Plugin { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_plugin(&cfg, op).await
+            }
+            Cmd::Health => {
+                let cfg = Config::load_lenient(&cfg_path)?;
+                cmd_health(&cfg)
+            }
+            Cmd::Version => {
+                println!("{}", version_line());
+                Ok(())
+            }
+        }
+    }
+    .await;
+    if let Err(e) = result {
+        eprintln!("错误：{e:#}");
+        std::process::exit(1);
+    }
+}

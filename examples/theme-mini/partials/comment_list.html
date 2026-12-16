@@ -1,0 +1,16 @@
+{% if comments and comments|length > 0 %}
+<div class="comment-list">
+{% for c in comments %}
+  <article class="comment{% if c.depth > 0 %} comment--child{% endif %}" id="comment-{{ c.id }}">
+    <p class="meta">
+      {% if c.url %}<a href="{{ c.url }}" rel="nofollow noopener" target="_blank">{{ c.author }}</a>{% else %}<strong>{{ c.author }}</strong>{% endif %}
+      {% if c.is_author %} · 博主{% endif %}
+      · {{ c.created_at|date('%Y-%m-%d %H:%M') }}
+    </p>
+    <p>{{ c.text }}</p>
+  </article>
+{% endfor %}
+</div>
+{% else %}
+<p class="muted">还没有评论。</p>
+{% endif %}

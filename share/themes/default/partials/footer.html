@@ -1,0 +1,7 @@
+<footer class="site-footer">
+  <div class="wrap">
+    <span>© {{ current_year }} {{ site.name }}{% if settings('footer_text') %} · {{ settings('footer_text') }}{% endif %}</span>
+    <span><a href="/feed/">RSS</a> · <a href="/feed/atom/">Atom</a> · <a href="/sitemap.xml">Sitemap</a></span>
+  </div>
+</footer>
+{% if plugin_footer %}{{ plugin_footer|safe }}{% endif %}

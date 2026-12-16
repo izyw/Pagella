@@ -1,0 +1,18 @@
+id = "demo-ext-link"
+name = "外链新窗口（Python 示例插件）"
+version = "0.1.0"
+api = 1
+author = "Pagella 示例"
+description = "Python 写的进程插件示例：正文外链补 target=_blank，统计文章访问次数，并在后台提供扩展页。"
+entry = "plugin.py"
+runtime = "process"
+hooks = ["filter.content", "action.post.view", "admin.page"]
+capabilities = ["kv", "admin_page"]
+timeout_ms = 1500
+
+[[settings]]
+key = "note"
+type = "text"
+label = "后台备注文字"
+default = "示例插件已启用"
+description = "演示 settings 如何传给插件（后台扩展页顶部显示）"

@@ -1,0 +1,20 @@
+{% if comments and comments|length > 0 %}
+<div class="comment-list">
+{% for c in comments %}
+  <article class="comment{% if c.depth > 0 %} comment--child{% endif %} depth-{{ c.depth }}" id="comment-{{ c.id }}">
+    <span class="seal" aria-hidden="true">{{ c.initial|default('客') }}</span>
+    <div>
+      <p class="comment-head">
+        {% if c.url %}<a class="who" href="{{ c.url }}" rel="nofollow noopener" target="_blank">{{ c.author }}</a>{% else %}<span class="who">{{ c.author }}</span>{% endif %}
+        {% if c.is_author %}<span class="owner">博主</span>{% endif %}
+        <span class="when"><time datetime="{{ c.created_at|date('%Y-%m-%dT%H:%M:%S') }}">{{ c.created_at|date("%Y-%m-%d %H:%M") }}</time></span>
+        {% if comment_open %}<a class="reply" href="?reply_to={{ c.id }}#comment-form">回复</a>{% endif %}
+      </p>
+      <p class="comment-text">{{ c.text }}</p>
+    </div>
+  </article>
+{% endfor %}
+</div>
+{% else %}
+<p class="comments-empty">还没有评论，来坐第一个沙发吧。</p>
+{% endif %}

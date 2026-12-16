@@ -1,0 +1,13 @@
+slug = "mini"
+name = "极简示例"
+version = "1.0.0"
+api = 1
+author = "Pagella"
+description = "最小可用主题：演示必需模板、主题设置与 WordPress/Typecho 字段别名，可直接打 zip 上传。"
+parent = ""
+
+[[settings]]
+key = "tagline"
+type = "text"
+label = "首页副标题"
+default = "一个能跑起来的最小主题。"
