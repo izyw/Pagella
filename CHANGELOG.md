@@ -20,7 +20,7 @@
 - **插件**：内置原生插件 `read-count`、`comment-notify`、`code-copy`；第三方插件支持外部进程运行时（Python / Node.js / PHP / Shell / 任意可执行文件，JSON over stdin/stdout，默认 2000ms 超时、连续失败熔断）；WASM 插件接口（`wit/pagella-plugin.wit`）预留。
 - **单二进制 CLI**：`install`、`migrate`、`serve`、`health`、`backup`（`VACUUM INTO` 一致性快照）、`user`、`theme`、`plugin`、`cache rebuild|flush`、`seed`。
 - **一键部署**：
-  - `deploy/get.sh` 在线安装脚本：`curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain <域名> --email <邮箱>`，自动下载发布包、校验 SHA256、解压落位并调用 `deploy/setup.sh`。
+  - `deploy/get.sh` 在线安装脚本：`curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash`，不带参数即可运行；下载并校验发布包后会在终端逐项询问域名、证书邮箱、站点名、管理员账号密码与时区（回车取默认值），也可用 `--domain` / `--email` / `--yes` 等参数预填或无人值守。
   - `deploy/setup.sh` 8 步部署：预检 → 安装 Docker → 生成 `.env` → 拉取镜像 → 启动应用并等待健康检查 → 启动反代并申请证书 → 安全加固与定时任务（每日备份、证书续期）→ 输出访问地址与初始管理员密码；支持 `--profile nginx|simple`、`--http-only`、`--acme-staging`、`--mirror cn`、`--reconfigure`。
   - 手动 Docker Compose 与裸机 `install.sh` + systemd 两种备选方式；`sudo bash uninstall.sh` 卸载（默认保留数据）。
 - **Docker 镜像**：`izyw/pagella:0.6.1`（多阶段构建，非 root 运行）与 `izyw/pagella-web:0.6.1`（Nginx 1.28.0 + 源码编译 ngx_brotli，固定版本与校验和）。

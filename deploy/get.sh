@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Pagella 在线一键安装脚本
 #
-# 用法（一条命令，自动完成：下载发布包 → 校验 SHA256 → 解压到安装目录 → 执行 deploy/setup.sh）：
-#   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain blog.example.com --email you@example.com
+# 用法（一条命令，不带任何参数；运行后会在终端交互询问域名、邮箱等）：
+#   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 #
 # 说明：
-#   - 后续选项原样传给 deploy/setup.sh（--yes / --site-name / --admin-pass / --profile / --http-only /
-#     --acme-staging / --mirror cn / --reconfigure 等，见 setup.sh -h）。
+#   - 自动完成：下载发布包 → 校验 SHA256 → 解压到安装目录 → 执行 deploy/setup.sh。
+#   - 未提供的项由 deploy/setup.sh 在终端逐项询问（站点域名、证书邮箱、站点名、管理员用户名与密码、时区），
+#     直接回车使用方括号内的默认值；无需手动编辑脚本或修改命令。
+#   - 需要预填或无人值守时，可在命令末尾追加 -- 后跟 setup.sh 选项（--domain / --email / --yes /
+#     --site-name / --admin-pass / --profile / --http-only / --acme-staging / --mirror cn / --reconfigure 等，
+#     见 setup.sh -h）。
 #   - 安装脚本会装 Docker、拉取 Docker Hub 镜像 izyw/pagella:<ver> 与 izyw/pagella-web:<ver> 并启动，
 #     无需手动下载、解压或上传任何文件。
 #
@@ -35,10 +39,14 @@ usage() {
 Pagella 在线一键安装脚本
 
 用法：
-  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- [setup.sh 选项]
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 
-本脚本只负责：下载对应版本的发布包、校验 SHA256、解压到安装目录，然后把所有选项原样交给
-deploy/setup.sh 完成部署（安装 Docker、拉镜像、起服务、申请证书、定时备份）。
+不带参数运行即可：下载并校验发布包后，脚本会在终端逐项询问站点域名、ACME 证书邮箱、站点名称、
+管理员用户名与密码、时区（直接回车取默认值），随后自动完成部署（安装 Docker、拉镜像、起服务、
+申请证书、定时备份）。
+
+需要预填或无人值守时，在命令末尾加「--」后跟选项：
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
 
 常用 setup.sh 选项：
   --domain <fqdn>        站点域名（必给，除非 --http-only）
@@ -129,6 +137,19 @@ if [ -z "$VERSION" ]; then
 fi
 log "目标版本：$VERSION"
 
+# 无参数且没有可交互终端时，提前给出明确的非交互用法（避免下载完才在 setup.sh 报缺域名）
+INTERACTIVE=0
+if [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
+    INTERACTIVE=1
+fi
+if [ "$#" -eq 0 ] && [ "$INTERACTIVE" = "0" ]; then
+    die "当前没有可交互终端，无法询问站点域名与邮箱；请改用非交互方式：
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --yes --domain blog.example.com --email you@example.com"
+fi
+if [ "$INTERACTIVE" = "1" ]; then
+    log "安装过程将在终端逐项询问站点域名、证书邮箱、站点名称、管理员账号密码与时区（回车取默认值）"
+fi
+
 BASE_URL="${PAGELLA_BASE_URL:-https://github.com/${REPO}/releases/download/v${VERSION}}"
 TARBALL="pagella-${VERSION}-linux-${ARCH}.tar.gz"
 INSTALL_DIR="${PAGELLA_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
@@ -216,7 +237,7 @@ log "安装目录：$INSTALL_DIR"
 # ---------------------------------------------------------------------------
 # 6) 交给 deploy/setup.sh 完成部署（交互提示优先从终端读取，避免管道 stdin 已到 EOF）
 # ---------------------------------------------------------------------------
-log "开始执行 deploy/setup.sh（其余选项原样传入）"
+log "开始执行 deploy/setup.sh（未通过参数提供的项将在终端询问）"
 cd "$INSTALL_DIR"
 if [ -r /dev/tty ] && [ -t 0 ] 2>/dev/null; then
     # stdin 已是终端（直接 sudo bash get.sh 场景）

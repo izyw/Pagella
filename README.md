@@ -20,14 +20,22 @@ Pagella 是一个把「快」刻进骨子里的自托管博客引擎：**一个�
 服务器上只要有 root 权限、一个解析到本机的域名，剩下的交给一条命令（Debian / Ubuntu x86_64，推荐 Ubuntu 24.04）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain blog.example.com --email you@example.com
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 ```
 
-不需要自己装 Docker，不需要下载、上传、解压任何文件。脚本会连续做完这些事：下载最新发布包并校验 SHA256 → 解压到 `/opt/pagella-docker` → 自动安装 Docker → 拉取 `izyw/pagella:0.6.1` 与 `izyw/pagella-web:0.6.1` 镜像 → 启动应用并等待健康检查通过 → 启动 Nginx 反向代理并申请 Let's Encrypt 证书 → 安全加固、每日备份与证书续期定时任务 → 打印访问地址和初始管理员密码。
+**直接复制运行即可，不需要改命令里的任何内容，也不需要预先准备参数。** 脚本下载并校验发布包后，会在终端里逐项询问：
+
+1. 站点域名（如 `blog.example.com`）
+2. ACME 证书邮箱（申请 Let's Encrypt 证书用）
+3. 站点名称（默认「我的博客」）
+4. 管理员用户名（默认 `admin`）与密码（直接回车自动生成 24 位随机密码）
+5. 站点时区（默认 `Asia/Shanghai`）
+
+除域名与邮箱外，其余各项直接回车取方括号里的默认值即可。随后脚本自动完成：下载最新发布包并校验 SHA256 → 解压到 `/opt/pagella-docker` → 安装 Docker → 拉取 `izyw/pagella:0.6.1` 与 `izyw/pagella-web:0.6.1` 镜像 → 启动应用并等待健康检查通过 → 启动 Nginx 反向代理并申请 Let's Encrypt 证书 → 安全加固、每日备份与证书续期定时任务 → 打印访问地址和初始管理员密码。
 
 脚本对重复执行友好：任何一步失败都会保留已生成的数据，重跑即可续做。
 
-**常用安装选项**（原样写在 `--` 之后）：
+**可选参数**（需要预填或无人值守时，写在 `--` 之后，例如 `... | sudo bash -s -- --domain blog.example.com --email you@example.com --yes`）：
 
 | 选项 | 作用 |
 | --- | --- |
