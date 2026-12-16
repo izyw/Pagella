@@ -1,0 +1,120 @@
+//! 行模型（与 §7.2 DDL 列名一一对应）。
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct User {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub mail: String,
+    pub password_hash: String,
+    pub url: String,
+    pub screen_name: String,
+    pub role: String,
+    pub timezone: String,
+    pub totp_secret: String,
+    pub totp_enabled: i64,
+    pub created_at: i64,
+    pub activated: i64,
+    pub logged_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct Content {
+    pub id: i64,
+    pub title: String,
+    /// `filter.title` 的原始输入（作者填写的标题）；`title` 为过滤器输出（前台显示/搜索用）。
+    pub title_raw: String,
+    pub slug: String,
+    pub r#type: String,
+    pub status: String,
+    pub author_id: i64,
+    pub created_at: i64,
+    pub modified_at: i64,
+    pub text: String,
+    pub html: String,
+    pub html_hash: String,
+    pub excerpt: String,
+    pub comments_num: i64,
+    pub views: i64,
+    pub allow_comment: i64,
+    pub password: String,
+    pub template: String,
+    pub sort_order: i64,
+    pub cover_media_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct Meta {
+    pub id: i64,
+    pub name: String,
+    pub slug: String,
+    pub r#type: String,
+    pub description: String,
+    pub count: i64,
+    pub sort_order: i64,
+    pub parent_id: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: i64,
+    pub cid: i64,
+    pub parent_id: i64,
+    pub author_id: i64,
+    pub author: String,
+    pub mail: String,
+    pub url: String,
+    pub ip_prefix: String,
+    pub agent: String,
+    pub text: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct Media {
+    pub id: i64,
+    pub path: String,
+    pub mime: String,
+    pub width: i64,
+    pub height: i64,
+    pub bytes: i64,
+    pub variants: String,
+    pub created_at: i64,
+    pub author_id: i64,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct SessionRow {
+    pub id: String,
+    pub user_id: i64,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+    pub expires_at: i64,
+    pub ip_prefix: String,
+    pub ua: String,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct AuditRow {
+    pub id: i64,
+    pub created_at: i64,
+    pub user_id: i64,
+    pub action: String,
+    pub target: String,
+    pub ip_prefix: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub id: i64,
+    pub title: String,
+    pub slug: String,
+    pub created_at: i64,
+    pub excerpt: String,
+    pub comments_num: i64,
+    pub snippet: String,
+}

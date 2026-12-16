@@ -1,0 +1,2352 @@
+//! 后台内容类模块：文章/页面、分类标签、评论、媒体、用户、主题、插件、设置、工具。
+
+use super::*;
+
+use pagella_core::util::slugify_ascii;
+use pagella_render::{excerpt_from_html, html_hash, render_markdown};
+
+// ---------------------------------------------------------------------------
+// 文章 / 页面
+// ---------------------------------------------------------------------------
+
+async fn render_editor_list(a: &Actx, kind: &str) -> Response {
+    let section = if kind == "post" { "posts" } else { "pages" };
+    if !a.can(section) {
+        return a.forbidden("当前角色无权管理内容");
+    }
+    let status = a.query.get("status").cloned().filter(|s| !s.is_empty());
+    let q = a.query.get("q").cloned().filter(|s| !s.is_empty());
+    let page: i64 = a.query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    let limit = 20i64;
+    let (rows, total) = repo::admin_list_contents(&a.st.db, kind, status.as_deref(), q.as_deref(), limit, (page - 1) * limit)
+        .await
+        .unwrap_or_default();
+    let counts = repo::content_status_counts(&a.st.db, kind).await.unwrap_or_default();
+    let all_count: i64 = counts.values().sum();
+    let site = a.st.site_opts();
+    let tz = a.tz();
+    let base = if kind == "post" { "/admin/posts" } else { "/admin/pages" };
+    let mut trs = String::new();
+    for c in &rows {
+        let url = render_public::permalink(c, &site);
+        let view = if c.status == "publish" {
+            format!("<a class=\"btn btn--ghost btn--sm\" href=\"{}\" target=\"_blank\" rel=\"noopener\">查看</a>", esc(&url))
+        } else {
+            String::new()
+        };
+        trs.push_str(&format!(
+            "<tr><td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
+            base = base,
+            id = c.id,
+            title = esc(&c.title),
+            url = esc(&url),
+            badge = badge_cls(&c.status),
+            label = esc(status_label(&c.status)),
+            cm = c.comments_num,
+            cat = esc(&fmt_dt(c.created_at, &tz, "%Y-%m-%d %H:%M")),
+            mod = esc(&fmt_dt(c.modified_at, &tz, "%m-%d %H:%M")),
+            view = view,
+        ));
+    }
+    if trs.is_empty() {
+        trs.push_str("<tr><td colspan=\"6\" class=\"muted\">暂无内容</td></tr>");
+    }
+    // 外部删除表单
+    let mut del_forms = String::new();
+    for c in &rows {
+        del_forms.push_str(&format!(
+            "<form id=\"del-{id}\" method=\"post\" action=\"{base}/{id}/delete\" class=\"hidden\">{csrf}</form>",
+            id = c.id,
+            base = base,
+            csrf = a.form_hidden()
+        ));
+    }
+    let total_pages = ((total + limit - 1) / limit).max(1);
+    let extra: Vec<(&str, &str)> = vec![
+        ("status", status.as_deref().unwrap_or("")),
+        ("q", q.as_deref().unwrap_or("")),
+    ];
+    let pager = pager_html(base, page, total_pages, extra);
+    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let tab = |label: &str, st: &str, n: i64| -> String {
+        let mut href = if st.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}?status={st}")
+        };
+        if let Some(qv) = q.as_deref() {
+            href.push_str(if st.is_empty() { "?" } else { "&" });
+            href.push_str(&format!("q={}", enc(qv)));
+        }
+        let cur = if status.as_deref().unwrap_or("") == st {
+            " aria-current=\"true\""
+        } else {
+            ""
+        };
+        format!(
+            "<a href=\"{}\"{cur}>{}<span class=\"n\">{}</span></a>",
+            esc(&href),
+            esc(label),
+            n
+        )
+    };
+    let tabs = format!(
+        "{}{}{}{}{}",
+        tab("全部", "", all_count),
+        tab("已发布", "publish", *counts.get("publish").unwrap_or(&0)),
+        tab("草稿", "draft", *counts.get("draft").unwrap_or(&0)),
+        tab("隐藏", "hidden", *counts.get("hidden").unwrap_or(&0)),
+        tab("待审", "waiting", *counts.get("waiting").unwrap_or(&0)),
+    );
+    let hidden_status = match status.as_deref() {
+        Some(s) if !s.is_empty() => format!("<input type=\"hidden\" name=\"status\" value=\"{}\">", esc(s)),
+        _ => String::new(),
+    };
+    let search = format!(
+        "<form method=\"get\" action=\"{base}\" class=\"inline-form\" role=\"search\">{hidden_status}<input class=\"q\" type=\"search\" name=\"q\" value=\"{q}\" placeholder=\"搜索标题或正文…\" aria-label=\"搜索标题或正文\"><button class=\"btn btn--sm\" type=\"submit\">搜索</button></form>",
+        base = base,
+        hidden_status = hidden_status,
+        q = esc(q.as_deref().unwrap_or("")),
+    );
+    let title = if kind == "post" { "文章" } else { "页面" };
+    let body = format!(
+        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}</div><div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
+        tabs = tabs,
+        search = search,
+        title = esc(title),
+        total = total,
+        page = page,
+        trs = trs,
+        pager = pager,
+        del_forms = del_forms,
+    );
+    a.admin_page(title, section, &body)
+}
+
+pub(super) async fn posts_list(a: &Actx, kind: &str) -> Response {
+    render_editor_list(a, kind).await
+}
+
+fn status_label(s: &str) -> &'static str {
+    match s {
+        "publish" => "已发布",
+        "draft" => "草稿",
+        "hidden" => "隐藏",
+        "waiting" => "待审",
+        "spam" => "垃圾",
+        "trash" => "回收站",
+        "approved" => "已通过",
+        _ => "未知",
+    }
+}
+
+/// 状态 → 纸墨 v2 徽标修饰类（`badge--pub` 等，见 admin.css）。
+fn badge_cls(s: &str) -> &'static str {
+    match s {
+        "publish" | "approved" => "pub",
+        "draft" => "draft",
+        "hidden" => "hidden",
+        "waiting" | "pending" => "pending",
+        "spam" => "spam",
+        "trash" => "trash",
+        "private" => "private",
+        _ => "draft",
+    }
+}
+
+fn sel(cond: bool) -> &'static str {
+    if cond {
+        " selected"
+    } else {
+        ""
+    }
+}
+
+fn status_options(current: &str) -> String {
+    ["publish", "draft", "hidden", "waiting"]
+        .iter()
+        .map(|s| {
+            format!(
+                "<option value=\"{s}\"{}>{}</option>",
+                if *s == current { " selected" } else { "" },
+                status_label(s)
+            )
+        })
+        .collect()
+}
+
+pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
+    let section = if kind == "post" { "posts" } else { "pages" };
+    if !a.can(section) {
+        return a.forbidden("当前角色无权编辑内容");
+    }
+    let site = a.st.site_opts();
+    let tz = a.tz();
+    let existing = if id > 0 {
+        match repo::content_by_id(&a.st.db, id).await.ok().flatten() {
+            Some(c) if c.r#type == kind => Some(c),
+            _ => return not_found(a),
+        }
+    } else {
+        None
+    };
+    if let Some(c) = &existing {
+        if a.role() == "author" && c.author_id != a.uid() {
+            return a.forbidden("作者只能编辑自己的文章");
+        }
+    }
+    let (title, slug, status, text, allow_comment, password, template, sort_order, cover, created, cats, tags) = match &existing {
+        Some(c) => {
+            let rels = repo::rels_for_content(&a.st.db, c.id).await.unwrap_or_default();
+            let cats: Vec<String> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
+            let tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
+            (
+                if c.title_raw.is_empty() { c.title.clone() } else { c.title_raw.clone() },
+                c.slug.clone(),
+                c.status.clone(),
+                c.text.clone(),
+                c.allow_comment != 0,
+                c.password.clone(),
+                c.template.clone(),
+                c.sort_order,
+                c.cover_media_id.map(|v| v.to_string()).unwrap_or_default(),
+                c.created_at,
+                cats.join(", "),
+                tags.join(", "),
+            )
+        }
+        None => (
+            String::new(),
+            String::new(),
+            "draft".to_string(),
+            String::new(),
+            true,
+            String::new(),
+            String::new(),
+            0i64,
+            String::new(),
+            now(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    let created_str = fmt_dt(created, &tz, "%Y-%m-%dT%H:%M");
+    let id_val = existing.as_ref().map(|c| c.id).unwrap_or(0);
+    let draft_key = if id_val > 0 { format!("pagella.blog.draft.{id_val}") } else { "pagella.blog.draft.new".to_string() };
+    let md_toolbar = [
+        ("bold", "B", "加粗", "**", "**"),
+        ("italic", "I", "斜体", "*", "*"),
+        ("h2", "H2", "二级标题", "\n## ", "\n"),
+        ("h3", "H3", "三级标题", "\n### ", "\n"),
+        ("link", "链接", "链接", "[", "](https://)"),
+        ("quote", "引用", "引用", "\n> ", "\n"),
+        ("code", "代码块", "代码块", "\n```\n", "\n```\n"),
+        ("ul", "列表", "无序列表", "\n- ", "\n"),
+        ("ol", "编号", "有序列表", "\n1. ", "\n"),
+        ("hr", "分割线", "分割线", "\n---\n", "\n"),
+        ("image", "图片", "上传图片并插入", "", ""),
+        ("preview", "预览", "刷新预览", "", ""),
+    ]
+    .iter()
+    .map(|(act, label, tip, before, after)| {
+        format!(
+            "<button type=\"button\" class=\"tool-btn\" data-md=\"{act}\" data-before=\"{b}\" data-after=\"{af}\" title=\"{tip}\">{label}</button>",
+            act = act,
+            b = esc(before),
+            af = esc(after),
+            tip = esc(tip),
+            label = esc(label)
+        )
+    })
+    .collect::<String>();
+    let view_link = match &existing {
+        Some(c) if c.status == "publish" => {
+            let url = render_public::permalink(c, &site);
+            format!("<a class=\"btn\" href=\"{}\" target=\"_blank\" rel=\"noopener\">查看</a>", esc(&url))
+        }
+        _ => String::new(),
+    };
+    let delete_btn = if id_val > 0 {
+        format!(
+            "<button class=\"btn danger\" type=\"submit\" form=\"del-form\" data-confirm=\"确认删除这篇内容？\">删除</button>"
+        )
+    } else {
+        String::new()
+    };
+    let del_form = if id_val > 0 {
+        format!(
+            "<form id=\"del-form\" method=\"post\" action=\"/admin/{base}/{id}/delete\" class=\"hidden\">{csrf}</form>",
+            base = if kind == "post" { "posts" } else { "pages" },
+            id = id_val,
+            csrf = a.form_hidden()
+        )
+    } else {
+        String::new()
+    };
+    let heading = if id_val > 0 {
+        format!("编辑{}：{}", if kind == "post" { "文章" } else { "页面" }, esc(&title))
+    } else {
+        format!("新建{}", if kind == "post" { "文章" } else { "页面" })
+    };
+    let body = format!(
+        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        csrf = a.form_hidden(),
+        id = id_val,
+        kind = kind,
+        heading = heading,
+        title = esc(&title),
+        toolbar = md_toolbar,
+        text = esc(&text),
+        status_opts = status_options(&status),
+        tz = esc(&tz),
+        created = esc(&created_str),
+        slug = esc(&slug),
+        ac = if allow_comment { " checked" } else { "" },
+        pwd = esc(&password),
+        tpl = esc(&template),
+        so = sort_order,
+        cover = esc(&cover),
+        cats = esc(&cats),
+        tags = esc(&tags),
+        view = view_link,
+        delete_btn = delete_btn,
+        base = if kind == "post" { "posts" } else { "pages" },
+        dkey = esc(&draft_key),
+        del_form = del_form,
+    );
+    a.admin_page(&heading, section, &body)
+}
+
+fn split_names(s: &str) -> Vec<String> {
+    s.split(|c| c == ',' || c == '，' || c == ';' || c == '；')
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .take(50)
+        .collect()
+}
+
+pub(super) async fn post_save(a: &mut Actx) -> Response {
+    let form = a.form();
+    let kind = match a.f(&form, "type").as_str() {
+        "page" => "page",
+        _ => "post",
+    };
+    let section = if kind == "post" { "posts" } else { "pages" };
+    if !a.can(section) {
+        return a.forbidden("当前角色无权保存内容");
+    }
+    let id: i64 = a.f(&form, "id").trim().parse().unwrap_or(0);
+    let existing = if id > 0 {
+        match repo::content_by_id(&a.st.db, id).await.ok().flatten() {
+            Some(c) if c.r#type == kind => Some(c),
+            _ => return not_found(a),
+        }
+    } else {
+        None
+    };
+    if let Some(c) = &existing {
+        if a.role() == "author" && c.author_id != a.uid() {
+            return a.forbidden("作者只能编辑自己的文章");
+        }
+    }
+    let title_in = a.f(&form, "title").trim().to_string();
+    if title_in.is_empty() {
+        return a.message_page("保存失败", "标题不能为空。");
+    }
+    // 过滤器协议（§11.4）：input = {"post_id", "<field>"}；返回 {"<field>": "…"}（裸字符串也兼容）。
+    let title_arg = json!({"post_id": id, "title": title_in}).to_string();
+    let title_out = a.st.plugins.run_filter("filter.title", &a.st.db, &title_arg).await;
+    let title = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title_in.clone());
+    let slug_raw = a.f(&form, "slug");
+    let mut base = if slug_raw.trim().is_empty() {
+        slugify_ascii(&title_in)
+    } else {
+        slugify_ascii(&slug_raw)
+    };
+    if base.is_empty() {
+        base = if kind == "post" {
+            format!("post-{}", now())
+        } else {
+            format!("page-{}", now())
+        };
+    }
+    let mut slug = base.clone();
+    let mut n = 2;
+    while repo::slug_exists(&a.st.db, kind, &slug, if id > 0 { Some(id) } else { None })
+        .await
+        .unwrap_or(false)
+    {
+        slug = format!("{base}-{n}");
+        n += 1;
+        if n > 500 {
+            break;
+        }
+    }
+    let tz = a.tz();
+    let created_at = parse_datetime_local(&a.f(&form, "created_at"), &tz)
+        .or_else(|| existing.as_ref().map(|c| c.created_at))
+        .unwrap_or_else(now);
+    let allow_comment = if form.contains_key("allow_comment") { 1 } else { 0 };
+    let password = a.f(&form, "password").trim().to_string();
+    let template = a.f(&form, "template").trim().to_string();
+    let sort_order: i64 = a.f(&form, "sort_order").trim().parse().unwrap_or(0);
+    let cover_media_id: Option<i64> = a.f(&form, "cover_media_id").trim().parse::<i64>().ok();
+    let text = a.f(&form, "text");
+    let status_in = a.f(&form, "status");
+    let status = if ["publish", "draft", "hidden", "waiting"].contains(&status_in.as_str()) {
+        status_in.as_str()
+    } else {
+        "draft"
+    };
+
+    // 渲染（写路径）：markdown → 高亮/锚点/图片 → ammonia → filter.content → 摘要
+    let rendered = render_markdown(&text);
+    let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
+    let content_out = a.st.plugins.run_filter("filter.content", &a.st.db, &content_arg).await;
+    let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
+    let excerpt_raw = excerpt_from_html(&html, 150);
+    let excerpt_arg = json!({"post_id": id, "excerpt": excerpt_raw}).to_string();
+    let excerpt_out = a.st.plugins.run_filter("filter.excerpt", &a.st.db, &excerpt_arg).await;
+    let excerpt = pagella_plugin::filter_field(&excerpt_out, "excerpt").unwrap_or(excerpt_raw);
+    let plugin_ids = a.st.plugins.content_filter_ids();
+    let hh = html_hash(&text, &plugin_ids);
+    let t = now();
+    let cid = if let Some(c) = &existing {
+        let upd = repo::ContentUpdate {
+            title: title.clone(),
+            title_raw: title_in.clone(),
+            slug: slug.clone(),
+            status: status.to_string(),
+            text: text.clone(),
+            html: html.clone(),
+            html_hash: hh.clone(),
+            excerpt: excerpt.clone(),
+            allow_comment,
+            password: password.clone(),
+            template: template.clone(),
+            sort_order,
+            cover_media_id,
+            modified_at: t,
+        };
+        if let Err(e) = repo::content_update(&a.st.db, c.id, &upd).await {
+            return a.message_page("保存失败", &format!("更新失败：{e:#}"));
+        }
+        c.id
+    } else {
+        let input = repo::ContentInput {
+            title: title.clone(),
+            title_raw: title_in.clone(),
+            slug: slug.clone(),
+            r#type: kind.to_string(),
+            status: status.to_string(),
+            author_id: a.uid(),
+            created_at,
+            modified_at: t,
+            text: text.clone(),
+            html: html.clone(),
+            html_hash: hh.clone(),
+            excerpt: excerpt.clone(),
+            allow_comment,
+            password: password.clone(),
+            template: template.clone(),
+            sort_order,
+            cover_media_id,
+        };
+        match repo::content_create(&a.st.db, &input).await {
+            Ok(c) => c,
+            Err(e) => return a.message_page("保存失败", &format!("创建失败：{e:#}")),
+        }
+    };
+    // 分类与标签
+    let mut meta_ids: Vec<i64> = Vec::new();
+    for name in split_names(&a.f(&form, "categories")) {
+        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "category", &name).await {
+            if !meta_ids.contains(&mid) {
+                meta_ids.push(mid);
+            }
+        }
+    }
+    for name in split_names(&a.f(&form, "tags")) {
+        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "tag", &name).await {
+            if !meta_ids.contains(&mid) {
+                meta_ids.push(mid);
+            }
+        }
+    }
+    let _ = repo::set_rels(&a.st.db, cid, &meta_ids).await;
+    let _ = repo::meta_recount_all(&a.st.db).await;
+    let _ = a.st.bump_epoch().await;
+    let site = a.st.site_opts();
+    let rels = repo::rels_for_content(&a.st.db, cid).await.unwrap_or_default();
+    let cats: Vec<&str> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
+    let tags: Vec<&str> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
+    let payload = match repo::content_by_id(&a.st.db, cid).await.ok().flatten() {
+        Some(c) => json!({
+            "id": cid, "title": title, "slug": slug, "url": render_public::permalink(&c, &site),
+            "status": status, "author_id": c.author_id, "created_at": c.created_at,
+            "categories": cats, "tags": tags,
+        }),
+        None => json!({"id": cid, "title": title, "slug": slug, "status": status, "categories": cats, "tags": tags}),
+    };
+    if existing.is_some() {
+        a.audit("content.update", &slug, &format!("id={cid} status={status}")).await;
+        a.st.plugins.run_action("action.post.updated", &a.st.db, &payload.to_string()).await;
+    } else {
+        a.audit("content.create", &slug, &format!("id={cid} status={status}")).await;
+        if status == "publish" {
+            a.st.plugins.run_action("action.post.published", &a.st.db, &payload.to_string()).await;
+        }
+    }
+    a.st.spawn_static_rebuild();
+    let base = if kind == "post" { "posts" } else { "pages" };
+    a.redirect(&format!("/admin/{base}/{cid}?m=saved"))
+}
+
+pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
+    let form = a.form();
+    let Some(c) = repo::content_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    let section = if c.r#type == "post" { "posts" } else { "pages" };
+    if !a.can(section) {
+        return a.forbidden("当前角色无权删除内容");
+    }
+    if a.role() == "author" && c.author_id != a.uid() {
+        return a.forbidden("作者只能删除自己的文章");
+    }
+    let _ = form;
+    let _ = repo::content_delete(&a.st.db, id).await;
+    let _ = repo::meta_recount_all(&a.st.db).await;
+    let _ = a.st.bump_epoch().await;
+    a.audit("content.delete", &c.slug, &format!("id={id} title={}", c.title)).await;
+    a.st
+        .plugins
+        .run_action(
+            "action.post.deleted",
+            &a.st.db,
+            &json!({"post_id": id, "id": id, "slug": c.slug, "title": c.title}).to_string(),
+        )
+        .await;
+    a.st.spawn_static_rebuild();
+    a.redirect(&format!("/admin/{}?m=deleted", if section == "posts" { "posts" } else { "pages" }))
+}
+
+// ---------------------------------------------------------------------------
+// 分类与标签
+// ---------------------------------------------------------------------------
+
+pub(super) async fn metas_page(a: &Actx) -> Response {
+    if !a.can("metas") {
+        return a.forbidden("当前角色无权管理分类与标签");
+    }
+    let cats = repo::meta_list(&a.st.db, "category").await.unwrap_or_default();
+    let tags = repo::meta_list(&a.st.db, "tag").await.unwrap_or_default();
+    let mut del_forms = String::new();
+    let mut body = String::new();
+    for (mtype, label, list) in [("category", "分类", &cats), ("tag", "标签", &tags)] {
+        let mut trs = String::new();
+        for m in list.iter() {
+            trs.push_str(&format!(
+                "<tr><td><form id=\"mf-{id}\" method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><input name=\"name\" value=\"{name}\" required><input name=\"slug\" value=\"{slug}\" placeholder=\"slug\"><input name=\"description\" value=\"{desc}\" placeholder=\"描述\"><input name=\"sort_order\" value=\"{so}\" class=\"w60\"></form></td><td class=\"mono\">{cnt}</td><td class=\"mono\">{created}</td><td class=\"ops\"><button class=\"link\" type=\"submit\" form=\"mf-{id}\">保存</button><button class=\"link danger\" type=\"submit\" form=\"md-{id}\" data-confirm=\"确认删除{mtype_label}「{name}」？关联关系会一并解除。\">删除</button></td></tr>",
+                id = m.id,
+                csrf = a.form_hidden(),
+                mtype = mtype,
+                mtype_label = if mtype == "category" { "分类" } else { "标签" },
+                name = esc(&m.name),
+                slug = esc(&m.slug),
+                desc = esc(&m.description),
+                so = m.sort_order,
+                cnt = m.count,
+                created = m.id,
+            ));
+            del_forms.push_str(&format!(
+                "<form id=\"md-{id}\" method=\"post\" action=\"/admin/metas/{id}/delete\" class=\"hidden\">{csrf}</form>",
+                id = m.id,
+                csrf = a.form_hidden()
+            ));
+        }
+        if trs.is_empty() {
+            trs.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无</td></tr>");
+        }
+        body.push_str(&format!(
+            "<div class=\"card\"><h2>{label}</h2><form method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"0\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><label>名称<input name=\"name\" required placeholder=\"新{label}名称\"></label><label>slug<input name=\"slug\" placeholder=\"留空自动\"></label><label>描述<input name=\"description\"></label><button class=\"btn primary\" type=\"submit\">新增{label}</button></form><table class=\"table\"><thead><tr><th>名称 / slug / 描述 / 排序</th><th>数量</th><th>ID</th><th></th></tr></thead><tbody>{trs}</tbody></table></div>",
+            label = label,
+            csrf = a.form_hidden(),
+            mtype = mtype,
+            trs = trs,
+        ));
+    }
+    body.push_str(&del_forms);
+    a.admin_page("分类与标签", "metas", &body)
+}
+
+pub(super) async fn meta_save(a: &mut Actx) -> Response {
+    if !a.can("metas") {
+        return a.forbidden("当前角色无权管理分类与标签");
+    }
+    let form = a.form();
+    let id: i64 = a.f(&form, "id").trim().parse().unwrap_or(0);
+    let mtype = if a.f(&form, "type") == "tag" { "tag" } else { "category" };
+    let name = a.f(&form, "name").trim().to_string();
+    if name.is_empty() {
+        return a.message_page("保存失败", "名称不能为空。");
+    }
+    let slug_in = a.f(&form, "slug");
+    let slug = if slug_in.trim().is_empty() {
+        String::new()
+    } else {
+        slugify_ascii(&slug_in)
+    };
+    let description = a.f(&form, "description").trim().to_string();
+    let sort_order: i64 = a.f(&form, "sort_order").trim().parse().unwrap_or(0);
+    let res = if id > 0 {
+        let m = repo::meta_by_id(&a.st.db, id).await.ok().flatten();
+        let slug_final = if slug.is_empty() {
+            m.map(|x| x.slug).unwrap_or_default()
+        } else {
+            slug
+        };
+        repo::meta_update(&a.st.db, id, &name, &slug_final, &description, sort_order).await
+    } else {
+        repo::meta_create(&a.st.db, &name, &slug, mtype, &description, sort_order).await.map(|_| ())
+    };
+    if let Err(e) = res {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    let _ = a.st.bump_epoch().await;
+    a.audit("meta.update", &name, &format!("type={mtype} id={id}")).await;
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/metas?m=saved")
+}
+
+pub(super) async fn meta_delete(a: &mut Actx, id: i64) -> Response {
+    if !a.can("metas") {
+        return a.forbidden("当前角色无权管理分类与标签");
+    }
+    let Some(m) = repo::meta_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    let _ = repo::meta_delete(&a.st.db, id).await;
+    let _ = a.st.bump_epoch().await;
+    a.audit("meta.delete", &m.name, &format!("type={} id={id}", m.r#type)).await;
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/metas?m=deleted")
+}
+
+// ---------------------------------------------------------------------------
+// 评论
+// ---------------------------------------------------------------------------
+
+pub(super) async fn comments_page(a: &Actx) -> Response {
+    if !a.can("comments") {
+        return a.forbidden("当前角色无权管理评论");
+    }
+    let status = a.query.get("status").cloned().filter(|s| !s.is_empty());
+    let status = match status.as_deref() {
+        Some("approved") | Some("waiting") | Some("spam") => status,
+        _ => None,
+    };
+    let page: i64 = a.query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    let limit = 30i64;
+    let (rows, total) = repo::comments_admin(&a.st.db, status.as_deref(), None, None, limit, (page - 1) * limit)
+        .await
+        .unwrap_or_default();
+    let tz = a.tz();
+    let mut trs = String::new();
+    let mut del_forms = String::new();
+    for c in &rows {
+        let mut ops = String::new();
+        for (st, label) in [("approved", "通过"), ("waiting", "待审"), ("spam", "垃圾")] {
+            if c.status != st {
+                ops.push_str(&format!(
+                    "<form method=\"post\" action=\"/admin/comments/{id}/status\" class=\"inline\">{csrf}<input type=\"hidden\" name=\"status\" value=\"{st}\"><button class=\"link\" type=\"submit\">{label}</button></form>",
+                    id = c.id,
+                    csrf = a.form_hidden(),
+                    st = st,
+                    label = label
+                ));
+            }
+        }
+        ops.push_str(&format!(
+            "<button class=\"link danger\" type=\"submit\" form=\"cd-{id}\" data-confirm=\"确认删除该评论及其回复？\">删除</button>",
+            id = c.id
+        ));
+        del_forms.push_str(&format!(
+            "<form id=\"cd-{id}\" method=\"post\" action=\"/admin/comments/{id}/delete\" class=\"hidden\">{csrf}</form>",
+            id = c.id,
+            csrf = a.form_hidden()
+        ));
+        trs.push_str(&format!(
+            "<tr><td class=\"mono\">{id}</td><td><b>{author}</b><br><span class=\"muted small\">{mail}<br>{url}</span></td><td class=\"cm-text\">{text}<br><a class=\"small\" href=\"/admin/posts/{cid}\">文章 #{cid}</a></td><td><span class=\"tag st-{st}\">{st_label}</span></td><td class=\"mono\">{time}<br><span class=\"muted small\">{ip}</span></td><td class=\"ops\">{ops}</td></tr>",
+            id = c.id,
+            author = esc(&c.author),
+            mail = esc(&c.mail),
+            url = esc(&c.url),
+            text = esc(&pagella_core::util::take_chars(&c.text, 160)),
+            cid = c.cid,
+            st = esc(&c.status),
+            st_label = esc(status_label(&c.status)),
+            time = esc(&fmt_dt(c.created_at, &tz, "%Y-%m-%d %H:%M")),
+            ip = esc(&c.ip_prefix),
+            ops = ops,
+        ));
+    }
+    if trs.is_empty() {
+        trs.push_str("<tr><td colspan=\"6\" class=\"muted\">暂无评论</td></tr>");
+    }
+    let tabs = [("", "全部"), ("waiting", "待审"), ("approved", "已通过"), ("spam", "垃圾")]
+        .iter()
+        .map(|(v, label)| {
+            let cur = status.as_deref().unwrap_or("");
+            format!(
+                "<a class=\"tab{}\" href=\"/admin/comments{qs}\">{label}</a>",
+                if *v == cur { " active" } else { "" },
+                qs = if v.is_empty() { String::new() } else { format!("?status={v}") },
+                label = label
+            )
+        })
+        .collect::<String>();
+    let total_pages = ((total + limit - 1) / limit).max(1);
+    let pager = pager_html("/admin/comments", page, total_pages, status.as_deref().map(|s| vec![("status", s)]).unwrap_or_default());
+    let body = format!(
+        "<div class=\"card\"><div class=\"tabs\">{tabs}</div><table class=\"table\"><thead><tr><th>ID</th><th>评论者</th><th>内容</th><th>状态</th><th>时间 / IP</th><th></th></tr></thead><tbody>{trs}</tbody></table>{pager}</div>{del_forms}",
+        tabs = tabs,
+        trs = trs,
+        pager = pager,
+        del_forms = del_forms
+    );
+    a.admin_page("评论", "comments", &body)
+}
+
+pub(super) async fn comment_status(a: &mut Actx, id: i64) -> Response {
+    if !a.can("comments") {
+        return a.forbidden("当前角色无权管理评论");
+    }
+    let form = a.form();
+    let st_new = a.f(&form, "status");
+    if !["approved", "waiting", "spam"].contains(&st_new.as_str()) {
+        return a.message_page("操作失败", "非法的评论状态。");
+    }
+    let Some(c) = repo::comment_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    let _ = repo::comment_set_status(&a.st.db, id, &st_new).await;
+    let _ = repo::recompute_comments_num(&a.st.db, c.cid).await;
+    let _ = a.st.bump_epoch().await;
+    a.audit("comment.status", &format!("comment#{id}"), &format!("{} → {st_new}", c.status)).await;
+    if st_new == "approved" {
+        a.st
+            .plugins
+            .run_action(
+                "action.comment.approved",
+                &a.st.db,
+                &json!({
+                    "id": id, "post_id": c.cid, "author": c.author, "mail": c.mail,
+                    "text": c.text, "created_at": c.created_at,
+                }).to_string(),
+            )
+            .await;
+    }
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/comments?m=saved")
+}
+
+pub(super) async fn comment_delete(a: &mut Actx, id: i64) -> Response {
+    if !a.can("comments") {
+        return a.forbidden("当前角色无权管理评论");
+    }
+    let Some(c) = repo::comment_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    let _ = repo::comment_delete(&a.st.db, id).await;
+    let _ = repo::recompute_comments_num(&a.st.db, c.cid).await;
+    let _ = a.st.bump_epoch().await;
+    a.audit("comment.delete", &format!("comment#{id}"), &format!("cid={}", c.cid)).await;
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/comments?m=deleted")
+}
+
+// ---------------------------------------------------------------------------
+// 媒体
+// ---------------------------------------------------------------------------
+
+pub(super) async fn media_page(a: &Actx) -> Response {
+    if !a.can("media") {
+        return a.forbidden("当前角色无权管理媒体");
+    }
+    let page: i64 = a.query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+    let limit = 24i64;
+    let (rows, total) = repo::media_list(&a.st.db, limit, (page - 1) * limit).await.unwrap_or_default();
+    let tz = a.tz();
+    let mut cards = String::new();
+    for m in &rows {
+        let url = format!("/media/{}", m.path);
+        cards.push_str(&format!(
+            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{w}×{h} · {kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span></figcaption></figure>",
+            url = esc(&url),
+            alt = esc(&pagella_core::util::take_chars(&m.path, 24)),
+            path = esc(&m.path),
+            w = m.width,
+            h = m.height,
+            kb = m.bytes as f64 / 1024.0,
+            id = m.id
+        ));
+    }
+    if cards.is_empty() {
+        cards.push_str("<p class=\"muted\">还没有上传任何媒体。</p>");
+    }
+    let mut del_forms = String::new();
+    for m in &rows {
+        del_forms.push_str(&format!(
+            "<form id=\"mdel-{id}\" method=\"post\" action=\"/admin/media/{id}/delete\" class=\"hidden\">{csrf}</form>",
+            id = m.id,
+            csrf = a.form_hidden()
+        ));
+    }
+    let total_pages = ((total + limit - 1) / limit).max(1);
+    let pager = pager_html("/admin/media", page, total_pages, vec![]);
+    let body = format!(
+        "<div class=\"card\"><h2>上传图片</h2><p class=\"muted small\">允许 JPEG / PNG / WebP / GIF，单张不超过 {maxmb}MB；非 GIF 会重编码以剥离 EXIF；自动生成 320/640/960/1280/1920 档位（小于原宽的档位）。当前版本不产出 AVIF。</p><form method=\"post\" action=\"/admin/media/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\"image/jpeg,image/png,image/webp,image/gif\" required><button class=\"btn primary\" type=\"submit\">上传</button></form></div><div class=\"card\"><h2>媒体库（{total}）</h2><div class=\"media-grid\">{cards}</div>{pager}</div>{del_forms}",
+        maxmb = a.st.cfg.media.max_upload_mb,
+        csrf = a.form_hidden(),
+        total = total,
+        cards = cards,
+        pager = pager,
+        del_forms = del_forms,
+    );
+    let _ = tz;
+    a.admin_page("媒体", "media", &body)
+}
+
+pub(super) async fn media_upload(a: &mut Actx) -> Response {
+    if !a.can("media") {
+        return a.forbidden("当前角色无权上传媒体");
+    }
+    let want_json = a.query.get("ajax").map(|s| s.as_str()) == Some("1");
+    if !a.st.rate_limit(&format!("upload:{}", a.uid()), 60, 3600) {
+        if want_json {
+            return json_response(StatusCode::TOO_MANY_REQUESTS, &json!({"ok": false, "error": "上传过于频繁（每小时最多 60 次）"}));
+        }
+        return a.message_page("上传失败", "上传过于频繁（每小时最多 60 次）。");
+    }
+    let parts = match parse_multipart(&a.headers, &a.body) {
+        Ok(p) => p,
+        Err(e) => {
+            if want_json {
+                return json_response(StatusCode::BAD_REQUEST, &json!({"ok": false, "error": e}));
+            }
+            return a.message_page("上传失败", &e);
+        }
+    };
+    let Some(file) = parts.into_iter().find(|p| p.name == "file" && p.filename.is_some()) else {
+        if want_json {
+            return json_response(StatusCode::BAD_REQUEST, &json!({"ok": false, "error": "缺少 file 字段"}));
+        }
+        return a.message_page("上传失败", "缺少文件字段。");
+    };
+    match crate::media::store_upload(&a.st, file.data, a.uid()).await {
+        Ok(id) => {
+            let m = repo::media_by_id(&a.st.db, id).await.ok().flatten();
+            let (path, mime, w, h) = match &m {
+                Some(m) => (m.path.clone(), m.mime.clone(), m.width, m.height),
+                None => (String::new(), String::new(), 0, 0),
+            };
+            a.audit("media.upload", &path, &format!("id={id} {w}x{h} {mime}")).await;
+            a.st
+                .plugins
+                .run_action(
+                    "action.media.uploaded",
+                    &a.st.db,
+                    &json!({"media_id": id, "id": id, "path": path, "mime": mime, "width": w, "height": h}).to_string(),
+                )
+                .await;
+            if want_json {
+                json_response(
+                    StatusCode::OK,
+                    &json!({"ok": true, "id": id, "url": format!("/media/{path}"), "markdown": format!("![](/media/{path})"), "path": path}),
+                )
+            } else {
+                a.redirect("/admin/media?m=uploaded")
+            }
+        }
+        Err(e) => {
+            if want_json {
+                return json_response(StatusCode::BAD_REQUEST, &json!({"ok": false, "error": format!("{e:#}")}));
+            }
+            a.message_page("上传失败", &format!("{e:#}"))
+        }
+    }
+}
+
+pub(super) async fn media_delete(a: &mut Actx, id: i64) -> Response {
+    if !a.can("media") {
+        return a.forbidden("当前角色无权管理媒体");
+    }
+    let Some(m) = repo::media_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    if a.role() == "author" && m.author_id != a.uid() {
+        return a.forbidden("作者只能删除自己上传的媒体");
+    }
+    crate::media::remove_files(&a.st, &m.path, &m.variants);
+    let _ = repo::media_delete(&a.st.db, id).await;
+    a.audit("media.delete", &m.path, &format!("id={id}")).await;
+    a.redirect("/admin/media?m=deleted")
+}
+
+// ---------------------------------------------------------------------------
+// 用户
+// ---------------------------------------------------------------------------
+
+pub(super) async fn users_page(a: &Actx) -> Response {
+    if !a.can("users") {
+        return a.forbidden("当前角色无权管理用户");
+    }
+    let users = repo::user_list(&a.st.db).await.unwrap_or_default();
+    let tz = a.tz();
+    let mut trs = String::new();
+    let mut del_forms = String::new();
+    for u in &users {
+        trs.push_str(&format!(
+            "<tr><td class=\"mono\">{id}</td><td><b>{name}</b><br><span class=\"muted small\">{sn}</span></td><td>{mail}</td><td><span class=\"tag role-{role}\">{role}</span></td><td>{act}</td><td class=\"mono\">{created}</td><td class=\"ops\"><a href=\"/admin/users/{id}\">编辑</a>{del}</td></tr>",
+            id = u.id,
+            name = esc(&u.name),
+            sn = esc(&u.screen_name),
+            mail = esc(&u.mail),
+            role = esc(&u.role),
+            act = if u.activated != 0 { "正常" } else { "停用" },
+            created = esc(&fmt_dt(u.created_at, &tz, "%Y-%m-%d")),
+            del = if u.id != a.uid() {
+                format!("<button class=\"link danger\" type=\"submit\" form=\"udel-{id}\" data-confirm=\"确认删除用户 {name}？\">删除</button>", id = u.id, name = esc(&u.name))
+            } else {
+                String::new()
+            }
+        ));
+        if u.id != a.uid() {
+            del_forms.push_str(&format!(
+                "<form id=\"udel-{id}\" method=\"post\" action=\"/admin/users/{id}/delete\" class=\"hidden\">{csrf}</form>",
+                id = u.id,
+                csrf = a.form_hidden()
+            ));
+        }
+    }
+    let body = format!(
+        "<div class=\"card\"><div class=\"card-head\"><p class=\"muted\">角色：admin 全部权限；editor 内容与评论；author 仅自己的文章；visitor 不可登录后台。</p><a class=\"btn primary\" href=\"/admin/users/new\">新建用户</a></div><table class=\"table\"><thead><tr><th>ID</th><th>登录名 / 显示名</th><th>邮箱</th><th>角色</th><th>状态</th><th>创建</th><th></th></tr></thead><tbody>{trs}</tbody></table></div>{del_forms}",
+        trs = trs,
+        del_forms = del_forms
+    );
+    a.admin_page("用户", "users", &body)
+}
+
+pub(super) async fn user_edit(a: &Actx, id: i64) -> Response {
+    if !a.can("users") {
+        return a.forbidden("当前角色无权管理用户");
+    }
+    let existing = if id > 0 {
+        match repo::user_by_id(&a.st.db, id).await.ok().flatten() {
+            Some(u) => Some(u),
+            None => return not_found(a),
+        }
+    } else {
+        None
+    };
+    let (name, sn, mail, url, role, tz_user, activated) = match &existing {
+        Some(u) => (
+            u.name.clone(),
+            u.screen_name.clone(),
+            u.mail.clone(),
+            u.url.clone(),
+            u.role.clone(),
+            u.timezone.clone(),
+            u.activated != 0,
+        ),
+        None => (String::new(), String::new(), String::new(), String::new(), "author".to_string(), a.tz(), true),
+    };
+    let roles = ["admin", "editor", "author", "visitor"]
+        .iter()
+        .map(|r| format!("<option value=\"{r}\"{}>{r}</option>", if *r == role { " selected" } else { "" }))
+        .collect::<String>();
+    let heading = if id > 0 { format!("编辑用户：{}", esc(&name)) } else { "新建用户".to_string() };
+    let body = format!(
+        "<div class=\"card\"><form method=\"post\" action=\"/admin/users/save\" class=\"form grid2\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><label>登录名（字母数字，不可改）<input name=\"name\" value=\"{name}\" {dis} required></label><label>显示名<input name=\"screen_name\" value=\"{sn}\"></label><label>邮箱<input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label>个人网址<input name=\"url\" value=\"{url}\"></label><label>角色<select name=\"role\">{roles}</select></label><label>时区（IANA）<input name=\"timezone\" value=\"{utz}\"></label><label>{pwd_label}<input type=\"password\" name=\"password\" autocomplete=\"new-password\" {pwd_req}></label><label class=\"row\"><input type=\"checkbox\" name=\"activated\" value=\"1\"{act}> 启用账号</label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存</button> <a class=\"btn ghost\" href=\"/admin/users\">返回列表</a></div></form></div>",
+        csrf = a.form_hidden(),
+        id = id,
+        name = esc(&name),
+        dis = if id > 0 { "disabled" } else { "" },
+        sn = esc(&sn),
+        mail = esc(&mail),
+        url = esc(&url),
+        roles = roles,
+        utz = esc(&tz_user),
+        pwd_label = if id > 0 { "重置密码（留空则不修改）" } else { "初始密码（至少 10 位）" },
+        pwd_req = if id > 0 { "" } else { "required minlength=\"10\"" },
+        act = if activated { " checked" } else { "" },
+    );
+    a.admin_page(&heading, "users", &body)
+}
+
+async fn hash_password(st: &AppState, pw: String) -> Result<String, String> {
+    let sec = st.cfg.security.clone();
+    tokio::task::spawn_blocking(move || {
+        password_hash(&pw, sec.argon2_memory_kib, sec.argon2_iterations, sec.argon2_parallelism)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+pub(super) async fn user_save(a: &mut Actx) -> Response {
+    if !a.can("users") {
+        return a.forbidden("当前角色无权管理用户");
+    }
+    let form = a.form();
+    let id: i64 = a.f(&form, "id").trim().parse().unwrap_or(0);
+    let name = a.f(&form, "name").trim().to_string();
+    let screen_name = a.f(&form, "screen_name").trim().to_string();
+    let mail = a.f(&form, "mail").trim().to_string();
+    let url = a.f(&form, "url").trim().to_string();
+    let role = a.f(&form, "role");
+    let role = if ["admin", "editor", "author", "visitor"].contains(&role.as_str()) { role } else { "author".to_string() };
+    let tz = a.f(&form, "timezone").trim().to_string();
+    let tz = if tz.is_empty() || tz_parse(&tz).is_ok() { if tz.is_empty() { a.tz() } else { tz } } else { return a.message_page("保存失败", "时区非法。") };
+    let pw = a.f(&form, "password");
+    let activated = form.contains_key("activated");
+    if mail.is_empty() || !mail.contains('@') {
+        return a.message_page("保存失败", "邮箱格式不正确。");
+    }
+    if id == 0 {
+        if name.len() < 2 || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return a.message_page("保存失败", "登录名需为 2–32 位字母数字（可含 _ -）。");
+        }
+        if repo::user_by_login(&a.st.db, &name).await.ok().flatten().is_some() {
+            return a.message_page("保存失败", "登录名已存在。");
+        }
+        if pw.len() < 10 || password_is_weak(&pw) {
+            return a.message_page("保存失败", "初始密码至少 10 位且不能是弱口令。");
+        }
+        let Ok(hash) = hash_password(&a.st, pw).await else {
+            return a.message_page("保存失败", "密码哈希失败。");
+        };
+        let slug = slugify_ascii(&name);
+        let Ok(uid) = repo::user_create(&a.st.db, &name, &slug, &mail, &hash, &role, &tz).await else {
+            return a.message_page("保存失败", "创建用户失败。");
+        };
+        let _ = repo::user_update(&a.st.db, uid, &screen_name, &mail, &url, &tz, &role).await;
+        let _ = sqlx::query("UPDATE users SET activated = ? WHERE id = ?").bind(if activated { 1i64 } else { 0 }).bind(uid).execute(&a.st.db.pool).await;
+        a.audit("user.create", &name, &format!("uid={uid} role={role}")).await;
+        a.redirect("/admin/users?m=created")
+    } else {
+        let Some(target) = repo::user_by_id(&a.st.db, id).await.ok().flatten() else {
+            return not_found(a);
+        };
+        if id == a.uid() && (role != target.role || !activated) {
+            return a.message_page("保存失败", "不能修改自己的角色或停用自己。");
+        }
+        if target.role == "admin" && role != "admin" {
+            let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin' AND activated = 1")
+                .fetch_one(&a.st.db.pool)
+                .await
+                .unwrap_or(1);
+            if n <= 1 {
+                return a.message_page("保存失败", "至少保留一名启用的管理员。");
+            }
+        }
+        let _ = repo::user_update(&a.st.db, id, &screen_name, &mail, &url, &tz, &role).await;
+        let _ = sqlx::query("UPDATE users SET activated = ? WHERE id = ?").bind(if activated { 1i64 } else { 0 }).bind(id).execute(&a.st.db.pool).await;
+        let mut detail = format!("uid={id} role={role}");
+        if !pw.trim().is_empty() {
+            if pw.len() < 10 || password_is_weak(&pw) {
+                return a.message_page("保存失败", "新密码至少 10 位且不能是弱口令。");
+            }
+            let Ok(hash) = hash_password(&a.st, pw).await else {
+                return a.message_page("保存失败", "密码哈希失败。");
+            };
+            let _ = repo::user_set_password(&a.st.db, id, &hash).await;
+            let except = if id == a.uid() { a.sid_hash.clone() } else { None };
+            let _ = repo::session_delete_user(&a.st.db, id, except.as_deref()).await;
+            a.audit("user.password", &target.name, "管理员重置密码").await;
+            detail.push_str(" + 重置密码");
+        }
+        a.audit("user.update", &target.name, &detail).await;
+        a.redirect("/admin/users?m=saved")
+    }
+}
+
+pub(super) async fn user_delete(a: &mut Actx, id: i64) -> Response {
+    if !a.can("users") {
+        return a.forbidden("当前角色无权管理用户");
+    }
+    if id == a.uid() {
+        return a.message_page("操作失败", "不能删除当前登录的账号。");
+    }
+    let Some(target) = repo::user_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    if target.role == "admin" {
+        let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE role = 'admin' AND activated = 1")
+            .fetch_one(&a.st.db.pool)
+            .await
+            .unwrap_or(1);
+        if n <= 1 {
+            return a.message_page("操作失败", "至少保留一名启用的管理员。");
+        }
+    }
+    let _ = repo::user_delete(&a.st.db, id).await;
+    let _ = repo::session_delete_user(&a.st.db, id, None).await;
+    a.audit("user.delete", &target.name, &format!("uid={id}")).await;
+    a.redirect("/admin/users?m=deleted")
+}
+
+// ---------------------------------------------------------------------------
+// 主题
+// ---------------------------------------------------------------------------
+
+pub(super) async fn themes_page(a: &Actx) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    let site = a.st.site_opts();
+    let active = site.theme();
+    let list = a.st.themes.discover(&active);
+    let mut cards = String::new();
+    for t in &list {
+        let badges = format!(
+            "{}{}{}",
+            if t.active { "<span class=\"tag ok\">当前启用</span>" } else { "" },
+            if t.builtin { "<span class=\"tag\">内置</span>" } else { "<span class=\"tag\">用户上传</span>" },
+            t.parent.as_ref().map(|p| format!("<span class=\"tag\">父主题 {}</span>", esc(p))).unwrap_or_default()
+        );
+        let mut ops = String::new();
+        if !t.active {
+            ops.push_str(&format!(
+                "<form method=\"post\" action=\"/admin/themes/{slug}/activate\" class=\"inline\">{csrf}<button class=\"btn primary sm\" type=\"submit\">激活</button></form>",
+                slug = esc(&t.slug),
+                csrf = a.form_hidden()
+            ));
+        }
+        ops.push_str(&format!(
+            "<a class=\"btn sm\" href=\"/admin/themes/{slug}/files\">编辑文件</a><a class=\"btn sm\" href=\"/admin/themes/{slug}/settings\">主题设置</a>",
+            slug = esc(&t.slug)
+        ));
+        if !t.builtin && !t.active && t.slug != "default" {
+            ops.push_str(&format!(
+                "<form method=\"post\" action=\"/admin/themes/{slug}/delete\" class=\"inline\">{csrf}<button class=\"btn danger sm\" type=\"submit\" data-confirm=\"确认删除主题 {name}？\">删除</button></form>",
+                slug = esc(&t.slug),
+                csrf = a.form_hidden(),
+                name = esc(&t.name)
+            ));
+        }
+        cards.push_str(&format!(
+            "<div class=\"card theme-card\"><div class=\"card-head\"><h2>{name} <span class=\"mono muted\">{slug}</span></h2><div>{badges}</div></div><p class=\"muted small\">v{ver} · api {api} · {author} · {desc}</p><div class=\"actions\">{ops}</div></div>",
+            name = esc(&t.name),
+            slug = esc(&t.slug),
+            badges = badges,
+            ver = esc(&t.version),
+            api = t.api,
+            author = if t.author.is_empty() { "未署名".to_string() } else { esc(&t.author) },
+            desc = if t.description.is_empty() { "（无描述）".to_string() } else { esc(&t.description) },
+            ops = ops
+        ));
+    }
+    let body = format!(
+        "<div class=\"card\"><h2>上传主题（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于数据目录 themes/&lt;slug&gt;，不会自动激活。</p><form method=\"post\" action=\"/admin/themes/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传主题</button></form></div>{cards}",
+        csrf = a.form_hidden(),
+        cards = cards
+    );
+    a.admin_page("主题", "themes", &body)
+}
+
+async fn activate_theme(a: &mut Actx, slug: &str) -> Result<(), String> {
+    a.st.themes.validate_for_activation(slug).map_err(|e| format!("{e:#}"))?;
+    repo::opt_set(&a.st.db, "theme", slug).await.map_err(|e| e.to_string())?;
+    let _ = a.st.bump_epoch().await;
+    a.st.reload_theme().map_err(|e| format!("{e:#}"))?;
+    Ok(())
+}
+
+pub(super) async fn theme_activate(a: &mut Actx, slug: &str) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    if let Err(e) = activate_theme(a, slug).await {
+        return a.message_page("激活失败", &e);
+    }
+    a.audit("theme.activate", slug, "激活主题并重建静态页").await;
+    a.st
+        .plugins
+        .run_action("action.theme.activated", &a.st.db, &json!({"slug": slug}).to_string())
+        .await;
+    let _ = crate::static_pages::rotate_to_old(&a.st);
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/themes?m=activated")
+}
+
+pub(super) async fn theme_delete(a: &mut Actx, slug: &str) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    let active = a.st.site_opts().theme();
+    match a.st.themes.delete_theme(slug, &active) {
+        Ok(()) => {
+            a.audit("theme.delete", slug, "删除用户主题").await;
+            a.redirect("/admin/themes?m=deleted")
+        }
+        Err(e) => a.message_page("删除失败", &format!("{e:#}")),
+    }
+}
+
+pub(super) async fn theme_upload(a: &mut Actx) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    let parts = match parse_multipart(&a.headers, &a.body) {
+        Ok(p) => p,
+        Err(e) => return a.message_page("上传失败", &e),
+    };
+    let Some(file) = parts.into_iter().find(|p| p.name == "file" && p.filename.is_some()) else {
+        return a.message_page("上传失败", "缺少 file 字段。");
+    };
+    match a.st.themes.import_zip(&file.data) {
+        Ok(slug) => {
+            a.audit("theme.upload", &slug, "zip 导入").await;
+            a.redirect("/admin/themes?m=uploaded_theme")
+        }
+        Err(e) => a.message_page("上传失败", &format!("{e:#}")),
+    }
+}
+
+pub(super) async fn theme_files_page(a: &Actx, slug: &str) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    if !a.st.themes.exists(slug) {
+        return not_found(a);
+    }
+    let files = a.st.themes.list_files(slug).unwrap_or_default();
+    let editable: Vec<_> = files.iter().filter(|f| f.editable).collect();
+    let current = a
+        .query
+        .get("f")
+        .cloned()
+        .filter(|f| editable.iter().any(|x| &x.path == f))
+        .or_else(|| {
+            editable
+                .iter()
+                .find(|f| f.path == "layout.html")
+                .or_else(|| editable.first())
+                .map(|f| f.path.clone())
+        })
+        .unwrap_or_default();
+    let content = if current.is_empty() {
+        String::new()
+    } else {
+        a.st.themes.read_file(slug, &current).unwrap_or_default()
+    };
+    let mut list = String::new();
+    for f in &editable {
+        let cls = if f.path == current { "file-item active" } else { "file-item" };
+        list.push_str(&format!(
+            "<a class=\"{cls}\" href=\"/admin/themes/{slug}/files?f={f}\">{f}<span class=\"muted small\">{kb:.1}KB</span></a>",
+            cls = cls,
+            slug = esc(slug),
+            f = esc(&percent_encoding::utf8_percent_encode(&f.path, percent_encoding::NON_ALPHANUMERIC).to_string()),
+            kb = f.size as f64 / 1024.0
+        ));
+    }
+    let body = format!(
+        "<div class=\"card\"><p class=\"muted small\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题的修改会写入数据目录 themes/ 形成覆盖（写时复制）。</p><div class=\"file-editor\"><aside class=\"file-list\">{list}</aside><div class=\"file-main\"><form method=\"post\" action=\"/admin/themes/{slug}/files/save\">{csrf}<input type=\"hidden\" name=\"path\" value=\"{cur}\"><div class=\"card-head\"><b class=\"mono\">{cur}</b><button class=\"btn primary sm\" type=\"submit\">保存文件</button></div><textarea name=\"content\" class=\"code-editor\" rows=\"28\" spellcheck=\"false\">{content}</textarea></form></div></div></div>",
+        slug = esc(slug),
+        list = list,
+        csrf = a.form_hidden(),
+        cur = esc(&current),
+        content = esc(&content),
+    );
+    a.admin_page(&format!("主题文件：{slug}"), "themes", &body)
+}
+
+pub(super) async fn theme_files_save(a: &mut Actx, slug: &str) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    let form = a.form();
+    let path = a.f(&form, "path");
+    let content = a.f(&form, "content");
+    if let Err(e) = a.st.themes.save_file(slug, &path, &content) {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    let active = a.st.site_opts().theme();
+    if slug == active {
+        let _ = a.st.reload_theme();
+        let _ = a.st.bump_epoch().await;
+        let _ = crate::static_pages::rotate_to_old(&a.st);
+        a.st.spawn_static_rebuild();
+    }
+    a.audit("theme.file.save", &format!("{slug}/{path}"), "在线保存模板/资源").await;
+    let enc = percent_encoding::utf8_percent_encode(&path, percent_encoding::NON_ALPHANUMERIC).to_string();
+    a.redirect(&format!("/admin/themes/{slug}/files?f={enc}&m=saved"))
+}
+
+fn theme_setting_input(key: &str, s: &pagella_theme::SettingDef, value: &str) -> String {
+    let name = format!("s_{key}");
+    match s.kind.as_str() {
+        "textarea" => format!("<label>{}<textarea name=\"{name}\" rows=\"4\">{}</textarea></label>", esc(&s.label), esc(value)),
+        "bool" => format!(
+            "<label>{}<select name=\"{name}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select></label>",
+            esc(&s.label),
+            sel(value == "1" || value == "true"),
+            sel(!(value == "1" || value == "true"))
+        ),
+        "select" => {
+            let opts = s
+                .options
+                .iter()
+                .map(|o| format!("<option value=\"{}\"{}>{}</option>", esc(&o.value), sel(o.value == value), esc(&o.label)))
+                .collect::<String>();
+            format!("<label>{}<select name=\"{name}\">{opts}</select></label>", esc(&s.label))
+        }
+        "number" => format!("<label>{}<input type=\"number\" name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(value)),
+        "color" => format!("<label>{}<input type=\"color\" name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(if value.is_empty() { "#000000" } else { value })),
+        "url" => format!("<label>{}<input type=\"url\" name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(value)),
+        "image" => format!("<label>{}<input name=\"{name}\" value=\"{}\" placeholder=\"/media/...\"></label>", esc(&s.label), esc(value)),
+        _ => format!("<label>{}<input name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(value)),
+    }
+}
+
+pub(super) async fn theme_settings_page(a: &Actx, slug: &str) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    let manifest = match a.st.themes.read_manifest(slug) {
+        Ok(m) => m,
+        Err(e) => return a.message_page("无法读取主题", &format!("{e:#}")),
+    };
+    let site = a.st.site_opts();
+    let defaults = manifest.setting_defaults();
+    let mut fields = String::new();
+    for s in &manifest.settings {
+        let opt_key = format!("theme.{slug}.{}", s.key);
+        let val = site.map.get(&opt_key).cloned().unwrap_or_else(|| defaults.get(&s.key).cloned().unwrap_or_default());
+        let desc = if s.description.is_empty() { String::new() } else { format!("<span class=\"muted small\">{}</span>", esc(&s.description)) };
+        fields.push_str(&format!("{}{}", theme_setting_input(&s.key, s, &val), desc));
+    }
+    if fields.is_empty() {
+        fields.push_str("<p class=\"muted\">该主题没有声明可配置项（theme.toml 的 settings）。</p>");
+    }
+    let body = format!(
+        "<div class=\"card\"><h2>{name} <span class=\"mono muted\">{slug}</span></h2><form method=\"post\" action=\"/admin/themes/{slug}/settings/save\" class=\"form grid2\">{csrf}{fields}<div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存主题设置</button></div></form></div>",
+        name = esc(&manifest.name),
+        slug = esc(slug),
+        csrf = a.form_hidden(),
+        fields = fields,
+    );
+    a.admin_page(&format!("主题设置：{slug}"), "themes", &body)
+}
+
+pub(super) async fn theme_settings_save(a: &mut Actx, slug: &str) -> Response {
+    if !a.can("themes") {
+        return a.forbidden("当前角色无权管理主题");
+    }
+    let manifest = match a.st.themes.read_manifest(slug) {
+        Ok(m) => m,
+        Err(e) => return a.message_page("保存失败", &format!("{e:#}")),
+    };
+    let form = a.form();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for s in &manifest.settings {
+        let key = format!("s_{}", s.key);
+        let val = form.get(&key).cloned().unwrap_or_else(|| {
+            if s.kind == "bool" { "0".to_string() } else { String::new() }
+        });
+        pairs.push((format!("theme.{slug}.{}", s.key), val));
+    }
+    if let Err(e) = repo::opt_set_many(&a.st.db, &pairs).await {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    let _ = a.st.bump_epoch().await;
+    if slug == a.st.site_opts().theme() {
+        let _ = a.st.reload_theme();
+    }
+    a.audit("theme.file.save", slug, "保存主题设置").await;
+    let _ = crate::static_pages::rotate_to_old(&a.st);
+    a.st.spawn_static_rebuild();
+    a.redirect(&format!("/admin/themes/{slug}/settings?m=saved"))
+}
+
+// ---------------------------------------------------------------------------
+// 插件
+// ---------------------------------------------------------------------------
+
+pub(super) async fn plugins_page(a: &Actx) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权管理插件");
+    }
+    let list = a.st.plugins.list();
+    let mut cards = String::new();
+    for p in &list {
+        let runtime_tag = if p.runtime == "process" { "进程插件" } else { "原生内置" };
+        let reason_tag = if p.runnable {
+            String::new()
+        } else {
+            format!(
+                "<span class=\"tag warn\" title=\"{}\">不可执行：{}</span>",
+                esc(&p.reason),
+                esc(&p.reason)
+            )
+        };
+        let badges = format!(
+            "{}{}{}{}",
+            if p.enabled && p.runnable { "<span class=\"tag ok\">已启用</span>" } else if p.enabled { "<span class=\"tag warn\">已启用但不可执行</span>" } else { "<span class=\"tag\">未启用</span>" },
+            if p.builtin { "<span class=\"tag\">内置</span>" } else { "<span class=\"tag\">用户安装</span>" },
+            format!("<span class=\"tag\">{runtime_tag}</span>"),
+            reason_tag
+        );
+        let hooks = p.hooks.iter().map(|h| format!("<code class=\"small\">{}</code>", esc(h))).collect::<Vec<_>>().join(" ");
+        let caps = p.capabilities.iter().map(|c| format!("<code class=\"small\">{}</code>", esc(c))).collect::<Vec<_>>().join(" ");
+        let btn = if p.enabled { "停用" } else { "启用" };
+        let cls = if p.enabled { " danger" } else { " primary" };
+        let toggle = format!(
+            "<form method=\"post\" action=\"/admin/plugins/{id}/toggle\" class=\"inline\">{csrf}<button class=\"btn sm{cls}\" type=\"submit\">{btn}</button></form>",
+            id = esc(&p.id),
+            csrf = a.form_hidden(),
+            btn = btn,
+            cls = cls
+        );
+        let del = if p.builtin {
+            String::new()
+        } else {
+            format!(
+                "<form method=\"post\" action=\"/admin/plugins/{id}/delete\" class=\"inline\">{csrf}<button class=\"btn danger sm\" type=\"submit\" data-confirm=\"确认删除插件 {name}？插件目录会被移除，设置保留在 options 中。\">删除</button></form>",
+                id = esc(&p.id),
+                name = esc(&p.name),
+                csrf = a.form_hidden()
+            )
+        };
+        cards.push_str(&format!(
+            "<div class=\"card\"><div class=\"card-head\"><h2>{name} <span class=\"mono muted\">{id} v{ver}</span></h2><div>{badges}</div></div><p class=\"muted small\">{desc} · 作者：{author}</p><p class=\"small\">钩子：{hooks} · 权限：{caps}</p><div class=\"actions\">{toggle}<a class=\"btn sm\" href=\"/admin/plugins/{id}\">设置 / 日志 / 扩展页</a>{del}</div></div>",
+            name = esc(&p.name),
+            id = esc(&p.id),
+            ver = esc(&p.version),
+            badges = badges,
+            desc = if p.description.is_empty() { "（无描述）".to_string() } else { esc(&p.description) },
+            author = if p.author.is_empty() { "未署名".to_string() } else { esc(&p.author) },
+            hooks = hooks,
+            caps = caps,
+            toggle = toggle,
+            del = del,
+        ));
+    }
+    if cards.is_empty() {
+        cards.push_str("<div class=\"card\"><p class=\"muted\">未发现插件。内置插件位于 share/plugins，用户插件位于数据目录 plugins/。</p></div>");
+    }
+    let body = format!(
+        "<div class=\"card\"><h2>上传插件（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于数据目录 plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），每次钩子调用按 JSON 协议（见 docs/plugin-dev.md）启动子进程，默认 2000ms 超时；entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p><form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传插件</button></form></div>{cards}",
+        csrf = a.form_hidden(),
+        cards = cards
+    );
+    a.admin_page("插件", "plugins", &body)
+}
+
+pub(super) async fn plugin_upload(a: &mut Actx) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权管理插件");
+    }
+    let parts = match parse_multipart(&a.headers, &a.body) {
+        Ok(p) => p,
+        Err(e) => return a.message_page("上传失败", &e),
+    };
+    let Some(file) = parts.into_iter().find(|p| p.name == "file" && p.filename.is_some()) else {
+        return a.message_page("上传失败", "缺少 file 字段。");
+    };
+    match a.st.plugins.import_zip(&file.data) {
+        Ok(id) => {
+            a.audit("plugin.upload", &id, "zip 导入").await;
+            let _ = a.st.reload_plugins().await;
+            let _ = a.st.bump_epoch().await;
+            a.redirect("/admin/plugins?m=plugin_uploaded")
+        }
+        Err(e) => a.message_page("上传失败", &format!("{e:#}")),
+    }
+}
+
+pub(super) async fn plugin_delete(a: &mut Actx, id: &str) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权管理插件");
+    }
+    let Some(p) = a.st.plugins.list().into_iter().find(|x| x.id == id) else {
+        return not_found(a);
+    };
+    if p.builtin {
+        return a.message_page("删除失败", "内置插件不可删除。");
+    }
+    let write_before = has_write_path_filter(&a.st);
+    if p.enabled {
+        // 先触发 lifecycle.deactivate（此刻插件仍处于启用状态，钩子才会被执行），再停用并重载
+        let _ = a
+            .st
+            .plugins
+            .run_action("lifecycle.deactivate", &a.st.db, &json!({"plugin_id": id}).to_string())
+            .await;
+        let _ = repo::opt_set(&a.st.db, &format!("plugin.{id}.enabled"), "0").await;
+        let _ = a.st.reload_plugins().await;
+    }
+    match a.st.plugins.delete_plugin(id) {
+        Ok(()) => {
+            let _ = a.st.reload_plugins().await;
+            let _ = a.st.bump_epoch().await;
+            a.audit("plugin.delete", id, "删除用户插件目录").await;
+            if write_before || has_write_path_filter(&a.st) {
+                spawn_plugin_change_rebuild(&a.st);
+            } else {
+                let _ = crate::static_pages::rotate_to_old(&a.st);
+                a.st.spawn_static_rebuild();
+            }
+            a.redirect("/admin/plugins?m=deleted")
+        }
+        Err(e) => a.message_page("删除失败", &format!("{e:#}")),
+    }
+}
+
+/// 插件扩展页路由：`/admin/ext/{plugin_id}/{path}`（`admin.page` 钩子）。
+/// 输入 `{method, path, query, body, user_id}`；插件返回 `{status, content-type, body}` 或直接返回 HTML。
+pub(super) async fn plugin_admin_ext(a: &mut Actx, id: &str, rest: &[&str]) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权访问插件扩展页");
+    }
+    let path = format!("/{}", rest.join("/"));
+    let query: serde_json::Map<String, serde_json::Value> = a
+        .query
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+        .collect();
+    let input = json!({
+        "method": a.method.as_str(),
+        "path": path,
+        "query": query,
+        "body": String::from_utf8_lossy(&a.body).to_string(),
+        "user_id": a.uid(),
+    })
+    .to_string();
+    let Some(out) = a.st.plugins.admin_page(id, &a.st.db, &input).await else {
+        return a.message_page(
+            "插件扩展页",
+            "插件不存在、未启用、未声明 admin_page 权限，或没有返回内容。",
+        );
+    };
+    let (status, ct, body) = match serde_json::from_str::<serde_json::Value>(&out) {
+        Ok(serde_json::Value::Object(m)) => {
+            let status = m.get("status").and_then(|v| v.as_u64()).unwrap_or(200) as u16;
+            let ct = m
+                .get("content-type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("text/html; charset=utf-8")
+                .to_string();
+            let body = m
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (StatusCode::from_u16(status).unwrap_or(StatusCode::OK), ct, body)
+        }
+        _ => (
+            StatusCode::OK,
+            "text/html; charset=utf-8".to_string(),
+            out,
+        ),
+    };
+    let resp = axum::response::Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, ct)
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("content-security-policy", crate::http_util::csp_with_nonce(&a.nonce))
+        .body(Body::from(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    a.with_cookies(resp)
+}
+
+pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权管理插件");
+    }
+    let Some(p) = a.st.plugins.list().into_iter().find(|x| x.id == id) else {
+        return not_found(a);
+    };
+    let saved = repo::opt_all(&a.st.db).await.unwrap_or_default();
+    let mut fields = String::new();
+    for s in &p.settings {
+        let k = esc(&s.key);
+        let cur = saved
+            .get(&format!("plugin.{id}.setting.{}", s.key))
+            .cloned()
+            .unwrap_or_else(|| s.default_string());
+        let input = match s.kind.as_str() {
+            "textarea" => format!("<label>{}<textarea name=\"s_{k}\" rows=\"3\">{}</textarea></label>", esc(&s.label), esc(&cur)),
+            "bool" => format!("<label>{}<select name=\"s_{k}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select></label>", esc(&s.label), sel(cur == "1"), sel(cur != "1")),
+            "select" => {
+                let opts = s.options.iter().map(|o| format!("<option value=\"{}\"{}>{}</option>", esc(&o.value), sel(o.value == cur), esc(&o.label))).collect::<String>();
+                format!("<label>{}<select name=\"s_{k}\">{opts}</select></label>", esc(&s.label))
+            }
+            "number" => format!("<label>{}<input type=\"number\" name=\"s_{k}\" value=\"{}\"></label>", esc(&s.label), esc(&cur)),
+            _ => format!("<label>{}<input name=\"s_{k}\" value=\"{}\"></label>", esc(&s.label), esc(&cur)),
+        };
+        fields.push_str(&input);
+    }
+    let settings_form = if p.settings.is_empty() {
+        "<p class=\"muted\">该插件没有可配置项。</p>".to_string()
+    } else {
+        format!(
+            "<form method=\"post\" action=\"/admin/plugins/{id}/settings/save\" class=\"form grid2\">{csrf}{fields}<div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存插件设置</button></div></form>",
+            id = esc(&p.id),
+            csrf = a.form_hidden(),
+            fields = fields
+        )
+    };
+    // admin.page 扩展片段
+    let admin_html = if p.hooks.iter().any(|h| h == "admin.page") {
+        if p.enabled && p.runnable {
+            a.st
+                .plugins
+                .admin_page(&p.id, &a.st.db, "")
+                .await
+                .unwrap_or_else(|| "<p class=\"muted\">插件未返回内容。</p>".to_string())
+        } else {
+            "<p class=\"muted\">插件未启用或不可执行。</p>".to_string()
+        }
+    } else {
+        String::new()
+    };
+    // 日志尾部
+    let log_path = a.st.plugins.log_path(&p.id);
+    let log = std::fs::read_to_string(&log_path)
+        .map(|s| {
+            let lines: Vec<&str> = s.lines().collect();
+            let start = lines.len().saturating_sub(50);
+            lines[start..].join("\n")
+        })
+        .unwrap_or_default();
+    let body = format!(
+        "<div class=\"card\"><h2>{name} <span class=\"mono muted\">{id}</span></h2><p class=\"muted small\">{desc}</p><p class=\"small\">目录：<code>{dir}</code> · 入口：<code>{entry}</code> · 可执行：{run}</p>{admin_html}</div><div class=\"card\"><h2>插件设置</h2>{settings_form}</div><div class=\"card\"><h2>插件日志（最近 50 行）</h2><p class=\"muted small\">日志文件：<code>{logp}</code>（环形 {ring} 行）</p><pre class=\"codes\">{log}</pre></div>",
+        name = esc(&p.name),
+        id = esc(&p.id),
+        desc = if p.description.is_empty() { "（无描述）".to_string() } else { esc(&p.description) },
+        dir = esc(&p.dir),
+        entry = esc(if p.entry.is_empty() { "（无）" } else { &p.entry }),
+        run = if p.runnable {
+            if p.runtime == "process" { "是（外部进程：每次钩子调用启动一次子进程）".to_string() } else { "是（内置原生处理器）".to_string() }
+        } else {
+            format!("否（{}：{}）", if p.runtime == "native" { "原生" } else { "进程" }, p.reason)
+        },
+        admin_html = admin_html,
+        settings_form = settings_form,
+        logp = esc(&log_path.display().to_string()),
+        ring = pagella_plugin::LOG_RING,
+        log = esc(&log),
+    );
+    a.admin_page(&format!("插件：{}", p.name), "plugins", &body)
+}
+
+// ---------------------------------------------------------------------------
+// 写路径过滤器重放（插件启停 / 设置保存 / 删除后的统一收尾）
+// ---------------------------------------------------------------------------
+
+/// 当前启用插件里是否存在写路径过滤器（filter.title / filter.content / filter.excerpt）。
+fn has_write_path_filter(st: &AppState) -> bool {
+    st.plugins.list().iter().any(|p| {
+        p.enabled
+            && p.hooks
+                .iter()
+                .any(|h| matches!(h.as_str(), "filter.title" | "filter.content" | "filter.excerpt"))
+    })
+}
+
+/// 按当前启用插件链重放写路径过滤器，写回 contents 的派生列（title/html/html_hash/excerpt），
+/// 不改 modified_at / text / title_raw。title 输入始终取 title_raw（缺省回退 title），避免二次过滤叠加。
+/// 返回已更新的内容条数。
+async fn rerender_all_contents(st: &Arc<AppState>) -> usize {
+    let rows = match repo::content_all_for_rebuild(&st.db).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("写路径过滤器重放：读取内容失败：{e:#}");
+            return 0;
+        }
+    };
+    let plugin_ids = st.plugins.content_filter_ids();
+    let mut n = 0usize;
+    for r in rows {
+        let title_src = if r.title_raw.is_empty() { r.title.clone() } else { r.title_raw.clone() };
+        let title_arg = json!({"post_id": r.id, "title": title_src}).to_string();
+        let title_out = st.plugins.run_filter("filter.title", &st.db, &title_arg).await;
+        let title = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title_src.clone());
+        let rendered = render_markdown(&r.text);
+        let content_arg = json!({"post_id": r.id, "html": rendered.html}).to_string();
+        let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
+        let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
+        let excerpt_raw = excerpt_from_html(&html, 150);
+        let excerpt_arg = json!({"post_id": r.id, "excerpt": excerpt_raw}).to_string();
+        let excerpt_out = st.plugins.run_filter("filter.excerpt", &st.db, &excerpt_arg).await;
+        let excerpt = pagella_plugin::filter_field(&excerpt_out, "excerpt").unwrap_or(excerpt_raw);
+        let hh = html_hash(&r.text, &plugin_ids);
+        match repo::content_update_derived(&st.db, r.id, &title, &html, &hh, &excerpt).await {
+            Ok(()) => n += 1,
+            Err(e) => tracing::warn!("写路径过滤器重放：写入内容 {} 失败：{e:#}", r.id),
+        }
+    }
+    n
+}
+
+/// 插件变更后的统一收尾（后台）：重放写路径过滤器 → 失效页面缓存 → 重建 Tier 0 静态页。
+/// 顺序固定：静态页必须落在内容更新之后，否则会落盘旧内容。
+fn spawn_plugin_change_rebuild(st: &Arc<AppState>) {
+    let st = st.clone();
+    tokio::spawn(async move {
+        let n = rerender_all_contents(&st).await;
+        if n > 0 {
+            tracing::info!("写路径过滤器重放完成：{n} 条内容");
+            let _ = st.bump_epoch().await;
+        }
+        let _ = crate::static_pages::rotate_to_old(&st);
+        match crate::static_pages::rebuild_all(&st).await {
+            Ok(n) => tracing::info!("静态落盘重建完成：{n} 页"),
+            Err(e) => tracing::warn!("静态落盘重建失败：{e:#}"),
+        }
+        crate::static_pages::cleanup_old(&st);
+    });
+}
+
+pub(super) async fn plugin_toggle(a: &mut Actx, id: &str) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权管理插件");
+    }
+    let Some(p) = a.st.plugins.list().into_iter().find(|x| x.id == id) else {
+        return not_found(a);
+    };
+    let write_before = has_write_path_filter(&a.st);
+    let new_val = if p.enabled { "0" } else { "1" };
+    let key = format!("plugin.{id}.enabled");
+    if new_val == "0" {
+        // 先触发 lifecycle.deactivate（此刻插件仍启用），再写停用标记并重载
+        let _ = a
+            .st
+            .plugins
+            .run_action("lifecycle.deactivate", &a.st.db, &json!({"plugin_id": id}).to_string())
+            .await;
+    }
+    if let Err(e) = repo::opt_set(&a.st.db, &key, new_val).await {
+        return a.message_page("操作失败", &format!("{e:#}"));
+    }
+    let _ = a.st.reload_plugins().await;
+    let _ = a.st.bump_epoch().await;
+    a.audit(if new_val == "1" { "plugin.enable" } else { "plugin.disable" }, id, "").await;
+    if new_val == "1" {
+        let _ = a
+            .st
+            .plugins
+            .run_action("lifecycle.activate", &a.st.db, &json!({"plugin_id": id}).to_string())
+            .await;
+    }
+    if write_before || has_write_path_filter(&a.st) {
+        // 涉及内容过滤器：后台按当前启用链重放全部内容，再重建静态页（启用/停用即对已有文章生效）
+        spawn_plugin_change_rebuild(&a.st);
+    } else {
+        let _ = crate::static_pages::rotate_to_old(&a.st);
+        a.st.spawn_static_rebuild();
+    }
+    a.redirect(&format!("/admin/plugins?m={}", if new_val == "1" { "enabled" } else { "disabled" }))
+}
+
+pub(super) async fn plugin_settings_save(a: &mut Actx, id: &str) -> Response {
+    if !a.can("plugins") {
+        return a.forbidden("当前角色无权管理插件");
+    }
+    let Some(p) = a.st.plugins.list().into_iter().find(|x| x.id == id) else {
+        return not_found(a);
+    };
+    let form = a.form();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for s in &p.settings {
+        let key = format!("s_{}", s.key);
+        let val = form.get(&key).cloned().unwrap_or_else(|| if s.kind == "bool" { "0".to_string() } else { String::new() });
+        pairs.push((format!("plugin.{id}.setting.{}", s.key), val));
+    }
+    if let Err(e) = repo::opt_set_many(&a.st.db, &pairs).await {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    let _ = a.st.reload_plugins().await;
+    let _ = a.st.bump_epoch().await;
+    a.audit("plugin.settings", id, "更新插件设置").await;
+    if has_write_path_filter(&a.st) {
+        // 设置可能改变过滤行为：后台重放写路径过滤器并重建静态页
+        spawn_plugin_change_rebuild(&a.st);
+    }
+    a.redirect(&format!("/admin/plugins/{id}?m=saved"))
+}
+
+// ---------------------------------------------------------------------------
+// 站点设置
+// ---------------------------------------------------------------------------
+
+pub(super) async fn options_page(a: &Actx) -> Response {
+    if !a.can("options") {
+        return a.forbidden("当前角色无权修改站点设置");
+    }
+    let s = a.st.site_opts();
+    let opt_sel = |name: &str, value: &str, options: &[(&str, &str)]| -> String {
+        options
+            .iter()
+            .map(|(v, l)| format!("<option value=\"{v}\"{}>{l}</option>", sel(*v == value)))
+            .collect::<String>()
+            .replace("{name}", name)
+    };
+    let perma = opt_sel("permalink_pattern", &s.get_or("permalink_pattern", "/{slug}/"), &[("/{slug}/", "/{slug}/"), ("/archives/{id}/", "/archives/{id}/"), ("/archives/{id}/{slug}/", "/archives/{id}/{slug}/")]);
+    let yn = |name: &str, val: bool| -> String {
+        format!(
+            "<select name=\"{name}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select>",
+            sel(val),
+            sel(!val)
+        )
+    };
+    let body = format!(
+        "<div class=\"card\"><form method=\"post\" action=\"/admin/options/save\" class=\"form grid2\">{csrf}<label>站点名称<input name=\"site_name\" value=\"{sn}\" required></label><label>站点 URL（用于 Feed/Sitemap/绝对链接）<input name=\"site_url\" value=\"{su}\" placeholder=\"https://example.com\"></label><label class=\"span2\">站点描述<input name=\"site_description\" value=\"{sd}\"></label><label class=\"span2\">关键词（逗号分隔）<input name=\"site_keywords\" value=\"{sk}\"></label><label>站点时区（IANA）<input name=\"site_timezone\" value=\"{tz}\" required></label><label>语言 locale<input name=\"locale\" value=\"{loc}\"></label><label>文章永久链接规则<select name=\"permalink_pattern\">{perma}</select></label><label>每页文章数<input type=\"number\" name=\"posts_per_page\" min=\"1\" max=\"100\" value=\"{ppp}\"></label><label>每页评论数<input type=\"number\" name=\"comments_per_page\" min=\"1\" max=\"200\" value=\"{cpp}\"></label><label>评论需要审核{ynr}</label><label>评论间隔（秒）<input type=\"number\" name=\"comment_interval_sec\" min=\"0\" max=\"3600\" value=\"{ci}\"></label><label>单条评论最多链接数<input type=\"number\" name=\"comment_link_limit\" min=\"0\" max=\"100\" value=\"{cll}\"></label><label>搜索最小长度<input type=\"number\" name=\"search_min_len\" min=\"1\" max=\"10\" value=\"{sml}\"></label><label>Feed 条数<input type=\"number\" name=\"rss_items\" min=\"1\" max=\"100\" value=\"{rss}\"></label><label>Sitemap{yns}</label><label>维护模式{ynm}</label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存设置</button></div></form><p class=\"muted small\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p></div>",
+        csrf = a.form_hidden(),
+        sn = esc(&s.get_or("site_name", "Pagella")),
+        su = esc(&s.get_or("site_url", &a.st.cfg.server.public_url)),
+        sd = esc(&s.get_or("site_description", "")),
+        sk = esc(&s.get_or("site_keywords", "")),
+        tz = esc(&s.tz_name()),
+        loc = esc(&s.get_or("locale", "zh-CN")),
+        perma = perma,
+        ppp = s.int("posts_per_page", 10),
+        cpp = s.int("comments_per_page", 20),
+        ynr = yn("comment_need_review", s.bool("comment_need_review", false)).replace("{name}", "comment_need_review"),
+        ci = s.int("comment_interval_sec", 30),
+        cll = s.int("comment_link_limit", 5),
+        sml = s.int("search_min_len", 2),
+        rss = s.int("rss_items", 20),
+        yns = yn("sitemap_enabled", s.bool("sitemap_enabled", true)).replace("{name}", "sitemap_enabled"),
+        ynm = yn("maintenance_mode", s.bool("maintenance_mode", false)).replace("{name}", "maintenance_mode"),
+    );
+    a.admin_page("站点设置", "options", &body)
+}
+
+pub(super) async fn options_save(a: &mut Actx) -> Response {
+    if !a.can("options") {
+        return a.forbidden("当前角色无权修改站点设置");
+    }
+    let form = a.form();
+    let old = a.st.site_opts();
+    let tz = a.f(&form, "site_timezone").trim().to_string();
+    if tz_parse(&tz).is_err() {
+        return a.message_page("保存失败", "站点时区非法：需要 IANA 名称，如 Asia/Shanghai。");
+    }
+    let url = a.f(&form, "site_url").trim().trim_end_matches('/').to_string();
+    if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
+        return a.message_page("保存失败", "站点 URL 需以 http:// 或 https:// 开头。");
+    }
+    let perma = a.f(&form, "permalink_pattern");
+    let perma = if ["/{slug}/", "/archives/{id}/", "/archives/{id}/{slug}/"].contains(&perma.as_str()) { perma } else { "/{slug}/".to_string() };
+    let int_in = |key: &str, def: i64, min: i64, max: i64| -> i64 {
+        form.get(key).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(def).clamp(min, max)
+    };
+    let yn = |key: &str| -> String { if form.get(key).map(|s| s.as_str()) == Some("1") { "1".to_string() } else { "0".to_string() } };
+    let pairs: Vec<(String, String)> = vec![
+        ("site_name".into(), a.f(&form, "site_name").trim().to_string()),
+        ("site_url".into(), url),
+        ("site_description".into(), a.f(&form, "site_description").trim().to_string()),
+        ("site_keywords".into(), a.f(&form, "site_keywords").trim().to_string()),
+        ("site_timezone".into(), tz),
+        ("locale".into(), if a.f(&form, "locale").trim().is_empty() { "zh-CN".into() } else { a.f(&form, "locale").trim().to_string() }),
+        ("permalink_pattern".into(), perma),
+        ("posts_per_page".into(), int_in("posts_per_page", 10, 1, 100).to_string()),
+        ("comments_per_page".into(), int_in("comments_per_page", 20, 1, 200).to_string()),
+        ("comment_need_review".into(), yn("comment_need_review")),
+        ("comment_interval_sec".into(), int_in("comment_interval_sec", 30, 0, 3600).to_string()),
+        ("comment_link_limit".into(), int_in("comment_link_limit", 5, 0, 100).to_string()),
+        ("search_min_len".into(), int_in("search_min_len", 2, 1, 10).to_string()),
+        ("rss_items".into(), int_in("rss_items", 20, 1, 100).to_string()),
+        ("sitemap_enabled".into(), yn("sitemap_enabled")),
+        ("maintenance_mode".into(), yn("maintenance_mode")),
+    ];
+    if pairs[0].1.is_empty() {
+        return a.message_page("保存失败", "站点名称不能为空。");
+    }
+    if let Err(e) = repo::opt_set_many(&a.st.db, &pairs).await {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    let _ = a.st.bump_epoch().await;
+    let new = a.st.refresh_site().await.unwrap_or(old.clone());
+    a.audit("options.update", "options", "保存站点设置").await;
+    let was_maint = old.bool("maintenance_mode", false);
+    let is_maint = new.bool("maintenance_mode", false);
+    if is_maint && !was_maint {
+        if let Err(e) = crate::static_pages::rotate_to_off(&a.st) {
+            tracing::warn!("维护模式切换静态目录失败: {e:#}");
+        }
+    } else if !is_maint {
+        if was_maint {
+            crate::static_pages::remove_off(&a.st);
+        }
+        let _ = crate::static_pages::rotate_to_old(&a.st);
+        a.st.spawn_static_rebuild();
+    }
+    a.redirect("/admin/options?m=saved")
+}
+
+// ---------------------------------------------------------------------------
+// 工具
+// ---------------------------------------------------------------------------
+
+fn list_backups(st: &AppState) -> Vec<(String, u64, i64)> {
+    let mut v: Vec<(String, u64, i64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&st.backups_dir) {
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("db") {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    let meta = ent.metadata().ok();
+                    let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    v.push((name.to_string(), size, mtime));
+                }
+            }
+        }
+    }
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v
+}
+
+fn valid_backup_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 80
+        && name.ends_with(".db")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+        && !name.contains("..")
+}
+
+pub(super) async fn tools_page(a: &Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权使用工具");
+    }
+    let backups = list_backups(&a.st);
+    let tz = a.tz();
+    let mut rows = String::new();
+    for (idx, (name, size, mtime)) in backups.iter().enumerate() {
+        let dl = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
+        rows.push_str(&format!(
+            "<tr><td class=\"mono\">{name}</td><td class=\"mono\">{kb:.0} KB</td><td class=\"mono\">{time}</td><td class=\"ops\"><a href=\"/admin/tools/backup/{dl}\">下载</a><button class=\"link\" type=\"submit\" form=\"rs-{idx}\">恢复此备份</button></td></tr><tr class=\"hidden\"><td colspan=\"4\"></td></tr>",
+            name = esc(name),
+            kb = *size as f64 / 1024.0,
+            time = esc(&fmt_dt(*mtime, &tz, "%Y-%m-%d %H:%M:%S")),
+            dl = dl,
+        ));
+    }
+    // 恢复表单（独立、非嵌套）
+    let mut forms = String::new();
+    for (idx, (name, _, _)) in backups.iter().enumerate() {
+        forms.push_str(&format!(
+            "<form id=\"rs-{idx}\" method=\"post\" action=\"/admin/tools/restore\" class=\"hidden\">{csrf}<input type=\"hidden\" name=\"name\" value=\"{name}\"></form>",
+            csrf = a.form_hidden(),
+            name = esc(name)
+        ));
+    }
+    if rows.is_empty() {
+        rows.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无备份</td></tr>");
+    }
+    let static_info = {
+        let parent = a.st.static_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&parent) {
+            for e in rd.flatten() {
+                if let Some(n) = e.file_name().into_string().ok() {
+                    if n.starts_with("static") {
+                        names.push(n);
+                    }
+                }
+            }
+        }
+        names.sort();
+        names.join("、")
+    };
+    let body = format!(
+        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入 JSON</h2><p class=\"muted small\">把「导出 JSON」得到的内容粘贴到这里并导入：文章按 (type, slug) 去重跳过，正文会用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章 slug 映射。</p><form method=\"post\" action=\"/admin/tools/import\" class=\"stack\">{csrf}<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"{{\"version\":\"0.6.1\", ...}}\" required></textarea><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
+        csrf = a.form_hidden(),
+        rows = rows,
+        si = esc(&static_info),
+        forms = forms,
+    );
+    a.admin_page("工具", "tools", &body)
+}
+
+pub(super) async fn tools_backup(a: &mut Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权使用工具");
+    }
+    let path = a.st.backups_dir.join(format!("blog-{}.db", now()));
+    match a.st.db.backup_to(&path).await {
+        Ok(()) => {
+            a.audit("backup.create", &path.file_name().and_then(|s| s.to_str()).unwrap_or(""), "VACUUM INTO").await;
+            a.redirect("/admin/tools?m=backup")
+        }
+        Err(e) => a.message_page("备份失败", &format!("{e:#}")),
+    }
+}
+
+pub(super) async fn tools_download(a: &Actx, name: &str) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权下载备份");
+    }
+    if !valid_backup_name(name) {
+        return not_found(a);
+    }
+    let path = a.st.backups_dir.join(name);
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return not_found(a);
+    };
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\""))
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    a.with_cookies(resp)
+}
+
+async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String> {
+    let _guard = st.db.write().await;
+    let mut conn = st.db.pool.acquire().await.map_err(|e| e.to_string())?;
+    let src_str = src.display().to_string();
+    sqlx::query("ATTACH DATABASE ? AS bak")
+        .bind(&src_str)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| format!("附加备份库失败：{e}"))?;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| format!("开启事务失败：{e}"))?;
+    let mut res: Result<(), String> = Ok(());
+    for t in [
+        "comments",
+        "relationships",
+        "contents",
+        "metas",
+        "user_recovery_codes",
+        "sessions",
+        "audit_log",
+        "plugin_kv",
+        "media",
+        "users",
+        "options",
+    ] {
+        if let Err(e) = sqlx::query(&format!("DELETE FROM {t}")).execute(&mut *conn).await {
+            res = Err(format!("清空 {t} 失败：{e}"));
+            break;
+        }
+    }
+    if res.is_ok() {
+        for t in [
+            "users",
+            "user_recovery_codes",
+            "contents",
+            "metas",
+            "relationships",
+            "comments",
+            "media",
+            "options",
+            "audit_log",
+            "plugin_kv",
+        ] {
+            if let Err(e) = sqlx::query(&format!("INSERT INTO {t} SELECT * FROM bak.{t}")).execute(&mut *conn).await {
+                res = Err(format!("恢复 {t} 失败：{e}"));
+                break;
+            }
+        }
+    }
+    match res {
+        Ok(()) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await.map_err(|e| format!("提交失败：{e}"))?;
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            let _ = sqlx::query("DETACH DATABASE bak").execute(&mut *conn).await;
+            return Err(e);
+        }
+    }
+    let _ = sqlx::query("DETACH DATABASE bak").execute(&mut *conn).await;
+    drop(conn);
+    // 恢复后清空全部会话
+    let _ = sqlx::query("DELETE FROM sessions").execute(&st.db.pool).await;
+    Ok(())
+}
+
+pub(super) async fn tools_restore(a: &mut Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权使用工具");
+    }
+    let form = a.form();
+    let name = a.f(&form, "name");
+    if !valid_backup_name(&name) {
+        return a.message_page("恢复失败", "备份文件名非法。");
+    }
+    let src = a.st.backups_dir.join(&name);
+    if !src.is_file() {
+        return a.message_page("恢复失败", "备份文件不存在。");
+    }
+    // 恢复前自动备份当前库
+    let pre = a.st.backups_dir.join(format!("pre-restore-{}.db", now()));
+    let _ = a.st.db.backup_to(&pre).await;
+    if let Err(e) = restore_from(&a.st, &src).await {
+        return a.message_page("恢复失败", &e);
+    }
+    // 恢复后：重新读取选项、主题、插件、清缓存、重建
+    let _ = a.st.refresh_site().await;
+    let _ = a.st.reload_theme();
+    let _ = a.st.reload_plugins().await;
+    a.st.cache.clear();
+    // 恢复后备份里的选项可能覆盖了会话表，但当前会话已在 sessions 里被清空——为当前管理员补发新会话
+    if let Some(user) = a.user().cloned() {
+        let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let (_h, cookie) = issue_session(&a.st, user.id, &a.ip, &ua).await;
+        a.set_cookies.push(cookie);
+        let _ = repo::audit(&a.st.db, user.id, "backup.restore", &name, &a.ip, "恢复备份并清空会话").await;
+    }
+    let _ = crate::static_pages::rotate_to_old(&a.st);
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/tools?m=restored")
+}
+
+pub(super) async fn tools_export(a: &Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权导出");
+    }
+    let contents: Vec<pagella_core::models::Content> =
+        sqlx::query_as("SELECT * FROM contents ORDER BY id").fetch_all(&a.st.db.pool).await.unwrap_or_default();
+    let mut metas: Vec<pagella_core::models::Meta> = repo::meta_list(&a.st.db, "category").await.unwrap_or_default();
+    metas.extend(repo::meta_list(&a.st.db, "tag").await.unwrap_or_default());
+    let rels: Vec<(i64, i64)> = sqlx::query_as("SELECT cid, mid FROM relationships ORDER BY cid, mid")
+        .fetch_all(&a.st.db.pool)
+        .await
+        .unwrap_or_default();
+    let comments: Vec<pagella_core::models::Comment> =
+        sqlx::query_as("SELECT * FROM comments ORDER BY id").fetch_all(&a.st.db.pool).await.unwrap_or_default();
+    let out = json!({
+        "version": APP_VERSION,
+        "exported_at": now(),
+        "contents": contents,
+        "metas": metas,
+        "relationships": rels,
+        "comments": comments,
+    });
+    a.audit("export.run", "json", &format!("contents={} comments={}", out["contents"].as_array().map(|v| v.len()).unwrap_or(0), out["comments"].as_array().map(|v| v.len()).unwrap_or(0))).await;
+    let body = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string());
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"pagella-export-{}.json\"", now()))
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    a.with_cookies(resp)
+}
+
+pub(super) async fn tools_import(a: &mut Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权导入");
+    }
+    let form = a.form();
+    let data = a.f(&form, "data");
+    let v: serde_json::Value = match serde_json::from_str(&data) {
+        Ok(v) => v,
+        Err(e) => return a.message_page("导入失败", &format!("JSON 解析失败：{e}")),
+    };
+    let plugin_ids = a.st.plugins.content_filter_ids();
+    // 1) 内容
+    let mut cid_map: HashMap<i64, i64> = HashMap::new();
+    let mut slug_map: HashMap<(String, String), i64> = HashMap::new();
+    let mut imported_c = 0usize;
+    let mut skipped_c = 0usize;
+    let contents = v.get("contents").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    for c in &contents {
+        let old_id = c.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+        let ctype = c.get("type").and_then(|x| x.as_str()).unwrap_or("post").to_string();
+        let slug = c.get("slug").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let title = c.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let text = c.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let status = c.get("status").and_then(|x| x.as_str()).unwrap_or("draft").to_string();
+        if slug.is_empty() || title.is_empty() {
+            continue;
+        }
+        if repo::slug_exists(&a.st.db, &ctype, &slug, None).await.unwrap_or(false) {
+            skipped_c += 1;
+            continue;
+        }
+        let title_arg = json!({"post_id": 0, "title": title}).to_string();
+        let title_out = a.st.plugins.run_filter("filter.title", &a.st.db, &title_arg).await;
+        let title_filtered = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title.clone());
+        let r = render_markdown(&text);
+        let content_arg = json!({"post_id": 0, "html": r.html}).to_string();
+        let content_out = a.st.plugins.run_filter("filter.content", &a.st.db, &content_arg).await;
+        let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| r.html.clone());
+        let excerpt_raw = excerpt_from_html(&html, 150);
+        let excerpt_arg = json!({"post_id": 0, "excerpt": excerpt_raw}).to_string();
+        let excerpt_out = a.st.plugins.run_filter("filter.excerpt", &a.st.db, &excerpt_arg).await;
+        let excerpt = pagella_plugin::filter_field(&excerpt_out, "excerpt").unwrap_or(excerpt_raw);
+        let hh = html_hash(&text, &plugin_ids);
+        let created = c.get("created_at").and_then(|x| x.as_i64()).unwrap_or_else(now);
+        let modified = c.get("modified_at").and_then(|x| x.as_i64()).unwrap_or(created);
+        let input = repo::ContentInput {
+            title: title_filtered,
+            title_raw: title,
+            slug: slug.clone(),
+            r#type: ctype.clone(),
+            status: if ["publish", "draft", "hidden", "waiting"].contains(&status.as_str()) { status } else { "draft".to_string() },
+            author_id: a.uid(),
+            created_at: created,
+            modified_at: modified,
+            text,
+            html,
+            html_hash: hh,
+            excerpt,
+            allow_comment: c.get("allow_comment").and_then(|x| x.as_i64()).unwrap_or(1),
+            password: String::new(),
+            template: c.get("template").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            sort_order: c.get("sort_order").and_then(|x| x.as_i64()).unwrap_or(0),
+            cover_media_id: None,
+        };
+        if let Ok(new_id) = repo::content_create(&a.st.db, &input).await {
+            cid_map.insert(old_id, new_id);
+            slug_map.insert((ctype, slug), new_id);
+            imported_c += 1;
+        }
+    }
+    // 2) 分类/标签
+    let mut mid_map: HashMap<i64, i64> = HashMap::new();
+    let mut name_map: HashMap<(String, String), i64> = HashMap::new();
+    let metas = v.get("metas").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    for m in &metas {
+        let mtype = m.get("type").and_then(|x| x.as_str()).unwrap_or("category").to_string();
+        let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let old_id = m.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
+        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, &mtype, &name).await {
+            mid_map.insert(old_id, mid);
+            name_map.insert((mtype, name), mid);
+        }
+    }
+    // 3) 关系
+    let rels = v.get("relationships").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut rel_by_cid: HashMap<i64, Vec<i64>> = HashMap::new();
+    for r in &rels {
+        let cid = r.get(0).and_then(|x| x.as_i64()).unwrap_or(0);
+        let mid = r.get(1).and_then(|x| x.as_i64()).unwrap_or(0);
+        if let (Some(nc), Some(nm)) = (cid_map.get(&cid), mid_map.get(&mid)) {
+            rel_by_cid.entry(*nc).or_default().push(*nm);
+        }
+    }
+    for (cid, mids) in &rel_by_cid {
+        let _ = repo::set_rels(&a.st.db, *cid, mids).await;
+    }
+    let _ = repo::meta_recount_all(&a.st.db).await;
+    // 4) 评论
+    let comments = v.get("comments").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+    let mut imported_cm = 0usize;
+    let mut touched: Vec<i64> = Vec::new();
+    for cm in &comments {
+        let old_cid = cm.get("cid").and_then(|x| x.as_i64()).unwrap_or(0);
+        let new_cid = *cid_map.get(&old_cid).unwrap_or(&0);
+        let new_cid = if new_cid > 0 {
+            new_cid
+        } else {
+            // 旧 cid 未映射（内容被去重跳过）：尝试用导出里的 slug 找现有内容
+            if let Some(orig) = contents.iter().find(|c| c.get("id").and_then(|x| x.as_i64()) == Some(old_cid)) {
+                let ctype = orig.get("type").and_then(|x| x.as_str()).unwrap_or("post").to_string();
+                let slug = orig.get("slug").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                *slug_map.get(&(ctype.clone(), slug)).unwrap_or(&0)
+            } else {
+                0
+            }
+        };
+        if new_cid <= 0 {
+            continue;
+        }
+        let status = cm.get("status").and_then(|x| x.as_str()).unwrap_or("approved").to_string();
+        let input = repo::CommentInput {
+            cid: new_cid,
+            parent_id: 0,
+            author_id: 0,
+            author: cm.get("author").and_then(|x| x.as_str()).unwrap_or("匿名").to_string(),
+            mail: cm.get("mail").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            url: cm.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            ip_prefix: cm.get("ip_prefix").and_then(|x| x.as_str()).unwrap_or("0.0.0").to_string(),
+            agent: cm.get("agent").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            text: cm.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            status: if ["approved", "waiting", "spam"].contains(&status.as_str()) { status } else { "approved".to_string() },
+        };
+        if repo::comment_insert(&a.st.db, &input).await.is_ok() {
+            imported_cm += 1;
+            touched.push(new_cid);
+        }
+    }
+    touched.sort();
+    touched.dedup();
+    for cid in touched {
+        let _ = repo::recompute_comments_num(&a.st.db, cid).await;
+    }
+    let _ = a.st.bump_epoch().await;
+    a.audit("import.run", "json", &format!("contents={imported_c} skipped={skipped_c} comments={imported_cm}")).await;
+    a.st.spawn_static_rebuild();
+    a.redirect("/admin/tools?m=imported")
+}
+
+pub(super) async fn tools_rebuild(a: &mut Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权使用工具");
+    }
+    a.st.cache.clear();
+    if has_write_path_filter(&a.st) {
+        // 启用了写路径过滤器插件：后台按当前插件链重放全部内容（改过插件脚本文件也可借此生效），再重建静态页
+        spawn_plugin_change_rebuild(&a.st);
+        a.audit("cache.flush", "static", "重放写路径过滤器并重建（后台）").await;
+        return a.redirect("/admin/tools?m=rebuilt");
+    }
+    match crate::static_pages::rebuild_all(&a.st).await {
+        Ok(n) => {
+            a.audit("cache.flush", "static", &format!("重建 {n} 页")).await;
+            a.redirect("/admin/tools?m=rebuilt")
+        }
+        Err(e) => a.message_page("重建失败", &format!("{e:#}")),
+    }
+}
+
+pub(super) async fn tools_flush(a: &mut Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权使用工具");
+    }
+    a.st.cache.clear();
+    a.audit("cache.flush", "moka", "手动清空页面缓存").await;
+    a.redirect("/admin/tools?m=flushed")
+}
+
+pub(super) async fn tools_check_update(a: &mut Actx) -> Response {
+    if !a.can("tools") {
+        return a.forbidden("当前角色无权使用工具");
+    }
+    let cfg = &a.st.cfg.update;
+    let msg = if cfg.enabled {
+        format!(
+            "当前版本 {}。更新检查已启用（feed_url={}），但当前构建未链接 HTTP 客户端，无法联网查询；请手工访问发布页比对版本。",
+            APP_VERSION, cfg.feed_url
+        )
+    } else {
+        format!(
+            "当前版本 {}。更新检查未启用（config.toml [update].enabled=false）。",
+            APP_VERSION
+        )
+    };
+    a.admin_page("检查更新", "tools", &format!("<div class=\"card\"><h2>检查更新</h2><p>{}</p><p><a class=\"btn\" href=\"/admin/tools\">返回工具</a></p></div>", esc(&msg)))
+}

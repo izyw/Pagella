@@ -1,0 +1,513 @@
+//! Pagella Web：axum 0.8 路由、状态、可观测性中间件与统一分发入口。
+//!
+//! 三环（公开 GET）：req_id → 日志/安全头（中间件）→ 路由分发。
+//! 六环（后台/写）：在路由分发后额外经过会话校验、权限与 CSRF。
+
+pub mod admin;
+pub mod cache;
+pub mod http_util;
+pub mod media;
+pub mod public;
+pub mod render_public;
+pub mod static_pages;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue};
+use axum::middleware::Next;
+use axum::response::Response;
+use axum::routing::any;
+use axum::Router;
+
+use pagella_core::config::Config;
+use pagella_core::db::Db;
+use pagella_core::models::User;
+use pagella_core::repo;
+use pagella_core::util::now;
+use pagella_plugin::PluginEngine;
+use pagella_theme::ThemeEngine;
+
+use crate::cache::PageCache;
+use crate::http_util::{CacheStatus, csp_base, security_headers, SID_COOKIE};
+
+/// 站点配置项内存快照（options 表）。写路径变更后必须调用 `refresh_site`。
+#[derive(Clone, Default)]
+pub struct SiteOptions {
+    pub map: HashMap<String, String>,
+}
+
+impl SiteOptions {
+    pub async fn load(db: &Db) -> Result<Self> {
+        Ok(SiteOptions {
+            map: repo::opt_all(db).await?,
+        })
+    }
+
+    pub fn get(&self, k: &str) -> String {
+        self.map.get(k).cloned().unwrap_or_default()
+    }
+
+    pub fn get_or(&self, k: &str, def: &str) -> String {
+        self.map
+            .get(k)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| def.to_string())
+    }
+
+    pub fn int(&self, k: &str, def: i64) -> i64 {
+        self.map
+            .get(k)
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(def)
+    }
+
+    pub fn bool(&self, k: &str, def: bool) -> bool {
+        match self.map.get(k).map(|s| s.trim()) {
+            Some("1") | Some("true") | Some("TRUE") | Some("True") => true,
+            Some("0") | Some("false") | Some("FALSE") | Some("False") => false,
+            _ => def,
+        }
+    }
+
+    pub fn epoch(&self) -> i64 {
+        self.int("content_epoch", 1)
+    }
+
+    pub fn theme(&self) -> String {
+        self.get_or("theme", "default")
+    }
+
+    pub fn tz_name(&self) -> String {
+        self.get_or("site_timezone", "Asia/Shanghai")
+    }
+}
+
+#[derive(Default)]
+pub struct Metrics {
+    pub cache_hits: AtomicU64,
+    pub cache_misses: AtomicU64,
+    pub render_count: AtomicU64,
+    pub plugin_calls: AtomicU64,
+    pub plugin_failures: AtomicU64,
+}
+
+#[derive(Default)]
+pub struct MemState {
+    /// 限频事件：key → 事件时间戳列表。
+    pub events: HashMap<String, Vec<i64>>,
+    /// 登录失败：key → (次数, 首次失败时间)。
+    pub login_fails: HashMap<String, (u32, i64)>,
+    /// 2FA 启用中的待确认密钥：uid → secret。
+    pub pending_2fa: HashMap<i64, String>,
+}
+
+pub struct AppState {
+    pub cfg: Config,
+    pub db: Db,
+    pub cache: PageCache,
+    pub themes: ThemeEngine,
+    pub plugins: PluginEngine,
+    pub share_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub static_dir: PathBuf,
+    pub media_dir: PathBuf,
+    pub themes_user_dir: PathBuf,
+    pub plugins_user_dir: PathBuf,
+    pub backups_dir: PathBuf,
+    pub site: RwLock<SiteOptions>,
+    pub started_at: i64,
+    pub req_counter: AtomicU64,
+    pub stats: Metrics,
+    pub mem: Mutex<MemState>,
+}
+
+impl AppState {
+    /// 启动装配：建目录、连库迁移、加载选项/主题/插件/缓存。
+    pub async fn bootstrap(cfg: Config, share_dir: PathBuf) -> Result<Arc<AppState>> {
+        let db_path = PathBuf::from(&cfg.database.path);
+        let data_dir = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let static_dir = PathBuf::from(&cfg.cache.static_dir);
+        let media_dir = PathBuf::from(&cfg.media.dir);
+        let themes_user_dir = data_dir.join("themes");
+        let plugins_user_dir = data_dir.join("plugins");
+        let backups_dir = data_dir.join("backups");
+        for d in [
+            &data_dir,
+            &static_dir,
+            &media_dir,
+            &themes_user_dir,
+            &plugins_user_dir,
+            &backups_dir,
+            &backups_dir.join("theme"),
+            &data_dir.join("cache").join("plugin-logs"),
+        ] {
+            std::fs::create_dir_all(d).with_context(|| format!("创建目录失败: {}", d.display()))?;
+        }
+        let db = Db::connect(std::path::Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+        let schema = db.migrate().await?;
+        tracing::info!("数据库就绪：{}（schema {}）", db_path.display(), schema);
+        repo::opt_ensure_defaults(&db).await?;
+        let site = SiteOptions::load(&db).await?;
+        let public_base = if !site.get("site_url").trim().is_empty() {
+            site.get("site_url").trim().to_string()
+        } else {
+            cfg.server.public_url.clone()
+        };
+        let tz = site.tz_name();
+        let active_theme = site.theme();
+        let theme_overrides = collect_theme_overrides(&site, &active_theme);
+        let themes = ThemeEngine::load(
+            share_dir.join("themes"),
+            themes_user_dir.clone(),
+            backups_dir.join("theme"),
+            &active_theme,
+            &public_base,
+            &tz,
+            &theme_overrides,
+        )
+        .with_context(|| format!("加载主题失败（激活主题 {active_theme}）"))?;
+        let plugins = PluginEngine::new(share_dir.join("plugins"), plugins_user_dir.clone(), data_dir.clone());
+        let enabled = plugins.reload(&db).await?;
+        tracing::info!("插件：已启用且可执行 {enabled} 个");
+        let cache = PageCache::new(cfg.cache.cache_max_bytes);
+        Ok(Arc::new(AppState {
+            cfg,
+            db,
+            cache,
+            themes,
+            plugins,
+            share_dir,
+            data_dir,
+            static_dir,
+            media_dir,
+            themes_user_dir,
+            plugins_user_dir,
+            backups_dir,
+            site: RwLock::new(site),
+            started_at: now(),
+            req_counter: AtomicU64::new(0),
+            stats: Metrics::default(),
+            mem: Mutex::new(MemState::default()),
+        }))
+    }
+
+    pub fn site_opts(&self) -> SiteOptions {
+        self.site.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 重新读取 options 并刷新主题运行时（站点 URL/时区可能变化）。
+    pub async fn refresh_site(&self) -> Result<SiteOptions> {
+        let s = SiteOptions::load(&self.db).await?;
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        let _ = self.reload_theme();
+        Ok(s)
+    }
+
+    /// `content_epoch += 1`（不 invalidate_all；旧缓存条目靠 key 中的 epoch 自然失效）。
+    pub async fn bump_epoch(&self) -> Result<i64> {
+        let e = repo::opt_incr_epoch(&self.db).await? as i64;
+        let _ = self.refresh_site().await;
+        Ok(e)
+    }
+
+    pub fn reload_theme(&self) -> Result<()> {
+        let site = self.site_opts();
+        let slug = site.theme();
+        let overrides = collect_theme_overrides(&site, &slug);
+        self.themes.reload(&slug, &overrides)
+    }
+
+    pub async fn reload_plugins(&self) -> Result<usize> {
+        self.plugins.reload(&self.db).await
+    }
+
+    /// 写入/保存类操作后的统一收尾：刷新静态落盘（后台重建）并清理 `static.old.*`。
+    pub fn spawn_static_rebuild(self: &Arc<Self>) {
+        let st = self.clone();
+        tokio::spawn(async move {
+            match static_pages::rebuild_all(&st).await {
+                Ok(n) => tracing::info!("静态落盘重建完成：{n} 页"),
+                Err(e) => tracing::warn!("静态落盘重建失败：{e:#}"),
+            }
+            static_pages::cleanup_old(&st);
+        });
+    }
+
+    /// 固定窗口限频：window_sec 内最多 max 次。返回 true 表示放行。
+    pub fn rate_limit(&self, key: &str, max: usize, window_sec: i64) -> bool {
+        let t = now();
+        let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let v = g.events.entry(key.to_string()).or_default();
+        v.retain(|ts| t - *ts < window_sec);
+        if v.len() >= max {
+            return false;
+        }
+        v.push(t);
+        if g.events.len() > 4096 {
+            g.events.retain(|_, ev| ev.last().map(|ts| t - *ts < 3600).unwrap_or(false));
+        }
+        true
+    }
+
+    /// 登录失败锁定：15 分钟内 5 次失败即锁定。
+    pub fn login_is_locked(&self, key: &str) -> bool {
+        let t = now();
+        let g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        match g.login_fails.get(key) {
+            Some((n, first)) => *n >= 5 && t - *first < 900,
+            None => false,
+        }
+    }
+
+    pub fn login_record_fail(&self, key: &str) -> u32 {
+        let t = now();
+        let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        let e = g.login_fails.entry(key.to_string()).or_insert((0, t));
+        if t - e.1 >= 900 {
+            *e = (0, t);
+        }
+        e.0 += 1;
+        e.0
+    }
+
+    pub fn login_clear(&self, key: &str) {
+        let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        g.login_fails.remove(key);
+    }
+}
+
+pub fn collect_theme_overrides(site: &SiteOptions, slug: &str) -> HashMap<String, String> {
+    let prefix = format!("theme.{slug}.");
+    let mut out = HashMap::new();
+    for (k, v) in &site.map {
+        if let Some(rest) = k.strip_prefix(&prefix) {
+            out.insert(rest.to_string(), v.clone());
+        }
+    }
+    out
+}
+
+/// 由会话 cookie 值计算库内主键。
+pub fn session_id_hash(sid: &str) -> String {
+    pagella_core::util::sha256_hex(sid.as_bytes())
+}
+
+/// 读取请求的客户端 IP（仅用于生成 ip_prefix；信任代理时取 X-Forwarded-For 第一段）。
+pub fn client_ip_prefix(st: &AppState, headers: &axum::http::HeaderMap) -> String {
+    let raw = if st.cfg.server.trust_proxy {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(|s| s.trim().to_string())
+            .or_else(|| {
+                headers
+                    .get("x-real-ip")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+            })
+    } else {
+        None
+    }
+    .unwrap_or_default();
+    if raw.is_empty() {
+        "0.0.0".to_string()
+    } else {
+        pagella_core::util::ip_prefix(&raw)
+    }
+}
+
+/// 可观测性中间件：req_id → 日志/安全头。
+async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
+    let start = Instant::now();
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let n = st.req_counter.fetch_add(1, Ordering::Relaxed);
+    let req_id = format!(
+        "{:x}{:04x}",
+        now() as u64,
+        (n as u16) ^ (pagella_core::util::random_bytes(2)[0] as u16)
+    );
+    let accept_encoding = req
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    // 无 Accept-Encoding 时显式标记为空串，避免克隆请求头
+    let _ = accept_encoding;
+    let mut resp = next.run(req).await;
+    let dur_ms = start.elapsed().as_millis() as u64;
+    let status = resp.status();
+    let cache_status = resp
+        .extensions()
+        .get::<CacheStatus>()
+        .map(|c| c.0)
+        .unwrap_or("bypass");
+
+    let h = resp.headers_mut();
+    for (k, v) in security_headers() {
+        if !h.contains_key(k) {
+            h.insert(header::HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+    }
+    if !h.contains_key("content-security-policy") {
+        if let Ok(v) = HeaderValue::from_str(&csp_base()) {
+            h.insert(header::HeaderName::from_static("content-security-policy"), v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&req_id) {
+        h.insert(header::HeaderName::from_static("x-request-id"), v);
+    }
+    tracing::info!(
+        target: "pagella::http",
+        req_id = %req_id,
+        method = %method,
+        path = %path,
+        status = status.as_u16(),
+        dur_ms,
+        cache = cache_status,
+        "http"
+    );
+    resp
+}
+
+async fn root_dispatch(State(st): State<Arc<AppState>>, req: Request) -> Response {
+    let path = req.uri().path().to_string();
+    if path == "/admin" || path.starts_with("/admin/") {
+        admin::dispatch(st, req).await
+    } else {
+        public::dispatch(st, req).await
+    }
+}
+
+/// 构造路由（只有 fallback 分发器 + 一个可观测性中间件）。
+pub fn build_router(st: Arc<AppState>) -> Router {
+    Router::new()
+        .fallback(any(root_dispatch))
+        .layer(axum::middleware::from_fn_with_state(st.clone(), observe_mw))
+        .with_state(st)
+}
+
+/// 启动 HTTP 服务。
+pub async fn serve(state: Arc<AppState>) -> Result<()> {
+    let bind = state.cfg.server.bind.clone();
+    let listener = tokio::net::TcpListener::bind(&bind)
+        .await
+        .with_context(|| format!("监听 {bind} 失败"))?;
+    tracing::info!(
+        "Pagella {} 已启动：http://{}（static_pages={}）",
+        pagella_core::version::APP_VERSION,
+        bind,
+        state.cfg.cache.static_pages
+    );
+    let app = build_router(state.clone());
+    spawn_daily_cron(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .context("HTTP 服务异常退出")?;
+    Ok(())
+}
+
+/// 每日任务调度：站点时区 03:00 之后第一次检查时触发 `action.cron.daily`，每天一次。
+/// 触发记录存 `options.cron.last_daily`（YYYY-MM-DD，站点时区），重启不重复。
+fn spawn_daily_cron(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        loop {
+            run_daily_cron_if_due(&state).await;
+            tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        }
+    });
+}
+
+async fn run_daily_cron_if_due(state: &Arc<AppState>) {
+    let tz_name = state.site_opts().tz_name();
+    let Ok(tz) = pagella_core::util::tz_parse(&tz_name) else {
+        return;
+    };
+    let ts = now();
+    let today = pagella_core::util::fmt_local(ts, tz, "%Y-%m-%d");
+    let hour: u32 = pagella_core::util::fmt_local(ts, tz, "%H")
+        .parse()
+        .unwrap_or(0);
+    if hour < 3 {
+        return;
+    }
+    let last = repo::opt_get(&state.db, "cron.last_daily")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if last == today {
+        return;
+    }
+    // 先落标记再触发：避免多进程/重启时重复执行。
+    if repo::opt_set(&state.db, "cron.last_daily", &today).await.is_err() {
+        return;
+    }
+    state
+        .plugins
+        .run_action(
+            "action.cron.daily",
+            &state.db,
+            &serde_json::json!({ "ts": ts }).to_string(),
+        )
+        .await;
+    let _ = state.refresh_site().await;
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("收到退出信号，优雅停机中");
+}
+
+/// 管理端提取当前登录用户（仅后台使用）。
+pub async fn current_admin_user(st: &AppState, headers: &axum::http::HeaderMap) -> Option<(User, String)> {
+    let sid = http_util::cookie_value(headers, SID_COOKIE)?;
+    let id_hash = session_id_hash(&sid);
+    let t = now();
+    let sess = repo::session_get(&st.db, &id_hash).await.ok()??;
+    let max_slide = st.cfg.security.session_ttl_days as i64 * 86400;
+    let max_abs = st.cfg.security.session_absolute_days as i64 * 86400;
+    if t > sess.expires_at || t > sess.created_at + max_abs {
+        let _ = repo::session_delete(&st.db, &id_hash).await;
+        return None;
+    }
+    let user = repo::user_by_id(&st.db, sess.user_id).await.ok()??;
+    if user.activated == 0 || user.role == "visitor" {
+        return None;
+    }
+    // 滑动续期：每 60 秒最多写一次
+    if t - sess.last_seen_at >= 60 {
+        let _ = max_slide;
+        let _ = repo::session_touch(&st.db, &id_hash).await;
+    }
+    Some((user, id_hash))
+}

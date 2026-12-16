@@ -1,0 +1,15 @@
+id = "read-count"
+name = "阅读计数"
+version = "0.1.1"
+api = 1
+author = "Pagella"
+description = "在插件 KV 中记录每篇文章的阅读次数，并在后台「插件」详情页展示阅读排行榜。"
+entry = ""
+hooks = ["action.post.view", "admin.page"]
+capabilities = ["kv", "admin_page"]
+
+[[settings]]
+key = "label"
+type = "text"
+label = "后台统计标题"
+default = "阅读计数"

@@ -1,0 +1,43 @@
+# Pagella systemd unit（版本 0.6.1，要点见设计方案 v11 第 23.2 节）
+# 安装位置：/etc/systemd/system/pagella.service
+# 启用：sudo systemctl daemon-reload && sudo systemctl enable --now pagella
+[Unit]
+Description=Pagella 单机动态博客（版本 0.6.1）
+Documentation=https://github.com/izyw/pagella
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pagella
+Group=pagella
+Environment=PAGELLA_CONFIG=/etc/pagella/config.toml
+ExecStart=/opt/pagella/bin/pagella serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+TimeoutStopSec=15
+KillSignal=SIGTERM
+# 与容器 mem_limit: 512m 保持一致
+MemoryMax=512M
+# 新文件默认 0640 / 新目录 0750：属组（含 Nginx 运行用户）可读，其他本地用户不可读
+# （数据库含会话与密码哈希；静态页/媒体需要 Nginx 读，故不做 0077）
+UMask=0027
+# 文件描述符上限，与 Nginx worker_rlimit_nofile 65535 同口径
+LimitNOFILE=65535
+# 安全加固
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# 唯一可写目录：数据目录（数据库、静态页、媒体、缓存、备份）
+ReadWritePaths=/var/lib/pagella
+ReadOnlyPaths=/opt/pagella/share /etc/pagella
+
+[Install]
+WantedBy=multi-user.target

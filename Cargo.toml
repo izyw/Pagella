@@ -1,0 +1,58 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/render",
+    "crates/theme",
+    "crates/plugin",
+    "crates/web",
+    "crates/cli",
+    "crates/plugin-sdk",
+]
+
+[workspace.package]
+version = "0.6.1"
+edition = "2021"
+license = "GPL-3.0-only"
+authors = ["Zime"]
+repository = "https://example.invalid/pagella"
+
+[workspace.dependencies]
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "fs", "io-util", "process"] }
+axum = { version = "0.8", features = ["multipart", "macros"] }
+tower = "0.5"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "macros"] }
+moka = { version = "0.12", features = ["future"] }
+minijinja = { version = "2", features = ["loader", "builtins"] }
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
+ammonia = "4"
+brotli = "8"
+sha2 = "0.10"
+hmac = "0.12"
+sha1 = "0.10"
+hex = "0.4"
+rand = "0.8"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+argon2 = "0.5"
+clap = { version = "4", features = ["derive", "env"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+mimalloc = { version = "0.1", default-features = false }
+
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

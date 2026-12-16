@@ -1,0 +1,16 @@
+id = "comment-notify"
+name = "评论通知"
+version = "0.1.1"
+api = 1
+author = "Pagella"
+description = "有新评论时把通知发到指定邮箱（或管理员邮箱）。0.1.1 未配置 SMTP 时写入插件发件箱供排查，并在插件日志留痕。"
+entry = ""
+hooks = ["action.comment.created"]
+capabilities = ["mail"]
+
+[[settings]]
+key = "to"
+type = "text"
+label = "通知收件邮箱"
+default = ""
+description = "留空时发给管理员邮箱"

@@ -1,0 +1,15 @@
+id = "code-copy"
+name = "代码块复制"
+version = "0.1.1"
+api = 1
+author = "Pagella"
+description = "为正文代码块追加「复制」按钮与轻量脚本，并注入对应样式表。"
+entry = ""
+hooks = ["filter.content", "filter.head", "filter.footer"]
+capabilities = ["assets"]
+
+[[settings]]
+key = "label"
+type = "text"
+label = "按钮文字"
+default = "复制"

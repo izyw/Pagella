@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Pagella 在线一键安装脚本
+#
+# 用法（一条命令，自动完成：下载发布包 → 校验 SHA256 → 解压到安装目录 → 执行 deploy/setup.sh）：
+#   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain blog.example.com --email you@example.com
+#
+# 说明：
+#   - 后续选项原样传给 deploy/setup.sh（--yes / --site-name / --admin-pass / --profile / --http-only /
+#     --acme-staging / --mirror cn / --reconfigure 等，见 setup.sh -h）。
+#   - 安装脚本会装 Docker、拉取 Docker Hub 镜像 izyw/pagella:<ver> 与 izyw/pagella-web:<ver> 并启动，
+#     无需手动下载、解压或上传任何文件。
+#
+# 环境变量（可选）：
+#   PAGELLA_VERSION=0.6.1          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
+#   PAGELLA_INSTALL_DIR=/opt/pagella-docker   安装目录（存放 docker-compose.yml 与 .env，需长期保留）
+#   PAGELLA_DRY_RUN=1              只下载、校验、解压并打印结果，不移动目录、不执行 setup.sh
+#   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>；测试用）
+#   PAGELLA_SHA256=<hex>           直接指定二进制包的 SHA256（优先于 SHA256SUMS，测试用）
+#   PAGELLA_ALLOW_UNVERIFIED=1     找不到校验文件时允许跳过校验（不推荐）
+
+set -euo pipefail
+
+REPO="izyw/pagella"
+DEFAULT_VERSION="0.6.1"
+RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
+DEFAULT_INSTALL_DIR="/opt/pagella-docker"
+API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
+
+log() { printf '[get-pagella] %s\n' "$*"; }
+warn() { printf '[get-pagella][WARN] %s\n' "$*" >&2; }
+die() { printf '[get-pagella][ERROR] %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Pagella 在线一键安装脚本
+
+用法：
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- [setup.sh 选项]
+
+本脚本只负责：下载对应版本的发布包、校验 SHA256、解压到安装目录，然后把所有选项原样交给
+deploy/setup.sh 完成部署（安装 Docker、拉镜像、起服务、申请证书、定时备份）。
+
+常用 setup.sh 选项：
+  --domain <fqdn>        站点域名（必给，除非 --http-only）
+  --email <mail>         ACME 证书邮箱
+  --yes                  非交互，未指定项取默认值
+  --site-name <name>     站点名
+  --admin-user <name>    管理员用户名（默认 admin）
+  --admin-pass <pass>    管理员密码（缺省自动生成并打印一次）
+  --profile nginx|simple 反代档（默认 nginx）
+  --http-only            先只部署 HTTP，不申请证书
+  --mirror cn            安装 Docker / 拉镜像走国内镜像
+  --reconfigure          对已有安装目录重跑配置（不动数据卷）
+  -h, --help             显示本帮助并退出
+
+环境变量：
+  PAGELLA_VERSION        指定要安装的版本（默认取最新 Release，其次内置默认值）
+  PAGELLA_INSTALL_DIR    安装目录（默认 /opt/pagella-docker）
+  PAGELLA_DRY_RUN=1      只下载、校验、解压，不执行安装
+EOF
+}
+
+# 原样透传 -h/--help；在没有参数时也打印帮助（避免误执行交互安装）
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+
+command -v tar >/dev/null 2>&1 || die "缺少 tar 命令"
+command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum 命令（coreutils），无法校验安装包"
+
+if command -v curl >/dev/null 2>&1; then
+    FETCH_TOOL="curl"
+elif command -v wget >/dev/null 2>&1; then
+    FETCH_TOOL="wget"
+else
+    die "需要 curl 或 wget 以下载发布包"
+fi
+
+fetch() { # fetch <url> <outfile>
+    local url="$1" out="$2"
+    if [ "$FETCH_TOOL" = "curl" ]; then
+        curl -fsSL --retry 2 --connect-timeout 15 -o "$out" "$url"
+    else
+        wget -q -T 15 -O "$out" "$url"
+    fi
+}
+
+fetch_stdout() { # fetch_stdout <url>
+    local url="$1"
+    if [ "$FETCH_TOOL" = "curl" ]; then
+        curl -fsSL --retry 1 --connect-timeout 10 --max-time 20 "$url"
+    else
+        wget -q -T 10 -O - "$url"
+    fi
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        die "缺少 sha256sum / shasum，无法校验安装包"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 1) 平台与版本
+# ---------------------------------------------------------------------------
+ARCH_RAW="$(uname -m 2>/dev/null || echo unknown)"
+case "$ARCH_RAW" in
+    x86_64|amd64) ARCH="x86_64" ;;
+    *) die "当前仅支持 Linux x86_64（检测到 $ARCH_RAW）" ;;
+esac
+if [ "$(uname -s 2>/dev/null || echo unknown)" != "Linux" ]; then
+    die "本脚本面向 Linux 服务器（检测到 $(uname -s 2>/dev/null || echo unknown)）；本地体验请参考 README 的开发说明"
+fi
+
+VERSION="${PAGELLA_VERSION:-}"
+if [ -z "$VERSION" ]; then
+    log "查询最新版本：$API_LATEST"
+    API_JSON="$(fetch_stdout "$API_LATEST" 2>/dev/null || true)"
+    VERSION="$(printf '%s' "$API_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"v\{0,1\}\([0-9][^"]*\)".*/\1/p' | head -n 1 || true)"
+    if [ -z "$VERSION" ]; then
+        VERSION="$DEFAULT_VERSION"
+        log "未能查询到最新 Release（可能是网络受限或 API 限流），使用内置版本 $VERSION"
+    fi
+fi
+log "目标版本：$VERSION"
+
+BASE_URL="${PAGELLA_BASE_URL:-https://github.com/${REPO}/releases/download/v${VERSION}}"
+TARBALL="pagella-${VERSION}-linux-${ARCH}.tar.gz"
+INSTALL_DIR="${PAGELLA_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+
+# ---------------------------------------------------------------------------
+# 2) 下载到临时目录
+# ---------------------------------------------------------------------------
+TMP="$(mktemp -d)"
+cleanup() { rm -rf "$TMP"; }
+trap cleanup EXIT
+
+log "下载：${BASE_URL}/${TARBALL}"
+fetch "${BASE_URL}/${TARBALL}" "$TMP/$TARBALL" || die "下载失败：${BASE_URL}/${TARBALL}
+  请确认版本 $VERSION 存在（https://github.com/${REPO}/releases），或检查网络（可用 PAGELLA_VERSION 指定版本）"
+
+# ---------------------------------------------------------------------------
+# 3) 校验 SHA256（防传输损坏 / 篡改）
+#   优先 PAGELLA_SHA256（测试用）→ Release 资产 SHA256SUMS → 仓库 dist/SHA256SUMS
+# ---------------------------------------------------------------------------
+EXPECTED="${PAGELLA_SHA256:-}"
+if [ -z "$EXPECTED" ]; then
+    for SUM_URL in "${BASE_URL}/SHA256SUMS" "${RAW_BASE}/dist/SHA256SUMS"; do
+        if fetch "$SUM_URL" "$TMP/SHA256SUMS" 2>/dev/null; then
+            EXPECTED="$(awk -v f="$TARBALL" '{ n=$2; sub(/^\*/, "", n); sub(/^\.\//, "", n); if (n == f) print $1 }' "$TMP/SHA256SUMS" | head -n 1 || true)"
+            if [ -n "$EXPECTED" ]; then
+                log "校验和来源：$SUM_URL"
+                break
+            fi
+        fi
+    done
+fi
+if [ -z "$EXPECTED" ]; then
+    if [ "${PAGELLA_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+        warn "未找到 $TARBALL 的 SHA256 校验和，按 PAGELLA_ALLOW_UNVERIFIED=1 跳过校验"
+    else
+        die "未找到 $TARBALL 的 SHA256 校验和（已尝试 ${BASE_URL}/SHA256SUMS 与 ${RAW_BASE}/dist/SHA256SUMS）；确认无误可设 PAGELLA_ALLOW_UNVERIFIED=1 跳过"
+    fi
+else
+    ACTUAL="$(sha256_of "$TMP/$TARBALL")"
+    if [ "$(printf '%s' "$ACTUAL" | tr 'A-F' 'a-f')" != "$(printf '%s' "$EXPECTED" | tr 'A-F' 'a-f')" ]; then
+        die "SHA256 不匹配，已拒绝安装：期望 $EXPECTED，实际 $ACTUAL"
+    fi
+    log "SHA256 校验通过：$ACTUAL"
+fi
+
+# ---------------------------------------------------------------------------
+# 4) 解压并核对包结构
+# ---------------------------------------------------------------------------
+log "解压发布包"
+tar -xzf "$TMP/$TARBALL" -C "$TMP" || die "解压失败：$TARBALL"
+PKG_DIR="$TMP/pagella-${VERSION}-linux-${ARCH}"
+[ -d "$PKG_DIR" ] || die "发布包目录不符：期望 pagella-${VERSION}-linux-${ARCH}/"
+[ -f "$PKG_DIR/deploy/setup.sh" ] || die "发布包内缺少 deploy/setup.sh"
+[ -x "$PKG_DIR/bin/pagella" ] || die "发布包内缺少可执行文件 bin/pagella"
+
+# 包内逐文件校验（安装包自带 SHA256SUMS）
+if [ -f "$PKG_DIR/SHA256SUMS" ]; then
+    log "校验包内文件（$(grep -c . "$PKG_DIR/SHA256SUMS" || true) 项）"
+    ( cd "$PKG_DIR" && sha256sum -c --quiet SHA256SUMS ) || die "包内文件校验失败"
+fi
+
+if [ "${PAGELLA_DRY_RUN:-0}" = "1" ]; then
+    log "DRY-RUN：下载、校验、解压均通过（版本 $VERSION，包目录 $PKG_DIR）"
+    log "DRY-RUN：实际安装会移入 $INSTALL_DIR 并执行 deploy/setup.sh $*"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# 5) 落位到安装目录（长期保留：compose 项目、.env 与 cron 均引用该目录）
+# ---------------------------------------------------------------------------
+if [ "$(id -u)" -ne 0 ]; then
+    die "请以 root 运行：curl -fsSL ... | sudo bash -s -- ..."
+fi
+if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
+    die "安装目录已存在且非空：$INSTALL_DIR
+  升级或重新配置请进入该目录执行：
+    cd $INSTALL_DIR && sudo bash deploy/setup.sh $*
+  如需换一个安装目录，先删除或移走旧目录，或设置环境变量 PAGELLA_INSTALL_DIR 后重跑本脚本。"
+fi
+mkdir -p "$(dirname "$INSTALL_DIR")"
+mv "$PKG_DIR" "$INSTALL_DIR"
+chmod 0755 "$INSTALL_DIR/deploy/setup.sh" "$INSTALL_DIR/deploy/docker-entrypoint.sh" 2>/dev/null || true
+log "安装目录：$INSTALL_DIR"
+
+# ---------------------------------------------------------------------------
+# 6) 交给 deploy/setup.sh 完成部署（交互提示优先从终端读取，避免管道 stdin 已到 EOF）
+# ---------------------------------------------------------------------------
+log "开始执行 deploy/setup.sh（其余选项原样传入）"
+cd "$INSTALL_DIR"
+if [ -r /dev/tty ] && [ -t 0 ] 2>/dev/null; then
+    # stdin 已是终端（直接 sudo bash get.sh 场景）
+    bash ./deploy/setup.sh "$@"
+elif [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
+    bash ./deploy/setup.sh "$@" < /dev/tty
+else
+    bash ./deploy/setup.sh "$@"
+fi

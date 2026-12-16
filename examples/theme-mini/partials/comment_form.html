@@ -1,0 +1,18 @@
+<form id="comment-form" method="post" action="/comment/{{ comment_cid }}">
+  <h3>发表评论</h3>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="parent" value="0" data-parent-input>
+  <input type="hidden" name="_ts" value="{{ now_ts }}" data-ts-input>
+  <div hidden aria-hidden="true">
+    <label>请勿填写<input type="text" name="_hp" tabindex="-1" autocomplete="off"></label>
+  </div>
+  <label for="c-author">昵称</label>
+  <input id="c-author" name="author" type="text" required maxlength="40" autocomplete="name">
+  <label for="c-mail">邮箱</label>
+  <input id="c-mail" name="mail" type="email" required maxlength="120" autocomplete="email">
+  <label for="c-url">网址（可选）</label>
+  <input id="c-url" name="url" type="url" maxlength="200" autocomplete="url">
+  <label for="c-text">评论</label>
+  <textarea id="c-text" name="text" rows="5" required maxlength="5000"></textarea>
+  <p><button type="submit">发表评论</button></p>
+</form>

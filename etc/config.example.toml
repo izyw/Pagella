@@ -1,0 +1,88 @@
+# Pagella 配置文件示例（版本 0.6.1，字段定义见设计方案 v11 第 19 节）
+# 正式位置：/etc/pagella/config.toml（权限 0640，属主 pagella:pagella）
+# 加载规则：文件不存在 → 报错并提示执行 `pagella install`；未知字段 → 警告不报错；
+#           secret_key 缺失 → 拒绝启动。
+# 覆盖规则：文件值优先于内置默认值，环境变量 PAGELLA__SECTION__KEY 优先于文件
+#           （例：PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com）。
+
+[server]
+# 监听地址。默认只监听回环，由 Nginx/Caddy 反代访问。
+# 禁止改成 "0.0.0.0:8787"（会绕过反代把应用直接暴露到公网）。
+bind = "127.0.0.1:8787"
+# 0 = 按 CPU 核数自动决定
+workers = 0
+# 站点对外地址（生成绝对链接、RSS、sitemap 与 Cookie Secure 判定）；pagella install 会写入
+public_url = "https://example.com"
+# 位于反代之后：信任 X-Forwarded-For / X-Forwarded-Proto 取客户端 IP 与协议
+trust_proxy = true
+# 请求体上限（MB），与 Nginx client_max_body_size 12m 对齐
+max_body_mb = 12
+# 是否输出 X-Powered-By: Pagella/0.6.1 响应头
+x_powered_by = true
+
+[database]
+# SQLite 单文件数据库（WAL 模式；备份使用 VACUUM INTO 一致性快照）
+path = "/var/lib/pagella/blog.db"
+# SQLite busy_timeout（毫秒）
+busy_timeout_ms = 5000
+
+[cache]
+# 进程内 HTML 缓存上限（字节，按 raw+br 字节计权），默认 64MB
+cache_max_bytes = 67108864
+# 是否启用进程内 HTML 缓存（moka，Tier 1）
+html_cache = true
+# 是否对动态响应做 Brotli 预压缩（q=4）并缓存
+static_br = true
+# Tier 0：发布时静态页落盘到 static/<路径>/index.html（含 .html.br，q=11）；
+# 默认开，false 时只回退到 Tier 1（moka）
+static_pages = true
+# 静态页落盘目录（Nginx 以 /var/lib/pagella/static/ 直出）
+static_dir = "/var/lib/pagella/static"
+
+[media]
+# 媒体文件目录（Nginx 以 /media/ 直出）
+dir = "/var/lib/pagella/media"
+# 单张上传上限（MB）
+max_upload_mb = 10
+# 生成缩略图的宽度档位（原图小于档位时跳过）
+sizes = [320, 640, 960, 1280, 1920]
+# AVIF 编码质量（0.1.4 默认不产出 AVIF，预留给后续版本）
+avif_quality = 55
+# WebP 编码质量
+webp_quality = 75
+
+[security]
+# 会话滑动有效期（天）
+session_ttl_days = 30
+# 会话绝对有效期（天），到期后必须重新登录
+session_absolute_days = 90
+# 是否校验 CSRF 令牌（生产环境务必保持 true）
+csrf = true
+# Argon2id 参数：内存（KiB）、迭代次数、并行度
+argon2_memory_kib = 65536
+argon2_iterations = 3
+argon2_parallelism = 4
+# 必须为 128 位 hex 字符串（64 字节）；由 `pagella install` 随机生成，切勿泄露或入库
+secret_key = ""
+
+[mail]
+# SMTP 服务器；留空时「评论通知 / 密码重置」只写日志不外发
+smtp_host = ""
+smtp_port = 465
+smtp_user = ""
+smtp_pass = ""
+# 发件人地址，如 "Pagella <noreply@example.com>"
+from = ""
+# implicit = SMTPS(465)；starttls = 先明文再升级(587)
+tls = "implicit"
+
+[update]
+# 后台「检查更新」请求的地址（GitHub Releases API）；只提示不自动安装
+feed_url = "https://api.github.com/repos/izyw/pagella/releases/latest"
+enabled = false
+
+[log]
+# 日志级别：error | warn | info | debug
+level = "info"
+# true = 每行一条 JSON（容器部署建议开启）
+json = true

@@ -1,0 +1,22 @@
+[package]
+name = "pagella-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pagella 插件系统：plugin.toml 清单、钩子总线、权限门禁、熔断与官方内置插件"
+
+[dependencies]
+pagella-core = { path = "../core" }
+pagella-plugin-sdk = { path = "../plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 680" width="1120" height="680" role="img" aria-labelledby="t d">
+  <title id="t">Pagella 架构与一次首页请求</title>
+  <desc id="d">浏览器经 Nginx 反代访问 Pagella 应用进程；静态页命中时由 Nginx 直出，否则回源到进程内缓存与 SQLite；写路径把渲染结果同时写入 SQLite 与静态页目录。</desc>
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#4a3f33"/>
+    </marker>
+    <marker id="aha" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#b23a2b"/>
+    </marker>
+    <style>
+      .sans { font-family: "Noto Sans SC","Microsoft YaHei","PingFang SC",sans-serif; }
+      .serif { font-family: "Noto Serif SC","Songti SC",STSong,SimSun,serif; }
+      .h1 { font: 700 26px "Noto Serif SC","Songti SC",STSong,serif; fill:#241c14; }
+      .sub { font: 400 13.5px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#6b5f52; }
+      .bh { font: 700 15px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#fffdf8; }
+      .bt { font: 700 17px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#241c14; }
+      .tx { font: 400 13px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#2e2620; }
+      .mut { font: 400 12.5px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#6b5f52; }
+      .acc { font: 700 13px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#9a2f22; }
+      .cap { font: 400 12.5px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#6b5f52; }
+      .num { font: 700 12px "Noto Sans SC","Microsoft YaHei",sans-serif; fill:#9a2f22; }
+    </style>
+  </defs>
+
+  <!-- 纸底 -->
+  <rect x="0" y="0" width="1120" height="680" fill="#f8f5f0"/>
+  <rect x="16" y="16" width="1088" height="648" rx="10" fill="none" stroke="#e2d9cc"/>
+
+  <text x="44" y="48" class="h1">Pagella 架构与一次首页请求</text>
+  <text x="44" y="72" class="sub">一个二进制 + 一个 SQLite 文件：读路径三级缓存，写路径落盘静态页</text>
+
+  <!-- 浏览器 -->
+  <rect x="40" y="150" width="140" height="134" rx="9" fill="#fffdf8" stroke="#d6ccbd"/>
+  <text x="110" y="184" text-anchor="middle" class="bt">浏览器</text>
+  <text x="110" y="211" text-anchor="middle" class="mut">读者 · 管理员</text>
+  <text x="110" y="233" text-anchor="middle" class="mut">桌面 · 移动</text>
+  <text x="110" y="261" text-anchor="middle" class="mut">HTTP/2 · HTTP/3</text>
+
+  <!-- Nginx -->
+  <rect x="240" y="100" width="255" height="232" rx="9" fill="#fffdf8" stroke="#d6ccbd"/>
+  <path d="M240 109 a9 9 0 0 1 9 -9 h237 a9 9 0 0 1 9 9 v25 h-255 z" fill="#b23a2b"/>
+  <text x="367" y="124" text-anchor="middle" class="bh">Nginx 反向代理 · Tier 2</text>
+  <text x="258" y="162" class="tx">brotli_static / gzip_static 直出</text>
+  <text x="258" y="186" class="tx">limit_req 三限流区</text>
+  <text x="258" y="210" class="tx">HSTS · CSP · 回源 127.0.0.1:8787</text>
+  <line x1="258" y1="226" x2="477" y2="226" stroke="#e6ddd0"/>
+  <text x="258" y="248" class="acc">location / 三条守卫（顺序不可换）</text>
+  <text x="258" y="271" class="tx">① 带 __Host-sid Cookie → 回源</text>
+  <text x="258" y="294" class="tx">② 带查询串 → 回源</text>
+  <text x="258" y="317" class="tx">③ 静态页存在 → 内部重写直出</text>
+
+  <!-- 应用进程 -->
+  <rect x="555" y="100" width="290" height="232" rx="9" fill="#fffdf8" stroke="#d6ccbd"/>
+  <path d="M555 109 a9 9 0 0 1 9 -9 h272 a9 9 0 0 1 9 9 v25 h-290 z" fill="#46392c"/>
+  <text x="700" y="124" text-anchor="middle" class="bh">pagella 应用进程 · Rust</text>
+  <text x="573" y="162" class="tx">Tier 1 进程内缓存（moka，字节计权）</text>
+  <text x="573" y="186" class="tx">Markdown 渲染 + 语法高亮 + 清洗</text>
+  <text x="573" y="210" class="tx">后台 · REST API · CLI · 安装</text>
+  <text x="573" y="234" class="tx">会话 · CSRF · 2FA · Argon2id</text>
+  <text x="573" y="258" class="tx">GET /healthz 健康检查</text>
+  <line x1="573" y1="274" x2="827" y2="274" stroke="#e6ddd0"/>
+  <text x="573" y="296" class="mut">Tokio + Axum 0.8，mimalloc，LTO 打包</text>
+  <text x="573" y="318" class="mut">CLI 子命令与 HTTP 服务同属一个二进制</text>
+
+  <!-- 数据与文件 -->
+  <rect x="905" y="100" width="175" height="232" rx="9" fill="#fffdf8" stroke="#d6ccbd"/>
+  <path d="M905 109 a9 9 0 0 1 9 -9 h157 a9 9 0 0 1 9 9 v25 h-175 z" fill="#7a6a52"/>
+  <text x="992" y="124" text-anchor="middle" class="bh">数据与文件</text>
+  <text x="919" y="160" class="tx">SQLite（WAL · FTS5）</text>
+  <text x="919" y="182" class="mut">blog.db · 自动迁移</text>
+  <text x="919" y="212" class="tx">static/ 静态页</text>
+  <text x="919" y="234" class="mut">index.html + .html.br</text>
+  <text x="919" y="262" class="tx">media/ 上传与缩略图</text>
+  <text x="919" y="288" class="tx">share/ 主题 · 插件 · 后台</text>
+  <text x="919" y="314" class="tx">backup/ 一致性快照</text>
+
+  <!-- 连线 -->
+  <line x1="180" y1="217" x2="234" y2="217" stroke="#4a3f33" stroke-width="1.7" marker-end="url(#ah)"/>
+  <text x="208" y="206" text-anchor="middle" class="cap">HTTP</text>
+
+  <line x1="495" y1="217" x2="549" y2="217" stroke="#4a3f33" stroke-width="1.7" marker-end="url(#ah)"/>
+  <text x="522" y="206" text-anchor="middle" class="cap">回源</text>
+
+  <line x1="845" y1="217" x2="899" y2="217" stroke="#4a3f33" stroke-width="1.7" marker-end="url(#ah)"/>
+  <text x="872" y="206" text-anchor="middle" class="cap">读写</text>
+
+  <!-- 直出返回曲线 -->
+  <path d="M330 332 C 330 392, 110 392, 110 290" fill="none" stroke="#b23a2b" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#aha)"/>
+  <text x="348" y="356" class="acc">命中静态页：直接返回（br / gzip）</text>
+  <text x="348" y="377" class="acc">不进应用进程</text>
+
+  <!-- 写路径面板 -->
+  <rect x="40" y="418" width="1040" height="178" rx="9" fill="#fbf8f2" stroke="#cfc3b2" stroke-dasharray="5 4"/>
+  <text x="62" y="446" class="bt" style="font-size:15px">写路径：发布、改设置或切主题之后</text>
+  <text x="1058" y="446" text-anchor="end" class="mut">先写库、再落盘静态页，随后读路径即可直出</text>
+
+  <!-- 写路径流程框 -->
+  <rect x="62" y="466" width="168" height="62" rx="7" fill="#fffdf8" stroke="#d6ccbd"/>
+  <text x="146" y="492" text-anchor="middle" class="tx" style="font-weight:700">发布 · 编辑 · 改设置</text>
+  <text x="146" y="512" text-anchor="middle" class="mut">或启用 / 停用插件</text>
+
+  <rect x="268" y="466" width="192" height="62" rx="7" fill="#fffdf8" stroke="#d6ccbd"/>
+  <text x="364" y="492" text-anchor="middle" class="tx" style="font-weight:700">渲染管线</text>
+  <text x="364" y="512" text-anchor="middle" class="mut">Markdown → HTML → 摘要</text>
+
+  <rect x="498" y="466" width="204" height="62" rx="7" fill="#fffdf8" stroke="#d6ccbd"/>
+  <text x="600" y="492" text-anchor="middle" class="tx" style="font-weight:700">写入 SQLite</text>
+  <text x="600" y="512" text-anchor="middle" class="mut">内容 · 选项 · 全文索引</text>
+
+  <rect x="740" y="466" width="320" height="62" rx="7" fill="#f6e9e4" stroke="#d9b3a8"/>
+  <text x="900" y="490" text-anchor="middle" class="tx" style="font-weight:700">Tier 0 落盘 static/&lt;路径&gt;/index.html + .html.br</text>
+  <text x="900" y="512" text-anchor="middle" class="mut">下一次请求由 Nginx 直出；brotli q=11 预压缩</text>
+
+  <line x1="230" y1="497" x2="262" y2="497" stroke="#4a3f33" stroke-width="1.6" marker-end="url(#ah)"/>
+  <line x1="460" y1="497" x2="492" y2="497" stroke="#4a3f33" stroke-width="1.6" marker-end="url(#ah)"/>
+  <line x1="702" y1="497" x2="734" y2="497" stroke="#4a3f33" stroke-width="1.6" marker-end="url(#ah)"/>
+
+  <text x="62" y="558" class="mut">可选：进程插件（Python / Node / PHP / 可执行文件）按 JSON 协议运行写路径钩子，默认 2000ms 超时、连续失败熔断；</text>
+  <text x="62" y="580" class="mut">插件设置变化或启停后，后台按当前启用链重放内容并重建静态页，无需逐篇重新保存。</text>
+
+  <!-- 图例 -->
+  <line x1="44" y1="628" x2="86" y2="628" stroke="#4a3f33" stroke-width="1.7" marker-end="url(#ah)"/>
+  <text x="94" y="632" class="cap">请求 / 读写路径</text>
+  <line x1="232" y1="628" x2="274" y2="628" stroke="#b23a2b" stroke-width="1.8" stroke-dasharray="6 4" marker-end="url(#aha)"/>
+  <text x="282" y="632" class="cap">静态页命中直出</text>
+  <rect x="426" y="621" width="30" height="14" rx="3" fill="#fbf8f2" stroke="#cfc3b2" stroke-dasharray="4 3"/>
+  <text x="464" y="632" class="cap">写路径 / Tier 0 落盘</text>
+</svg>

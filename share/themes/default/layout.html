@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="{{ site.locale|default('zh-CN') }}">
+<head>
+{% include "partials/head.html" %}
+<style nonce="{{ csp_nonce }}">{% include "critical.css" %}{% if settings('accent') and settings('accent') != '#bc2823' %}:root{--accent:light-dark({{ settings('accent') }},color-mix(in oklab,{{ settings('accent') }} 68%,white))}{% endif %}</style>
+{% include "partials/async_css.html" %}
+{% block extra_css %}{% endblock %}
+</head>
+<body class="front">
+<a class="skip" href="#main">跳到正文</a>
+{% include "partials/header.html" %}
+<main id="main" class="{% block main_class %}wrap{% endblock %}">
+{% block content %}{% endblock %}
+</main>
+{% include "partials/footer.html" %}
+{% block scripts %}{% endblock %}
+{% if settings('dark_mode') != '0' %}<script src="{{ theme_url() }}/theme.js" defer></script>{% endif %}
+</body>
+</html>

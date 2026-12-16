@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Disallow: /admin/
+Disallow: /search
+{% if sitemap_enabled %}Sitemap: {{ site_url }}/sitemap.xml
+{% endif %}

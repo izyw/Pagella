@@ -1,0 +1,943 @@
+//! Pagella 主题系统（§10）。
+//!
+//! - `theme.toml` 清单解析与校验（api==1）
+//! - minijinja 模板环境（autoescape 强制、白名单过滤器与函数）
+//! - 子主题一层继承（先找子主题目录，再逐文件回退父主题）
+//! - 在线编辑：白名单后缀、≤256KB、保存前备份到 `backups/theme/<slug>/<ts>/<relpath>`
+//! - zip 导入：复用 core 的 `extract_zip_safe`
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use anyhow::{anyhow, bail, Context, Result};
+use minijinja::value::Value;
+use minijinja::{AutoEscape, Environment};
+use serde::{Deserialize, Serialize};
+use pagella_core::util::{
+    extract_zip_safe, fmt_local, now, random_hex, safe_join, slugify_ascii,
+};
+use pagella_core::version::THEME_API;
+use pagella_render::{excerpt_from_html, render_markdown, strip_html};
+
+/// 主题模板文件白名单后缀。
+pub const EDITABLE_EXTS: &[&str] = &["html", "j2", "css", "js", "json", "svg"];
+/// 在线编辑单文件上限 256KB。
+pub const MAX_EDIT_BYTES: usize = 256 * 1024;
+
+/// 必需模板（§10）。
+pub const REQUIRED_TEMPLATES: &[&str] = &[
+    "layout.html",
+    "index.html",
+    "post.html",
+    "page.html",
+    "404.html",
+    "partials/head.html",
+    "partials/header.html",
+    "partials/footer.html",
+    "partials/pagination.html",
+    "partials/comment_form.html",
+    "partials/comment_list.html",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingDef {
+    pub key: String,
+    #[serde(rename = "type", default = "default_setting_type")]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub default: Option<toml::Value>,
+    #[serde(default)]
+    pub options: Vec<SettingOption>,
+    #[serde(default)]
+    pub description: String,
+}
+
+fn default_setting_type() -> String {
+    "text".to_string()
+}
+
+/// 主题清单（theme.toml）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeManifest {
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_version")]
+    pub version: String,
+    #[serde(default)]
+    pub api: u32,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub settings: Vec<SettingDef>,
+}
+
+fn default_version() -> String {
+    "0.1.0".to_string()
+}
+
+impl ThemeManifest {
+    pub fn parse(text: &str) -> Result<Self> {
+        let m: ThemeManifest = toml::from_str(text).context("解析 theme.toml 失败")?;
+        if m.slug.trim().is_empty() {
+            bail!("theme.toml 缺少 slug");
+        }
+        if !is_valid_slug(&m.slug) {
+            bail!("theme.toml 的 slug 非法（只允许 [a-z0-9-]{{1,32}}）: {}", m.slug);
+        }
+        if m.api != THEME_API {
+            bail!("主题 {} 的 api={}，本版本只支持 api={}", m.slug, m.api, THEME_API);
+        }
+        let mut seen = HashSet::new();
+        for s in &m.settings {
+            if s.key.trim().is_empty() {
+                bail!("主题 {} 的 settings 存在空 key", m.slug);
+            }
+            if !seen.insert(s.key.clone()) {
+                bail!("主题 {} 的 settings 存在重复 key: {}", m.slug, s.key);
+            }
+            if !["text", "textarea", "color", "select", "bool", "number", "url", "image"]
+                .contains(&s.kind.as_str())
+            {
+                bail!("主题 {} 的 settings 类型不支持: {}", m.slug, s.kind);
+            }
+        }
+        Ok(m)
+    }
+
+    /// 设置项默认值（统一转字符串：bool → "1"/"0"）。
+    pub fn setting_defaults(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for s in &self.settings {
+            if let Some(v) = &s.default {
+                out.insert(s.key.clone(), toml_value_to_string(v));
+            } else {
+                out.insert(s.key.clone(), String::new());
+            }
+        }
+        out
+    }
+}
+
+pub fn toml_value_to_string(v: &toml::Value) -> String {
+    match v {
+        toml::Value::String(s) => s.clone(),
+        toml::Value::Integer(i) => i.to_string(),
+        toml::Value::Float(f) => f.to_string(),
+        toml::Value::Boolean(b) => {
+            if *b {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+pub fn is_valid_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 32
+        && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+}
+
+/// 主题列表条目（后台展示用）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeInfo {
+    pub slug: String,
+    pub name: String,
+    pub version: String,
+    pub api: u32,
+    pub author: String,
+    pub description: String,
+    pub parent: Option<String>,
+    pub builtin: bool,
+    pub active: bool,
+    pub editable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeFile {
+    pub path: String,
+    pub size: u64,
+    pub editable: bool,
+}
+
+/// 已构建好的主题运行时（模板环境 + 合并后的设置）。
+pub struct ThemeRuntime {
+    pub slug: String,
+    pub manifest: ThemeManifest,
+    pub settings: HashMap<String, String>,
+    pub dirs: Vec<PathBuf>,
+    env: Environment<'static>,
+}
+
+impl ThemeRuntime {
+    pub fn render(&self, template: &str, ctx: &impl Serialize) -> Result<String> {
+        let tmpl = self
+            .env
+            .get_template(template)
+            .with_context(|| format!("找不到模板 {template}"))?;
+        tmpl.render(ctx)
+            .with_context(|| format!("渲染模板 {template} 失败"))
+    }
+
+    /// 模板存在则用主题模板，否则用内置兜底模板字符串。
+    pub fn render_or(&self, template: &str, fallback: &str, ctx: &impl Serialize) -> Result<String> {
+        match self.env.get_template(template) {
+            Ok(tmpl) => tmpl
+                .render(ctx)
+                .with_context(|| format!("渲染模板 {template} 失败")),
+            Err(_) => self
+                .env
+                .render_str(fallback, ctx)
+                .with_context(|| format!("渲染兜底模板 {template} 失败")),
+        }
+    }
+
+    pub fn has_template(&self, name: &str) -> bool {
+        self.env.get_template(name).is_ok()
+    }
+}
+
+/// 主题引擎：管理发现、激活校验、在线编辑与运行时快照。
+pub struct ThemeEngine {
+    builtin_dir: PathBuf,
+    user_dir: PathBuf,
+    backup_dir: PathBuf,
+    site_url_base: String,
+    site_tz: String,
+    state: RwLock<Arc<ThemeRuntime>>,
+}
+
+impl ThemeEngine {
+    /// 启动加载：`active_slug` 失败时回退 `default`。
+    pub fn load(
+        builtin_dir: PathBuf,
+        user_dir: PathBuf,
+        backup_dir: PathBuf,
+        active_slug: &str,
+        site_url_base: &str,
+        site_tz: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<Self> {
+        let engine = ThemeEngine {
+            builtin_dir,
+            user_dir,
+            backup_dir,
+            site_url_base: site_url_base.trim_end_matches('/').to_string(),
+            site_tz: site_tz.to_string(),
+            state: RwLock::new(Arc::new(ThemeRuntime {
+                slug: String::new(),
+                manifest: ThemeManifest {
+                    slug: String::new(),
+                    name: String::new(),
+                    version: String::new(),
+                    api: THEME_API,
+                    author: String::new(),
+                    description: String::new(),
+                    parent: None,
+                    settings: Vec::new(),
+                },
+                settings: HashMap::new(),
+                dirs: Vec::new(),
+                env: Environment::new(),
+            })),
+        };
+        match engine.build_runtime(active_slug, overrides) {
+            Ok(rt) => {
+                *engine.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+            }
+            Err(e) => {
+                if active_slug != "default" {
+                    let rt = engine
+                        .build_runtime("default", overrides)
+                        .context("回退主题 default 加载失败")?;
+                    *engine.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+                } else {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(engine)
+    }
+
+    pub fn runtime(&self) -> Arc<ThemeRuntime> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 按 slug 构建独立运行时（不替换当前启用主题；用于校验、预览与测试）。
+    pub fn runtime_for(&self, slug: &str, overrides: &HashMap<String, String>) -> Result<ThemeRuntime> {
+        self.build_runtime(slug, overrides)
+    }
+
+    pub fn site_url_base(&self) -> &str {
+        &self.site_url_base
+    }
+
+    /// 重新构建运行时（保存设置 / 激活主题 / 编辑文件后调用）。
+    pub fn reload(&self, active_slug: &str, overrides: &HashMap<String, String>) -> Result<()> {
+        let rt = self.build_runtime(active_slug, overrides)?;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(rt);
+        Ok(())
+    }
+
+    /// slug 的目录链（就近优先）：用户目录 → 内置目录 → 父主题链（仅一层）。
+    pub fn dirs_for(&self, slug: &str) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let user = self.user_dir.join(slug);
+        let builtin = self.builtin_dir.join(slug);
+        if user.is_dir() {
+            dirs.push(user);
+        }
+        if builtin.is_dir() {
+            dirs.push(builtin);
+        }
+        // 父主题：从清单所在目录读取
+        if let Some(m) = self.manifest_in_dirs(&dirs) {
+            if let Some(parent) = m.parent {
+                if parent != slug && is_valid_slug(&parent) {
+                    let pu = self.user_dir.join(&parent);
+                    let pb = self.builtin_dir.join(&parent);
+                    if pu.is_dir() {
+                        dirs.push(pu);
+                    }
+                    if pb.is_dir() {
+                        dirs.push(pb);
+                    }
+                }
+            }
+        }
+        dirs
+    }
+
+    fn manifest_in_dirs(&self, dirs: &[PathBuf]) -> Option<ThemeManifest> {
+        for d in dirs {
+            let p = d.join("theme.toml");
+            if p.is_file() {
+                if let Ok(s) = fs::read_to_string(&p) {
+                    if let Ok(m) = ThemeManifest::parse(&s) {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn read_manifest(&self, slug: &str) -> Result<ThemeManifest> {
+        let dirs = self.dirs_for(slug);
+        if dirs.is_empty() {
+            bail!("主题不存在: {slug}");
+        }
+        // dirs_for 依赖清单来解析父主题，首次调用时只含自身目录，足够读到自身清单
+        self.manifest_in_dirs(&dirs)
+            .ok_or_else(|| anyhow!("主题 {slug} 的 theme.toml 缺失或非法"))
+    }
+
+    pub fn is_builtin(&self, slug: &str) -> bool {
+        self.builtin_dir.join(slug).is_dir() && !self.user_dir.join(slug).is_dir()
+    }
+
+    pub fn exists(&self, slug: &str) -> bool {
+        is_valid_slug(slug)
+            && (self.user_dir.join(slug).join("theme.toml").is_file()
+                || self.builtin_dir.join(slug).join("theme.toml").is_file())
+    }
+
+    /// 发现全部主题（用户目录 + 内置目录）。
+    pub fn discover(&self, active_slug: &str) -> Vec<ThemeInfo> {
+        let mut out: Vec<ThemeInfo> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (root, builtin) in [(&self.builtin_dir, true), (&self.user_dir, false)] {
+            let Ok(rd) = fs::read_dir(root) else { continue };
+            for ent in rd.flatten() {
+                let dir = ent.path();
+                if !dir.is_dir() {
+                    continue;
+                }
+                let Ok(slug) = ent.file_name().into_string() else { continue };
+                if !is_valid_slug(&slug) || !seen.insert(slug.clone()) {
+                    continue;
+                }
+                let Ok(text) = fs::read_to_string(dir.join("theme.toml")) else { continue };
+                let Ok(m) = ThemeManifest::parse(&text) else { continue };
+                out.push(ThemeInfo {
+                    slug: m.slug.clone(),
+                    name: m.name,
+                    version: m.version,
+                    api: m.api,
+                    author: m.author,
+                    description: m.description,
+                    parent: m.parent,
+                    builtin,
+                    active: m.slug == active_slug,
+                    editable: true,
+                });
+            }
+        }
+        out.sort_by(|a, b| b.active.cmp(&a.active).then(a.slug.cmp(&b.slug)));
+        out
+    }
+
+    /// 激活前校验：api==1、必需模板齐备、全部模板可预编译。
+    pub fn validate_for_activation(&self, slug: &str) -> Result<ThemeManifest> {
+        if !self.exists(slug) {
+            bail!("主题不存在: {slug}");
+        }
+        let manifest = self.read_manifest(slug)?;
+        if manifest.api != THEME_API {
+            bail!("主题 api 不为 {THEME_API}");
+        }
+        // 父主题（子主题）：必须存在、api 一致、且只允许一层继承。
+        if let Some(parent) = manifest.parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            if parent == slug {
+                bail!("主题 {slug} 的 parent 不能指向自己");
+            }
+            if !is_valid_slug(parent) {
+                bail!("主题 {slug} 的 parent 非法: {parent}");
+            }
+            let pdirs = self.dirs_for(parent);
+            if pdirs.is_empty() {
+                bail!("主题 {slug} 的父主题不存在: {parent}（请先安装父主题）");
+            }
+            let pm = self
+                .manifest_in_dirs(&pdirs)
+                .ok_or_else(|| anyhow!("父主题 {parent} 的 theme.toml 缺失或非法"))?;
+            if pm.api != THEME_API {
+                bail!("父主题 {parent} 的 api={} 不兼容", pm.api);
+            }
+            if pm.parent.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                bail!("子主题只允许一层继承：父主题 {parent} 自身不能再指定 parent");
+            }
+        }
+        let dirs = self.dirs_for(slug);
+        for req in REQUIRED_TEMPLATES {
+            if !dirs.iter().any(|d| d.join(req).is_file()) {
+                bail!("主题 {slug} 缺少必需模板: {req}");
+            }
+        }
+        // 预编译全部模板
+        let mut seen = HashSet::new();
+        for d in &dirs {
+            for rel in walk_files(d)? {
+                if !(rel.ends_with(".html") || rel.ends_with(".j2") || rel.ends_with(".xml")) {
+                    continue;
+                }
+                if !seen.insert(rel.clone()) {
+                    continue;
+                }
+                let src = fs::read_to_string(d.join(&rel))
+                    .with_context(|| format!("读取 {} 失败", d.join(&rel).display()))?;
+                let mut probe = Environment::new();
+                probe.set_auto_escape_callback(|_| AutoEscape::None);
+                probe
+                    .add_template_owned(rel.clone(), src)
+                    .with_context(|| format!("模板 {rel} 语法错误"))?;
+            }
+        }
+        Ok(manifest)
+    }
+
+    fn build_runtime(
+        &self,
+        slug: &str,
+        overrides: &HashMap<String, String>,
+    ) -> Result<ThemeRuntime> {
+        if !self.exists(slug) {
+            if slug == "default" {
+                bail!("内置主题 default 缺失: {}", self.builtin_dir.join("default").display());
+            }
+            bail!("主题不存在: {slug}");
+        }
+        let manifest = self.read_manifest(slug)?;
+        if manifest.api != THEME_API {
+            bail!("主题 {slug} 的 api={} 不兼容（需要 {THEME_API}）", manifest.api);
+        }
+        let dirs = self.dirs_for(slug);
+        if dirs.is_empty() {
+            bail!("主题 {slug} 目录缺失");
+        }
+        let mut settings = manifest.setting_defaults();
+        for (k, v) in overrides {
+            settings.insert(k.clone(), v.clone());
+        }
+
+        let loader_dirs = dirs.clone();
+        let mut env = Environment::new();
+        env.set_auto_escape_callback(|name| {
+            if name.ends_with(".html") || name.ends_with(".j2") || name.ends_with(".xml") {
+                AutoEscape::Html
+            } else {
+                AutoEscape::None
+            }
+        });
+        env.set_loader(move |name: &str| {
+            if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains("..") {
+                return Ok(None);
+            }
+            for d in &loader_dirs {
+                let p = d.join(name);
+                if p.is_file() {
+                    match fs::read_to_string(&p) {
+                        Ok(s) => return Ok(Some(s)),
+                        Err(e) => {
+                            return Err(minijinja::Error::new(
+                                minijinja::ErrorKind::InvalidOperation,
+                                format!("读取模板 {} 失败: {e}", p.display()),
+                            ))
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        });
+
+        let slug_owned = slug.to_string();
+        let site_base = self.site_url_base.clone();
+        let default_tz = self.site_tz.clone();
+        let settings_for_fn = settings.clone();
+        let settings_exist = settings.keys().cloned().collect::<HashSet<_>>();
+
+        // ---- 过滤器（白名单外不注册） ----
+        env.add_filter(
+            "date",
+            move |ts: Value, fmt: String, tz: Option<String>| -> Result<String, minijinja::Error> {
+                let secs = value_to_i64(&ts).ok_or_else(|| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, "date 过滤器需要 Unix 秒")
+                })?;
+                let zone = tz
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_tz.clone());
+                let parsed = pagella_core::util::tz_parse(&zone).map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+                })?;
+                Ok(fmt_local(secs, parsed, &fmt))
+            },
+        );
+        env.add_filter("excerpt", |v: Value, n: usize| -> String {
+            let s = v.to_string();
+            excerpt_from_html(&s, n)
+        });
+        env.add_filter("strip_html", |v: Value| -> String { strip_html(&v.to_string()) });
+        env.add_filter("markdown", |v: Value| -> Value {
+            let r = render_markdown(&v.to_string());
+            Value::from_safe_string(r.html)
+        });
+        {
+            let slug_asset = slug_owned.clone();
+            env.add_filter("asset", move |path: String| -> String {
+                format!("/assets/themes/{}/{}", slug_asset, path.trim_start_matches('/'))
+            });
+            let slug_asset2 = slug_owned.clone();
+            env.add_filter("theme_asset", move |path: String| -> String {
+                format!("/assets/themes/{}/{}", slug_asset2, path.trim_start_matches('/'))
+            });
+        }
+        {
+            let base = site_base.clone();
+            env.add_filter("url", move |path: String| -> String { join_site_url(&base, &path) });
+        }
+        env.add_filter("json", |v: Value| -> Result<String, minijinja::Error> {
+            serde_json::to_string(&v).map_err(|e| {
+                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+            })
+        });
+
+        // ---- 函数 ----
+        {
+            let slug_fn = slug_owned.clone();
+            env.add_function("theme_url", move || -> String {
+                format!("/assets/themes/{slug_fn}")
+            });
+        }
+        {
+            let base = site_base.clone();
+            env.add_function("site_url", move |path: String| -> String { join_site_url(&base, &path) });
+        }
+        {
+            let map = settings_for_fn;
+            env.add_function("settings", move |key: String| -> Value {
+                match map.get(&key) {
+                    Some(v) => Value::from(v.clone()),
+                    None => Value::from(()),
+                }
+            });
+        }
+        {
+            let keys = settings_exist;
+            env.add_function("has_setting", move |key: String| -> bool { keys.contains(&key) });
+        }
+
+        Ok(ThemeRuntime {
+            slug: slug_owned,
+            manifest,
+            settings,
+            dirs,
+            env,
+        })
+    }
+
+    /// 列出主题文件（相对路径、大小、是否可在线编辑）。
+    pub fn list_files(&self, slug: &str) -> Result<Vec<ThemeFile>> {
+        if !self.exists(slug) {
+            bail!("主题不存在: {slug}");
+        }
+        let dirs = self.dirs_for(slug);
+        let mut seen = BTreeMap::new();
+        for d in &dirs {
+            for rel in walk_files(d)? {
+                seen.entry(rel.clone()).or_insert_with(|| {
+                    let size = fs::metadata(d.join(&rel)).map(|m| m.len()).unwrap_or(0);
+                    ThemeFile {
+                        editable: is_editable_path(&rel),
+                        path: rel,
+                        size,
+                    }
+                });
+            }
+        }
+        Ok(seen.into_values().collect())
+    }
+
+    /// 读取主题文件（只允许白名单后缀）。
+    pub fn read_file(&self, slug: &str, rel: &str) -> Result<String> {
+        if !is_editable_path(rel) {
+            bail!("该文件类型不允许在线编辑: {rel}");
+        }
+        for d in self.dirs_for(slug) {
+            let p = safe_join(&d, rel).ok_or_else(|| anyhow!("非法相对路径: {rel}"))?;
+            if p.is_file() {
+                let meta = fs::metadata(&p)?;
+                if meta.len() as usize > MAX_EDIT_BYTES {
+                    bail!("文件超过 256KB 上限");
+                }
+                return Ok(fs::read_to_string(&p)?);
+            }
+        }
+        bail!("文件不存在: {rel}")
+    }
+
+    /// 保存主题文件：校验后缀/大小，备份旧文件，内置主题走写时复制到用户目录。
+    /// 返回实际写入的路径。
+    pub fn save_file(&self, slug: &str, rel: &str, content: &str) -> Result<PathBuf> {
+        if !self.exists(slug) {
+            bail!("主题不存在: {slug}");
+        }
+        if !is_editable_path(rel) {
+            bail!("该文件类型不允许在线编辑: {rel}");
+        }
+        if content.len() > MAX_EDIT_BYTES {
+            bail!("内容超过 256KB 上限");
+        }
+        // 先取旧内容（从目录链里找）
+        let old_path = self
+            .dirs_for(slug)
+            .into_iter()
+            .map(|d| d.join(rel))
+            .find(|p| p.is_file());
+        let target = safe_join(&self.user_dir.join(slug), rel)
+            .ok_or_else(|| anyhow!("非法相对路径: {rel}"))?;
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // 备份旧文件到 backups/theme/<slug>/<ts>/<relpath>
+        if let Some(old) = old_path {
+            let bdir = self
+                .backup_dir
+                .join(slug)
+                .join(format!("{}-{}", now(), random_hex(3)));
+            let bpath = safe_join(&bdir, rel).ok_or_else(|| anyhow!("非法相对路径: {rel}"))?;
+            if let Some(parent) = bpath.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let _ = fs::copy(&old, &bpath);
+        }
+        fs::write(&target, content.as_bytes())?;
+        Ok(target)
+    }
+
+    /// 删除用户主题（default 与当前启用主题不可删）。
+    pub fn delete_theme(&self, slug: &str, active_slug: &str) -> Result<()> {
+        if slug == "default" {
+            bail!("内置主题 default 不可删除");
+        }
+        if slug == active_slug {
+            bail!("当前启用的主题不可删除");
+        }
+        let dir = self.user_dir.join(slug);
+        if !dir.is_dir() {
+            bail!("主题 {slug} 不存在或为内置主题（不可删除）");
+        }
+        fs::remove_dir_all(&dir).with_context(|| format!("删除 {} 失败", dir.display()))?;
+        Ok(())
+    }
+
+    /// 导入主题 zip，返回 slug。成功后位于 `<user_dir>/<slug>`。
+    pub fn import_zip(&self, bytes: &[u8]) -> Result<String> {
+        fs::create_dir_all(&self.user_dir)?;
+        let staging = self.user_dir.join(format!(".staging-{}", random_hex(6)));
+        fs::create_dir_all(&staging)?;
+        let res = (|| -> Result<String> {
+            extract_zip_safe(bytes, &staging)?;
+            // 定位 theme.toml：根目录或唯一子目录
+            let mut root = staging.clone();
+            if !root.join("theme.toml").is_file() {
+                let subdirs: Vec<PathBuf> = fs::read_dir(&staging)?
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                if subdirs.len() == 1 && subdirs[0].join("theme.toml").is_file() {
+                    root = subdirs[0].clone();
+                } else {
+                    bail!("zip 内未找到 theme.toml");
+                }
+            }
+            let text = fs::read_to_string(root.join("theme.toml"))?;
+            let manifest = ThemeManifest::parse(&text)?;
+            let slug = manifest.slug.clone();
+            if slug == "default" {
+                bail!("slug 不能为保留名 default");
+            }
+            if self.exists(&slug) {
+                bail!("主题 {slug} 已存在，请先删除或更换 slug");
+            }
+            // 子主题校验：父主题必须已安装（内置或用户目录），且只允许一层继承；
+            // 必需模板只需在「子主题 + 父主题」链上齐备（子主题可只放差异文件）。
+            let mut chain: Vec<PathBuf> = vec![root.clone()];
+            if let Some(parent) = manifest.parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                if parent == slug {
+                    bail!("主题 {slug} 的 parent 不能指向自己");
+                }
+                if !is_valid_slug(parent) {
+                    bail!("主题 {slug} 的 parent 非法: {parent}");
+                }
+                let mut pdirs: Vec<PathBuf> = Vec::new();
+                for base in [&self.user_dir, &self.builtin_dir] {
+                    let pd = base.join(parent);
+                    if pd.is_dir() {
+                        pdirs.push(pd);
+                    }
+                }
+                if pdirs.is_empty() {
+                    bail!("父主题不存在: {parent}（请先上传父主题）");
+                }
+                let pm = self
+                    .manifest_in_dirs(&pdirs)
+                    .ok_or_else(|| anyhow!("父主题 {parent} 的 theme.toml 缺失或非法"))?;
+                if pm.api != THEME_API {
+                    bail!("父主题 {parent} 的 api={} 不兼容", pm.api);
+                }
+                if pm.parent.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                    bail!("子主题只允许一层继承：父主题 {parent} 自身不能再指定 parent");
+                }
+                chain.extend(pdirs);
+            }
+            for req in REQUIRED_TEMPLATES {
+                if !chain.iter().any(|d| d.join(req).is_file()) {
+                    bail!("主题缺少必需模板: {req}（子主题未覆盖时需在父主题中存在）");
+                }
+            }
+            let dest = self.user_dir.join(&slug);
+            fs::rename(&root, &dest).with_context(|| format!("移动到 {} 失败", dest.display()))?;
+            // 校验可编译
+            let engine = ThemeEngine {
+                builtin_dir: self.builtin_dir.clone(),
+                user_dir: self.user_dir.clone(),
+                backup_dir: self.backup_dir.clone(),
+                site_url_base: self.site_url_base.clone(),
+                site_tz: self.site_tz.clone(),
+                state: RwLock::new(Arc::new(ThemeRuntime {
+                    slug: String::new(),
+                    manifest: manifest.clone(),
+                    settings: HashMap::new(),
+                    dirs: Vec::new(),
+                    env: Environment::new(),
+                })),
+            };
+            if let Err(e) = engine.validate_for_activation(&slug) {
+                let _ = fs::remove_dir_all(&dest);
+                return Err(e);
+            }
+            Ok(slug)
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        res
+    }
+}
+
+fn is_editable_path(rel: &str) -> bool {
+    let ext = Path::new(rel)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    EDITABLE_EXTS.contains(&ext.as_str()) && !rel.split('/').any(|p| p == ".." || p.is_empty() && rel.starts_with('/'))
+}
+
+fn walk_files(root: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    walk_inner(root, root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+fn walk_inner(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+    let Ok(rd) = fs::read_dir(dir) else { return Ok(()) };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            walk_inner(root, &p, out)?;
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                if let Some(s) = rel.to_str() {
+                    out.push(s.replace('\\', "/"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn join_site_url(base: &str, path: &str) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        return path.to_string();
+    }
+    if path.is_empty() || path == "/" {
+        return format!("{base}/");
+    }
+    if path.starts_with('/') {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+fn value_to_i64(v: &Value) -> Option<i64> {
+    if let Ok(i) = i64::try_from(v.clone()) {
+        return Some(i);
+    }
+    let s = v.to_string();
+    s.trim().parse::<i64>().ok()
+}
+
+/// 测试与工具：由 slug 生成合法性检查。
+pub fn theme_slug_from_name(name: &str) -> String {
+    let s = slugify_ascii(name);
+    if s.is_empty() {
+        "theme".to_string()
+    } else {
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("pagella-theme-test-{tag}-{}", random_hex(4)));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn write_min_theme(dir: &Path, slug: &str) {
+        fs::create_dir_all(dir.join("partials")).unwrap();
+        fs::write(
+            dir.join("theme.toml"),
+            format!("slug = \"{slug}\"\nname = \"T\"\nversion = \"1.0.0\"\napi = 1\n"),
+        )
+        .unwrap();
+        for t in REQUIRED_TEMPLATES {
+            fs::write(dir.join(t), format!("<!-- {t} -->{{% block content %}}{{% endblock %}}")).unwrap();
+        }
+        fs::write(dir.join("index.html"), "{% extends \"layout.html\" %}{% block content %}{{ posts|length }}{% endblock %}").unwrap();
+    }
+
+    #[test]
+    fn manifest_rejects_bad_api() {
+        let m = ThemeManifest::parse("slug=\"x\"\napi=2\n");
+        assert!(m.is_err());
+        let ok = ThemeManifest::parse("slug=\"x\"\napi=1\nsettings=[{key=\"a\",type=\"bool\",default=true}]").unwrap();
+        assert_eq!(ok.setting_defaults().get("a").unwrap(), "1");
+    }
+
+    #[test]
+    fn engine_loads_renders_and_saves_with_backup() {
+        let root = tmp_dir("load");
+        let builtin = root.join("builtin");
+        let user = root.join("user");
+        let backups = root.join("backups");
+        write_min_theme(&builtin.join("default"), "default");
+        let eng = ThemeEngine::load(
+            builtin.clone(),
+            user.clone(),
+            backups.clone(),
+            "default",
+            "https://example.com",
+            "Asia/Shanghai",
+            &HashMap::new(),
+        )
+        .unwrap();
+        let rt = eng.runtime();
+        let out = rt
+            .render("index.html", &minijinja::context! { posts => vec![1, 2, 3] })
+            .unwrap();
+        assert!(out.contains('3'));
+        // 写时复制保存 + 备份
+        let saved = eng.save_file("default", "index.html", "{% extends \"layout.html\" %}{% block content %}patched{% endblock %}").unwrap();
+        assert!(saved.starts_with(&user));
+        eng.reload("default", &HashMap::new()).unwrap();
+        let out2 = eng.runtime().render("index.html", &minijinja::context! { posts => Vec::<i32>::new() }).unwrap();
+        assert!(out2.contains("patched"));
+        // 备份存在
+        let mut found = false;
+        if let Ok(rd) = fs::read_dir(backups.join("default")) {
+            for e in rd.flatten() {
+                if e.path().join("index.html").is_file() {
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "备份文件未生成");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn date_filter_and_settings() {
+        let root = tmp_dir("date");
+        let builtin = root.join("builtin");
+        let user = root.join("user");
+        let backups = root.join("backups");
+        write_min_theme(&builtin.join("default"), "default");
+        fs::write(
+            builtin.join("default/theme.toml"),
+            "slug=\"default\"\napi=1\nsettings=[{key=\"accent\",type=\"color\",default=\"#b23\"}]",
+        )
+        .unwrap();
+        fs::write(builtin.join("default/index.html"), "{% extends \"layout.html\" %}{% block content %}{{ 0|date(\"%Y-%m-%d %H:%M\", \"Asia/Shanghai\") }}|{{ settings(\"accent\") }}|{% if has_setting(\"nope\") %}yes{% else %}no{% endif %}{% endblock %}").unwrap();
+        let eng = ThemeEngine::load(builtin, user, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        let out = eng.runtime().render("index.html", &minijinja::context! {}).unwrap();
+        assert!(out.contains("1970-01-01 08:00"), "out={out}");
+        assert!(out.contains("#b23"));
+        assert!(out.contains("|no"), "out={out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}

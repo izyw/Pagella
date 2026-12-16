@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="{{ site.locale|default('zh-CN') }}">
+<head>
+{% include "partials/head.html" %}
+<style nonce="{{ csp_nonce }}">
+:root{color-scheme:light dark;--ink:#222;--bg:#fff;--muted:#666;--line:#ccc;--accent:#b23}
+@media (prefers-color-scheme:dark){:root{--ink:#e6e2da;--bg:#1a1814;--muted:#a39c90;--line:#3a352d;--accent:#e2725b}}
+body{margin:0;font:16px/1.7 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+a{color:var(--accent)}
+.wrap{max-width:720px;margin:0 auto;padding:24px 16px}
+header.site{border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:24px}
+footer.site{border-top:1px solid var(--line);margin-top:48px;padding-top:12px;color:var(--muted)}
+.muted,.meta{color:var(--muted);font-size:14px}
+.post-list{list-style:none;padding:0}
+.post-item{margin:0 0 24px}
+.post-item h2{margin:0 0 4px;font-size:20px}
+nav.pagination{display:flex;gap:16px;align-items:center;margin:24px 0}
+.comment{border-top:1px solid var(--line);padding:12px 0}
+.comment--child{margin-left:24px}
+pre{overflow:auto;padding:12px;background:rgba(127,127,127,.12);border-radius:4px}
+label{display:block;margin:8px 0 4px}
+input,textarea{max-width:100%}
+</style>
+</head>
+<body>
+{% include "partials/header.html" %}
+<main class="wrap">
+{% block content %}{% endblock %}
+</main>
+{% include "partials/footer.html" %}
+{% if plugin_footer %}{{ plugin_footer|safe }}{% endif %}
+</body>
+</html>

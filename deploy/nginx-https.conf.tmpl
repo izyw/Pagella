@@ -1,0 +1,201 @@
+# Pagella HTTPS 版 server 模板（0.6.1）
+# 由 pagella-web 镜像内置的官方入口做 envsubst 渲染；NGINX_ENVSUBST_FILTER="^(DOMAIN)$" 只替换 ${DOMAIN}。
+# 规格：v11 第 15.4 / 13.6 / 23.5.3 节。证书由 certbot（webroot 模式）签发到 /etc/letsencrypt/live/${DOMAIN}/。
+# HTTP/3 依赖 pagella-web 镜像编译的 --with-http_v3_module（Dockerfile.web），缺失时构建期断言即失败。
+
+upstream pagella {
+    server 127.0.0.1:8787;
+    keepalive 64;
+}
+
+# ---- 80：ACME 挑战 + 其余一律 301 到 HTTPS ----
+server {
+    listen 80 default_server backlog=4096 fastopen=256;
+    server_name ${DOMAIN};
+
+    server_tokens off;
+    client_max_body_size 12m;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ---- 443：HTTPS + HTTP/3 ----
+server {
+    listen 443 ssl backlog=4096 fastopen=256;
+    listen 443 quic reuseport;
+    http2 on;
+    http3 on;
+    server_name ${DOMAIN};
+
+    ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/${DOMAIN}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_buffer_size 4k;
+    ssl_prefer_server_ciphers off;
+
+    root /var/lib/pagella;
+    server_tokens off;
+    client_max_body_size 12m;
+
+    # 安全头（应用也会输出；Nginx 只在 server 级补 HSTS 与 Alt-Svc，子块写 add_header 时须两者都重列）
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header Alt-Svc 'h3=":443"; ma=86400' always;
+
+    # v11：动态 br 档位与静态预压缩对齐（13.2 的 q=4）；gzip_comp_level 保持默认 1 作兜底
+    brotli_static on;
+    gzip_static on;
+    brotli on;
+    gzip on;
+    brotli_comp_level 4;
+    gzip_vary on;
+
+    # ---- 禁止访问静态目录里的可执行/可解析脚本后缀（18 第 8 条）----
+    location ~* ^/(media|assets)/.*\.(php|phtml|phar|cgi|pl|py|sh|html?)$ {
+        deny all;
+    }
+
+    # ---- v11 前置限流三条 ----
+    location = /search {
+        limit_req zone=pagella_search burst=10 nodelay;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/admin/login(/2fa)?$ {
+        limit_req zone=pagella_login burst=5 nodelay;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/comment/[0-9]+$ {
+        limit_req zone=pagella_comment burst=6 nodelay;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # ---- 后台资源：/assets/admin/<x> → share/admin-assets/<x> ----
+    location = /assets/admin.css {
+        alias /opt/pagella/share/admin-assets/admin.css;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    }
+
+    location = /assets/admin.js {
+        alias /opt/pagella/share/admin-assets/admin.js;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    }
+
+    location ^~ /assets/admin/ {
+        alias /opt/pagella/share/admin-assets/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    }
+
+    # ---- 插件资源：/assets/plugins/<id>/<x> → share/plugins/<id>/assets/<x> ----
+    location ~ "^/assets/plugins/([a-z0-9-]{1,64})/(.+)$" {
+        alias /opt/pagella/share/plugins/$1/assets/$2;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    }
+
+    # ---- 主题与其余静态资源：/assets/<x> → /opt/pagella/share/<x> ----
+    location /assets/ {
+        alias /opt/pagella/share/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    }
+
+    # ---- 内部文件不对外：弱口令黑名单与迁移 SQL 也在 share/ 内，不能经 /assets/ 下载 ----
+    location ~ ^/assets/(weak-passwords\.txt|migrations/) {
+        return 404;
+    }
+
+    # ---- 媒体：/media/<x> → /var/lib/pagella/media/<x> ----
+    location /media/ {
+        alias /var/lib/pagella/media/;
+        add_header Cache-Control "public, max-age=2592000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+    }
+
+    # ---- v11 Tier 0 静态页：只能由内部 rewrite 进入 ----
+    location ^~ /static/ {
+        internal;
+        charset utf-8;
+        root /var/lib/pagella;
+        add_header Cache-Control "public, max-age=0, must-revalidate" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+        add_header Alt-Svc 'h3=":443"; ma=86400' always;
+        add_header X-Content-Type-Options "nosniff" always;
+    }
+
+    # ---- 回源 ----
+    location @pagella {
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_max_temp_file_size 8m;
+    }
+
+    # ---- 主 location：Tier 0 守卫 + 静态探针（本块内不写 add_header）----
+    location / {
+        # 守卫命中时用 error_page 418 内部跳转到 @pagella（rewrite 的替换串不支持命名 location）
+        error_page 418 = @pagella;
+        if ($pagella_has_sid) {
+            return 418;
+        }
+        if ($is_args) {
+            return 418;
+        }
+        if (-f $document_root/static$uri/index.html) {
+            rewrite ^ /static$uri/index.html last;
+        }
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

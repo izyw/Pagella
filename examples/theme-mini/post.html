@@ -1,0 +1,38 @@
+{% extends "layout.html" %}
+{% block content %}
+<article>
+  <h1>{{ post.title }}</h1>
+  <p class="meta">
+    {{ post.created_at|date('%Y-%m-%d %H:%M') }}
+    {% if post.categories and post.categories|length %} · {% for m in post.categories %}<a href="{{ m.url }}">{{ m.name }}</a>{% if not loop.last %} / {% endif %}{% endfor %}{% endif %}
+    {% if post.comments_num > 0 %} · <a href="#comments">{{ post.comments_num }} 条评论</a>{% endif %}
+  </p>
+  {% if post.toc and post.toc|length > 0 %}
+  <details>
+    <summary>本文目录</summary>
+    <ol>
+      {% for t in post.toc %}<li><a href="#{{ t.id }}">{{ t.text }}</a></li>{% endfor %}
+    </ol>
+  </details>
+  {% endif %}
+  <div class="prose">{{ post.html|safe }}</div>
+  {% if post.tags and post.tags|length %}
+  <p class="meta">{% for m in post.tags %}<a href="{{ m.url }}">#{{ m.name }}</a> {% endfor %}</p>
+  {% endif %}
+  {% if prev or next %}
+  <nav class="pagination" aria-label="上下篇">
+    {% if prev %}<a href="{{ prev.url }}" rel="prev">← {{ prev.title }}</a>{% endif %}
+    {% if next %}<a href="{{ next.url }}" rel="next">{{ next.title }} →</a>{% endif %}
+  </nav>
+  {% endif %}
+  <section id="comments">
+    <h2>评论{% if post.comments_num > 0 %}（{{ post.comments_num }}）{% endif %}</h2>
+    {% include "partials/comment_list.html" %}
+    {% if comment_open %}
+      {% include "partials/comment_form.html" %}
+    {% else %}
+      <p class="muted">评论已关闭。</p>
+    {% endif %}
+  </section>
+</article>
+{% endblock %}

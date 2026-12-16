@@ -1,0 +1,40 @@
+.code-block {
+  position: relative;
+  margin: 1.25em 0;
+}
+.code-block > pre {
+  margin: 0;
+}
+.code-copy {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  padding: 0.2rem 0.55rem;
+  font: inherit;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: #e8e4dc;
+  background: rgba(20, 20, 24, 0.72);
+  border: 1px solid rgba(232, 228, 220, 0.28);
+  border-radius: 6px;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease, background 0.15s ease;
+}
+.code-block:hover .code-copy,
+.code-copy:focus-visible {
+  opacity: 1;
+}
+.code-copy:hover {
+  background: rgba(20, 20, 24, 0.9);
+}
+.code-copy.copied {
+  color: #9fe2b6;
+  border-color: rgba(159, 226, 182, 0.6);
+  opacity: 1;
+}
+@media (hover: none) {
+  .code-copy {
+    opacity: 0.85;
+  }
+}

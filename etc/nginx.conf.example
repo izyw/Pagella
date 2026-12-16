@@ -1,0 +1,180 @@
+# Pagella 裸机 Nginx 站点配置示例（0.6.1，规格见设计方案 v11 第 15.4 / 23.3 节）
+# 放置位置：/etc/nginx/conf.d/pagella.conf（Ubuntu/Debian 的 nginx 在 http{} 内 include conf.d/*.conf，
+# 因此本文件顶部的 upstream / map / limit_req_zone 都在 http 作用域内，可以直接生效）。
+#
+# 前置：
+#   1) 仓库/发布包里的 share 放到 /opt/pagella/share，数据目录为 /var/lib/pagella（默认配置）。
+#      数据目录权限 0750、属组 pagella；Nginx 运行用户（Debian/Ubuntu 为 www-data）必须加入 pagella 组，
+#      否则 /media/ 与 Tier 0 静态页会 403（install.sh 检测到已装 Nginx 时会自动加组）：
+#        sudo usermod -aG pagella www-data && sudo systemctl restart nginx
+#   2) 若系统 Nginx 未编译/加载 ngx_brotli（Debian/Ubuntu 官方包默认没有），请注释掉本文件里所有
+#      brotli_* 指令（应用仍会在响应里给出预压缩的 .br 内容，只是 Nginx 不做动态压缩与静态直出）。
+#   3) 按需把 listen 80 改成 443 ssl 并补 ssl_certificate / ssl_certificate_key 等（参照 deploy/nginx-https.conf.tmpl）。
+#   4) 下面三处「非本文件自带」的路径请确认：share 目录、数据目录、上游地址。
+
+upstream pagella {
+    server 127.0.0.1:8787;
+    keepalive 64;
+}
+
+# v11 Tier 0 守卫 1：带会话 Cookie 的请求一律回源（正则含分号，必须加引号）
+map $http_cookie $pagella_has_sid {
+    "~*(^|;\s*)__Host-sid=" 1;
+    default 0;
+}
+
+# v11 前置限流三区：按 IP 粗筛；账号维度与精确计数仍在应用层
+limit_req_zone $binary_remote_addr zone=pagella_search:10m rate=30r/m;
+limit_req_zone $binary_remote_addr zone=pagella_login:10m  rate=10r/m;
+limit_req_zone $binary_remote_addr zone=pagella_comment:10m rate=12r/m;
+limit_req_status 429;
+limit_req_log_level warn;
+
+server {
+    listen 80;
+    # listen 443 ssl backlog=4096 fastopen=256;
+    # http2 on;
+    server_name blog.example.com;
+
+    root /var/lib/pagella;
+    server_tokens off;
+    client_max_body_size 12m;
+
+    # v11：动态 br 档位与静态预压缩对齐（q=4）；gzip 保持默认档只作兜底
+    # 系统 Nginx 无 ngx_brotli：brotli_* 保持注释；gzip 为内建模块，直接启用
+    # brotli_static on;
+    # brotli on;
+    # brotli_comp_level 4;
+    gzip on;
+    gzip_vary on;
+    gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml
+               application/rss+xml application/atom+xml image/svg+xml application/manifest+json;
+
+    # ACME webroot（若用 certbot --webroot）
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        default_type "text/plain";
+    }
+
+    # 禁止访问静态目录里的可执行/可解析脚本后缀
+    location ~* ^/(media|assets)/.*\.(php|phtml|phar|cgi|pl|py|sh|html?)$ {
+        deny all;
+    }
+
+    # v11 前置限流三条
+    location = /search {
+        limit_req zone=pagella_search burst=10 nodelay;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/admin/login(/2fa)?$ {
+        limit_req zone=pagella_login burst=5 nodelay;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    location ~ ^/comment/[0-9]+$ {
+        limit_req zone=pagella_comment burst=6 nodelay;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # 后台壳层资源：/assets/admin.css、/assets/admin.js 是根级路径，不落在 /assets/admin/ 目录下
+    location = /assets/admin.css {
+        alias /opt/pagella/share/admin-assets/admin.css;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    location = /assets/admin.js {
+        alias /opt/pagella/share/admin-assets/admin.js;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    # 后台资源：/assets/admin/<x> → /opt/pagella/share/admin-assets/<x>
+    location ^~ /assets/admin/ {
+        alias /opt/pagella/share/admin-assets/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    # 插件资源：/assets/plugins/<id>/<x> → /opt/pagella/share/plugins/<id>/assets/<x>
+    location ~ "^/assets/plugins/([a-z0-9-]{1,64})/(.+)$" {
+        alias /opt/pagella/share/plugins/$1/assets/$2;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    # 主题与其余静态资源：/assets/<x> → /opt/pagella/share/<x>
+    location /assets/ {
+        alias /opt/pagella/share/;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+    }
+
+    # 内部文件不对外：弱口令黑名单与迁移 SQL 也在 share/ 内，不能经 /assets/ 下载
+    location ~ ^/assets/(weak-passwords\.txt|migrations/) {
+        return 404;
+    }
+
+    # 媒体：/media/<x> → /var/lib/pagella/media/<x>
+    location /media/ {
+        alias /var/lib/pagella/media/;
+        add_header Cache-Control "public, max-age=2592000, immutable" always;
+    }
+
+    # v11 Tier 0 静态页：只能由内部 rewrite 进入
+    location ^~ /static/ {
+        internal;
+        charset utf-8;
+        root /var/lib/pagella;
+        add_header Cache-Control "public, max-age=0, must-revalidate" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    }
+
+    # 回源
+    location @pagella {
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_max_temp_file_size 8m;
+    }
+
+    # 主 location：Tier 0 守卫 + 静态探针（本块内不写 add_header）
+    location / {
+        # 守卫命中时用 error_page 418 内部跳转到 @pagella（rewrite 的替换串不支持命名 location）
+        error_page 418 = @pagella;
+        if ($pagella_has_sid) {
+            return 418;
+        }
+        if ($is_args) {
+            return 418;
+        }
+        if (-f $document_root/static$uri/index.html) {
+            rewrite ^ /static$uri/index.html last;
+        }
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

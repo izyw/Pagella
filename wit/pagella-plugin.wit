@@ -1,0 +1,49 @@
+// Pagella 插件 ABI 唯一真源（§11.3，主版本 1）
+// host 由宿主实现（crates/plugin），guest 由插件实现（world plugin 导出的 handler）。
+// 约定：hook 的 input 与 handler.call 的返回值均为 JSON 字符串；
+// 单次调用受 50ms 墙钟 + fuel 预算约束；未声明权限时宿主返回 err("capability denied: <cap>")。
+package pagella:plugin@1.0.0;
+
+interface types {
+  record post-info {
+    id: u64,
+    title: string,
+    slug: string,
+    author-id: u64,
+    created-at: u64,
+    categories: list<string>,
+    tags: list<string>,
+  }
+  record comment-info {
+    id: u64,
+    post-id: u64,
+    author: string,
+    mail: string,
+    text: string,
+    created-at: u64,
+  }
+  record response { status: u16, content-type: string, body: list<u8> }
+  variant setting-value { s(string), i(s64), b(bool) }
+}
+
+interface host {
+  kv-get: func(key: string) -> result<option<string>, string>;
+  kv-set: func(key: string, value: string) -> result<_, string>;
+  kv-delete: func(key: string) -> result<_, string>;
+  log: func(level: u8, message: string);
+  setting: func(key: string) -> result<option<types::setting-value>, string>;
+  http-get: func(url: string) -> result<types::response, string>;
+  http-post: func(url: string, content-type: string, body: list<u8>) -> result<types::response, string>;
+  mail-send: func(to: string, subject: string, body: string) -> result<_, string>;
+  site-info: func() -> string; // JSON：name/url/version/timezone
+}
+
+interface handler {
+  // 统一入口：宿主按钩子名分发；返回 Some 表示改写了原值（filter 用）
+  call: func(hook: string, input: string) -> result<option<string>, string>;
+}
+
+world plugin {
+  import host;
+  export handler;
+}

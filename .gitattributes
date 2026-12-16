@@ -1,0 +1,7 @@
+# 全仓库统一 LF（Windows 克隆后 shell 脚本也不会带 CRLF）
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary
+*.gz binary

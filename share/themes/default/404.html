@@ -1,0 +1,14 @@
+{% extends "layout.html" %}
+{% block content %}
+<div class="lost">
+  <p class="lost-code">404</p>
+  <h1>这一页不存在</h1>
+  <p>可能已被移走，或从未存在。</p>
+  <form class="search-form" action="/search" method="get" role="search">
+    <label class="sr-only" for="q404">搜索关键词</label>
+    <input id="q404" type="search" name="q" placeholder="搜点别的？">
+    <button class="btn btn--primary" type="submit">搜索</button>
+  </form>
+  <a class="back" href="/">← 回到首页</a>
+</div>
+{% endblock %}
