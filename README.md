@@ -46,9 +46,17 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 
 升级或重配置：进入安装目录（默认 `/opt/pagella-docker`）执行 `sudo bash deploy/setup.sh --reconfigure`，或用新版本重跑安装脚本；数据迁移说明见 [UPGRADE.md](UPGRADE.md)。
 
-### 已有 Docker：先用一个容器跑起来
+### 已有 Docker：一条命令起全套
 
-只想先看看效果，或已有自己的反向代理，一条 `docker run` 即可（只启动应用，监听 `127.0.0.1:8787`）：
+机器上已有 Docker 与 Docker Compose v2 时，让一键脚本跳过「安装 Docker」这一步，其余照常执行：拉取两个镜像、启动应用与 Nginx、申请证书、写入备份定时任务；未指定的项仍在终端逐项询问：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --skip-docker-install
+```
+
+### 只想先看看效果：单容器
+
+只想看看界面、不申请证书也不起 Nginx，可以只运行应用容器。Pagella 的应用镜像 `izyw/pagella:0.6.2` 里只有 `pagella` 进程本身（监听 `127.0.0.1:8787`）；反向代理 Nginx 在另一个镜像 `izyw/pagella-web:0.6.2` 里，所以下面这条命令不含 HTTPS、静态页直出与限流，要这些请用上一节的一键命令，或按下面的 Compose 步骤把 `pagella-web` 一起启动：
 
 ```bash
 docker run -d --name pagella --restart unless-stopped --network host \
@@ -59,9 +67,9 @@ docker run -d --name pagella --restart unless-stopped --network host \
   izyw/pagella:0.6.2
 ```
 
-首次启动会自动建库并创建管理员（用户名 `admin`、密码取 `PAGELLA_INIT_ADMIN_PASS`），随后浏览器打开 <http://127.0.0.1:8787>，后台在 `/admin`。这条命令不包含 Nginx 层（TLS、静态页直出、限流），正式上线请用上一节的一键部署，或按下面的步骤把 Nginx 也起起来。
+首次启动自动建库并创建管理员（用户名 `admin`，密码取 `PAGELLA_INIT_ADMIN_PASS`），浏览器打开 <http://127.0.0.1:8787>，后台在 `/admin`。
 
-### 手动 Docker Compose（app + Nginx）
+### 手动 Docker Compose（应用 + `pagella-web` 反向代理）
 
 发布包自带 `docker-compose.yml`、Nginx 模板与 `share/` 资源，解压后按步骤执行即可（以下命令都在解压出的 `pagella-0.6.2-linux-x86_64/` 目录里运行）：
 
@@ -89,6 +97,8 @@ docker compose --profile nginx up -d web      # 以 HTTPS 模板重启 Nginx
 ```
 
 其他 `.env` 项：`PAGELLA_INIT_SITE_NAME`（站点名）、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`（管理员账号与邮箱）、`PAGELLA_INIT_TIMEZONE`（时区）。初始化只在首次启动、`/etc/pagella/config.toml` 还不存在时发生。
+
+这一节的步骤也可以由上一节 `--skip-docker-install` 的命令自动完成；手动步骤适合需要逐项自己控制 `.env` 与证书时使用。
 
 ### 裸机安装（不使用 Docker）
 
