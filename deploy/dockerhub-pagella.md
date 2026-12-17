@@ -16,7 +16,7 @@ Pagella 是一个开源的博客引擎：一个 Rust 程序 + 一个 SQLite 数�
 - 默认配置目录 `/etc/pagella`，数据目录 `/var/lib/pagella`（`blog.db`、`static/`、`media/`、`backup/`）
 - Pagella 只监听 `127.0.0.1:8787`（回环），对外由同容器内的 Nginx 监听 80 / 443
 
-> 0.6.7 之前另有配套反代镜像 `izyw/pagella-web`，现已并入本镜像并停止更新。
+> 0.6.7 之前另有配套反代镜像 `izyw/pagella-web`，已并入本镜像并删除（不再提供）；请从 0.6.7 起的单镜像部署。
 
 ## 快速试跑：一个容器（HTTP，映射到 8080）
 
@@ -125,7 +125,7 @@ HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/
 
 ## 标签
 
-仓库只推送带版本号的标签，当前为 `0.6.7`（另有 `0.6.1`、`0.6.2`、`0.6.3`、`0.6.4`、`0.6.5`、`0.6.6` 六个旧版本），不提供 `latest`，请固定版本号使用。升级步骤与回滚见 <https://github.com/izyw/pagella/blob/main/UPGRADE.md>。
+仓库只推送带版本号的标签，当前为 `0.6.7`（旧版本标签已清理，仅保留最新版本；历史版本的源码与二进制见 <https://github.com/izyw/pagella/releases>），不提供 `latest`，请固定版本号使用。升级步骤与回滚见 <https://github.com/izyw/pagella/blob/main/UPGRADE.md>。
 
 ## 定位与限制
 
