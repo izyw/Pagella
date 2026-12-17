@@ -2,6 +2,18 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.2] - 2026-12-17
+
+文档与安装说明修订，无新增功能；数据 schema 2、主题接口 1、插件接口 1 均不变。
+
+### Changed
+
+- `README.md` 按主流自托管项目结构重排：一句话定位 → 截图 → 快速开始（一键部署 / 已有 Docker 单容器 / 手动 Docker Compose / 裸机安装 / 卸载）→ 功能 → 设计主线 → 路径与配置 → 命令行 → 主题与插件开发 → 安全 → 当前限制 → 技术选型。
+- 开篇给出具体组成清单：可执行文件 `pagella`、SQLite 数据库 `blog.db`、`share/` 资源目录，并注明每种运行形态下可执行文件的出处。
+- 新增「已有 Docker：先用一个容器跑起来」单容器 `docker run` 命令；补全手动 Docker Compose 的完整步骤（`.env` 配置 → 一条命令起 app + web → 健康检查 → HTTPS 证书两步）。
+- 修正手动 Docker Compose 说明中的两处错误：管理员初始密码变量为 `PAGELLA_INIT_ADMIN_PASS`（原写作 `ADMIN_PASS`，照做会用 `.env.example` 中的公开默认密码建站）；申请证书前需先启动 `web` 服务（80 端口已监听）。
+- 版本号 `0.6.2` 同步至 `Cargo.toml`、`Cargo.lock`、`Dockerfile`、`Dockerfile.web`、`docker-compose.yml`、`deploy/*`、`etc/*`、`install.sh`、`uninstall.sh`、`share/admin-assets/admin.js`、`README.md` 与健康检查断言。
+
 ## [0.6.1] - 2026-12-17
 
 首个公开发布版本：一个可执行文件 + 一个 SQLite 文件的自托管博客引擎。读路径三级缓存、写路径预计算，单机即可承载高吞吐访问。

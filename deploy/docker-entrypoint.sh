@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pagella 容器入口脚本（0.6.1，规格见设计方案 v11 第 23.5.2 节）
+# Pagella 容器入口脚本（0.6.2，规格见设计方案 v11 第 23.5.2 节）
 # 顺序固定、整体幂等：
 #   0) 非 serve 子命令（如 docker compose run --rm app pagella backup）直接透传；
 #   1) /etc/pagella/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install，否则提示并 exit 1；
