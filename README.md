@@ -1,6 +1,8 @@
 # Pagella
 
-Pagella 是一个开源自托管的博客引擎：一个 Rust 可执行文件 `pagella`（公开站点、后台管理与命令行都在其中）、一个 SQLite 数据库 `blog.db`、一份装着默认主题、后台资源与内置插件的 `share/` 目录，自带主题与插件系统，默认以 Docker 两镜像（应用 + Nginx）交付。
+Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写文章、发文章，别人打开就是一个完整的博客站点。
+
+它只有三样东西：一个 Rust 写的程序 `pagella`，前台、后台和命令行都在这一个文件里；一个 SQLite 数据库 `blog.db`，文章、评论、用户都存在里面；一个 `share/` 目录，放着默认主题、后台资源和内置插件。主题和插件都能自己写。平时用 Docker 部署，就是两个镜像：一个跑 Pagella，一个跑 Nginx。
 
 | 项目 | 值 |
 | --- | --- |
@@ -11,23 +13,23 @@ Pagella 是一个开源自托管的博客引擎：一个 Rust 可执行文件 `p
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
 
-它会什么：Markdown 写作（草稿 / 定时 / 公开 / 私密、置顶、分类与标签）、自定义永久链接（自由模板 + 单篇自定义链接）、FTS5 trigram 中文站内搜索、RSS / Atom / sitemap、评论审核与嵌套、图片五档缩略图与 WebP；后台与前台同一进程、服务端渲染、无前端构建链，支持 TOTP 两步验证与三档角色；默认主题「纸墨」适配深浅色与移动端、字体自托管、零外部请求；主题为 MiniJinja 沙箱模板，插件内置 3 个，第三方插件以外部进程运行、任意语言可写。
+它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证，账号分三档权限。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 3 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
 
 ## 为什么性能强
 
-博客的访问形态固定：读远多于写，同一篇公开文章对所有未登录读者是同一份 HTML。Pagella 的性能来自一个决定——凡是能提前算好的，都在写入时算完；读路径只负责返回。
+博客有一个特点：看的人多，写的人少，而且一篇公开文章在所有人眼里都是同一页。Pagella 就顺着这个特点来设计：能提前算好的，写的时候一次算完；有人来看，只管把结果递出去。
 
-**写的时候算完。** 发布、编辑、改设置、切主题、启停插件都走同一条写路径：Markdown 解析 → 代码高亮（syntect）→ HTML 白名单清洗（ammonia）→ 摘要与内容哈希，在同一个事务里写入 SQLite（正文、渲染结果、摘要、FTS5 索引），并把受影响页面落盘为静态文件：目录式链接（如 `/2026/03/hello/`）写 `static/<路径>/index.html`，`.html` 结尾的文件式链接（如 `/tech/hello.html`）直接写 `static/tech/hello.html`，各带一份 brotli q=11 预压缩的同名 `.br`。请求期只读渲染好的结果，不跑高亮与清洗。
+**发布的时候就把活干完。** 你发布或修改文章、改设置、换主题、开关插件，后台走的都是同一套流程：把 Markdown 解析成 HTML，用 syntect 给代码上色，用 ammonia 把不安全的标签滤掉，再生成摘要和内容哈希。这些结果连同正文、FTS5 搜索索引，在同一个数据库事务里写进 SQLite。同时把受影响的页面顺手写成静态文件：链接以 `/` 结尾（比如 `/2026/03/hello/`）就写 `static/2026/03/hello/index.html`；链接以 `.html` 结尾（比如 `/tech/hello.html`）就写 `static/tech/hello.html`。每份文件旁边再放一份提前用 brotli 质量 11 压好的同名 `.br` 文件。等到有访客来，读的就是算好的结果，不用再解析、上色、过滤。
 
-**匿名访问不碰应用。** Nginx 的 `location /` 过三条顺序固定的守卫：带 `__Host-sid` Cookie 的请求回源、带查询串的请求回源、其余请求先探 `static$uri/index.html`，不存在再探 `static$uri` 本身，命中则内部重写直出，由 `brotli_static` / `gzip_static` 发送现成的压缩文件。命中静态页的请求不进入应用进程，不产生压缩 CPU 开销，也不出现在应用访问日志里。落盘的是匿名可见、无会话变体、无 query 的规范页：文章页、独立页面、`/`、分类、标签、归档第 1 页；翻页 `n ≥ 2`、搜索、feed、后台与带 query 的请求回源。
+**普通访客来了，根本不用惊动 Pagella。** Nginx 的 `location /` 按固定顺序做三件事：请求带了 `__Host-sid` Cookie，转给 Pagella；带了查询参数（`?` 后面有东西），转给 Pagella；剩下的先看 `static$uri/index.html` 有没有，没有再看 `static$uri` 本身，有就直接内部重写，把这个文件返回去，压缩文件交给 `brotli_static` / `gzip_static` 发送。所以只要命中静态页，请求就不会进 Pagella 进程，不花压缩的 CPU，也不会出现在 Pagella 的访问日志里。能写成静态页的是那些谁来看都一样的页面：文章页、独立页面、首页、分类页、标签页、归档第一页。带查询参数的请求、搜索、feed、翻页第 2 页以后（`n ≥ 2`）以及后台，仍然交给 Pagella 处理。
 
-**回源也快。** 进入应用的请求先查 moka 进程内缓存：HTML 原文与 br 字节双份存储，按真实字节计权（默认上限 64MB），响应带内容哈希强 ETag，`If-None-Match` 命中返回 304。静态资源与 8MB 以内媒体另有内存缓存（16MB / 64MB），命中后共享内存字节切片返回。仍未命中也只做两件事：读 SQLite、用常驻内存的模板字节码渲染。
+**进了 Pagella 也不慢。** 落到 Pagella 的请求，先查进程内的 moka 缓存（进程活着期间一直在内存里的缓存）。缓存里同时放 HTML 原文和 br 压缩后的字节，按真实字节数算容量，默认最多 64MB；响应带一个由内容哈希算出的强 ETag，访客带着 `If-None-Match` 来问，内容没变就回 304，省掉重新传。静态资源和 8MB 以内的媒体文件另外有内存缓存（16MB 和 64MB），命中后直接共享内存里的那段字节，不用拷贝。万一缓存里也没有，那就只剩两件事：从 SQLite 读，用常驻内存的模板字节码渲染。
 
-**静态页是派生数据。** 单篇只改内容、链接不变时，重建该文章页与受影响的列表首页（≤ 6 页）；链接变化（改 slug、改自定义链接、切换永久链接模板）、发布状态变化或删除已发布内容时走全站级流程——先把 `static/` 整体改名移走，后台重建新目录后删除，旧链接的静态页（含 `.br`）不会残留；评论变动防抖 5 秒合并；主题切换、设置变更、插件启停或 `cache rebuild` 同属全站级。静态页缺失或单页生成失败只会回源，不会 404 或 500；`pagella backup` 只备 `blog.db`。
+**静态页只是顺手生成的副本。** 真正算数的数据在数据库里，静态页丢了、旧了都不怕。只改了文章内容、链接没变的时候，后台只重建这篇文章的页面和受影响的列表页（最多 6 页）。要是链接变了（改 slug、改自定义链接、切换永久链接模板）、发布状态变了，或者删掉了已发布的内容，就走全站级流程：先把 `static/` 整个改名挪走，后台重建好新目录后再把旧的删掉，这样旧链接的静态页（连同 `.br`）不会留在那儿。评论变动会攒 5 秒再处理，避免每来一条评论就重建一次。换主题、改设置、开关插件、执行 `cache rebuild` 也都算全站级。单个静态页没了，或者某一页生成失败，顶多是这次请求回源，不会给访客 404 或 500。`pagella backup` 只备份 `blog.db`。
 
-**插件也挂在写路径。** 内容过滤钩子（`filter.title` / `filter.content` / `filter.excerpt`）在保存时执行一次、结果入库，公开访问不调用插件；启停插件或改设置时，后台按当前启用链重放全部内容（保留原始标题，避免二次叠加）再重建静态页。
+**插件也不拖慢访问。** 内容过滤钩子（`filter.title` / `filter.content` / `filter.excerpt`）只在保存时跑一次，结果直接存进数据库，访客看文章时不会调用任何插件。开关插件或修改设置时，后台会按当前启用的插件把全部内容重新过滤一遍（原始标题单独存着，不会被反复套娃），然后重建静态页。
 
-**设计目标**（同机、Docker 默认档、1000 篇文章 / 5 万评论数据集的设计口径，不是对任意环境的承诺）：命中静态页 TTFB < 0.5ms 且不进入应用访问日志；进程内缓存命中 P99 < 1ms；回源渲染 P99 < 10ms / 单核；常驻内存约 112MB；冷启动 < 100ms；请求路径上的高亮 / 清洗调用 0 次。
+**设计目标。** 下面这些是我们在固定环境里给自己定的目标（同一台机器、Docker 默认配置、1000 篇文章加 5 万条评论的数据），换个环境不保证，参考着看就好：命中静态页时首字节时间（TTFB）小于 0.5ms，且请求不进应用访问日志；进程内缓存命中 P99 小于 1ms；回源渲染 P99 小于 10ms（单核）；常驻内存约 112MB；冷启动小于 100ms；请求处理过程中代码高亮和清洗调用 0 次。
 
 ![Pagella 架构与一次首页请求](docs/images/architecture.svg)
 
@@ -35,36 +37,38 @@ Pagella 是一个开源自托管的博客引擎：一个 Rust 可执行文件 `p
 
 ### 安装
 
-前置：x86_64 Linux（一键脚本支持 Ubuntu 24.04 / Debian 12）、域名已解析到本机、放行 80 / 443 端口（不要对外放行 8787）。
+动手之前要准备好：一台 x86_64 的 Linux 机器（一键脚本支持 Ubuntu 24.04 和 Debian 12），域名已经解析到这台机器，放行 80 和 443 端口——8787 端口不要对外开放。
 
-**一键在线安装（推荐）**，不带参数运行，随后在终端逐项询问：
+**最省事：一键在线安装（推荐）**
+
+不带参数运行，接下来终端会一项一项地问你：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 ```
 
-它会查询最新 Release → 下载并校验 SHA256 → 解压到 `/opt/pagella-docker` → 安装 Docker（已有则跳过）→ 询问站点域名、ACME 证书邮箱、站点名、管理员账号与密码、时区 → 生成 `.env` → 拉取两镜像 → 起应用并等健康检查 → 起 Nginx 并申请 Let's Encrypt 证书 → 写入每日备份与续期定时任务 → 打印访问地址与初始密码。每步可重跑，中途失败不丢已生成数据。
+脚本会依次：查最新的 Release → 下载并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 问站点域名、ACME 证书邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉两个镜像 → 启动 Pagella 并等健康检查通过 → 启动 Nginx 并申请 Let's Encrypt 证书 → 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。中途某一步失败了可以重跑，已经生成的东西不会丢。
 
-预填或无人值守时，在 `--` 后追加选项：
+想提前填好，或者完全无人值守，就在 `--` 后面加上选项：
 
 | 选项 | 作用 |
 | --- | --- |
 | `--domain` / `--email` | 域名与 ACME 证书邮箱 |
-| `--yes` | 非交互，未指定项取默认值 |
+| `--yes` | 非交互，没指定的项用默认值 |
 | `--site-name` / `--admin-user` / `--admin-pass` / `--timezone` | 站点名、管理员账号密码、时区 |
 | `--profile nginx` / `--profile simple` | Nginx 极致档（默认）/ Caddy 降级档（自动 HTTPS） |
 | `--http-only` | 只部署 HTTP，之后再补证书 |
-| `--acme-staging` | 用 Let's Encrypt 测试环境演练，避免触发签发频率限制 |
-| `--mirror cn` | 走国内源，须同时提供 `DOCKER_APT_MIRROR` / `DOCKER_REGISTRY_MIRROR` |
-| `--skip-docker-install` | 已有 docker 与 compose v2 时跳过装 Docker |
-| `--reconfigure` | 重配已有目录，不动数据卷 |
-| `--help` | 完整选项与脚本明确不做的事（DNS、安全组、数据删除等） |
+| `--acme-staging` | 用 Let's Encrypt 的测试环境演练，免得触发签发频率限制 |
+| `--mirror cn` | 走国内源，必须同时提供 `DOCKER_APT_MIRROR` / `DOCKER_REGISTRY_MIRROR` |
+| `--skip-docker-install` | 机器上已有 docker 和 compose v2，跳过装 Docker |
+| `--reconfigure` | 重新配置已有的安装目录，不动数据卷 |
+| `--help` | 完整选项，以及脚本明确不做的事（DNS、安全组、删数据之类） |
 
-环境变量（写在 `sudo` 之后）：`PAGELLA_VERSION` 指定版本；`PAGELLA_INSTALL_DIR` 指定安装目录（默认 `/opt/pagella-docker`）；`PAGELLA_DRY_RUN=1` 只下载、校验、解压并打印，不落位不安装。退出码：`0` 成功；`1` 环境、参数、校验或应用未就绪；`2` 站点已启动但证书或 HTTPS 验证失败（HTTP 可用）；`3` 镜像拉取失败。升级或重配：在安装目录执行 `sudo bash deploy/setup.sh --reconfigure`。数据迁移见 [UPGRADE.md](UPGRADE.md)。
+环境变量写在 `sudo` 后面：`PAGELLA_VERSION` 指定版本；`PAGELLA_INSTALL_DIR` 指定安装目录（默认 `/opt/pagella-docker`）；`PAGELLA_DRY_RUN=1` 只做下载、校验、解压和打印，不落位也不安装。退出码：`0` 成功；`1` 环境、参数、校验没过，或者应用没就绪；`2` 站点起来了，但证书或 HTTPS 验证失败（这时 HTTP 能访问）；`3` 镜像拉取失败。以后想升级或改配置，到安装目录执行 `sudo bash deploy/setup.sh --reconfigure`。数据迁移看 [UPGRADE.md](UPGRADE.md)。
 
-**已有 Docker**：`…get.sh | sudo bash -s -- --skip-docker-install`，跳过装 Docker，其余照常执行。
+**机器上已经有 Docker**：`…get.sh | sudo bash -s -- --skip-docker-install`，跳过装 Docker，其余照常。
 
-**只想先看看：单容器**（无 Nginx、无 HTTPS、无静态直出）：
+**只想先看看效果：单容器**（没有 Nginx，没有 HTTPS，也没有静态页直出）：
 
 ```bash
 docker run -d --name pagella --restart unless-stopped --network host \
@@ -75,9 +79,9 @@ docker run -d --name pagella --restart unless-stopped --network host \
   izyw/pagella:0.6.3
 ```
 
-首次启动自动建库并创建管理员（用户名 `admin`）；打开 <http://127.0.0.1:8787>，后台在 `/admin`。
+第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8787>，后台在 `/admin`。
 
-**手动 Compose**（应用 + `pagella-web`，命令在解压出的发布包目录内执行）：
+**手动用 Compose 部署**（应用 + `pagella-web`，在解压出来的发布包目录里执行）：
 
 ```bash
 curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.6.3/pagella-0.6.3-linux-x86_64.tar.gz
@@ -92,92 +96,92 @@ sed -i 's|^NGINX_CONF=.*|NGINX_CONF=nginx-https.conf.tmpl|' .env
 docker compose --profile nginx up -d web
 ```
 
-其他 `.env` 项：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`；初始化只在首次启动且 `/etc/pagella/config.toml` 不存在时发生。
+`.env` 里还能填这些：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`。初始化只做一次：第一次启动、而且 `/etc/pagella/config.toml` 还不存在的时候。
 
-**裸机安装**（不使用 Docker，自备 Nginx），在解压出的包根目录执行：
+**不用 Docker，直接装在裸机上**（Nginx 自己准备），在解压出来的包根目录执行：
 
 ```bash
 sudo bash install.sh                              # 建 pagella 用户、装到 /opt/pagella、装 systemd 服务
 sudo -u pagella /opt/pagella/bin/pagella install # 交互式生成配置、建库、建管理员
 sudo systemctl enable --now pagella
 curl -fsS http://127.0.0.1:8787/healthz
-sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 否则 /media/ 与静态页 403
+sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这一步 /media/ 和静态页会 403
 ```
 
-先核对 `/etc/nginx/conf.d/pagella.conf`，再 `nginx -t && systemctl reload nginx`。
+装完先看一眼 `/etc/nginx/conf.d/pagella.conf`，确认没问题再 `nginx -t && systemctl reload nginx`。
 
-**卸载**：`sudo bash uninstall.sh`（默认保留 `/var/lib/pagella` 与 `/etc/pagella`，加 `--purge` 一并删除）；Docker 部署在安装目录执行 `docker compose --profile nginx down`（加 `-v` 连数据卷一起删除）。
+**卸载**：`sudo bash uninstall.sh`（默认保留 `/var/lib/pagella` 和 `/etc/pagella`，加 `--purge` 一起删）；Docker 部署就在安装目录执行 `docker compose --profile nginx down`（加 `-v` 连数据卷一起删）。
 
 ### 配置与路径
 
 | 位置 | 内容 |
 | --- | --- |
-| `/etc/pagella/config.toml` | 主配置（`--config` 或 `PAGELLA_CONFIG` 可改路径） |
+| `/etc/pagella/config.toml` | 主配置（`--config` 或 `PAGELLA_CONFIG` 可以改路径） |
 | `/var/lib/pagella/blog.db` | SQLite：正文、评论、用户、选项、全文索引 |
-| `/var/lib/pagella/static/` | 静态页：目录式为 `<路径>/index.html`，文件式为 `<路径>/<名称>.html`，各带 `.br` |
-| `/var/lib/pagella/media/` | 上传图片与缩略图 |
-| `/var/lib/pagella/backup/` | `pagella backup` 输出 |
-| `/opt/pagella/share/` | 主题、后台资源、内置插件（`PAGELLA_SHARE_DIR` 可覆盖） |
+| `/var/lib/pagella/static/` | 静态页：目录式是 `<路径>/index.html`，文件式是 `<路径>/<名称>.html`，各带一份 `.br` |
+| `/var/lib/pagella/media/` | 上传的图片和缩略图 |
+| `/var/lib/pagella/backup/` | `pagella backup` 的输出 |
+| `/opt/pagella/share/` | 主题、后台资源、内置插件（`PAGELLA_SHARE_DIR` 可以覆盖） |
 
-配置项可用 `PAGELLA__<SECTION>__<KEY>` 环境变量覆盖（如 `PAGELLA__SERVER__TRUST_PROXY=true`），优先级为环境变量 > 配置文件 > 默认值；默认只监听 `127.0.0.1:8787`，供反向代理访问。
+不想动配置文件的话，大部分配置项都能用 `PAGELLA__<SECTION>__<KEY>` 这样的环境变量覆盖（比如 `PAGELLA__SERVER__TRUST_PROXY=true`）。三者优先级从高到低是：环境变量、配置文件、默认值。Pagella 默认只监听 `127.0.0.1:8787`，本来就是留给反向代理转发用的。
 
 ### 永久链接
 
-后台「设置」里填写文章链接模板：可用 `{slug}`（别名）、`{id}`、`{year}` / `{month}` / `{day}`（站点时区）、`{category}`（首个分类，无分类取 `uncategorized`）；模板以 `/` 结尾为目录式（如 `/{year}/{month}/{slug}/`），以 `.html` 结尾为文件式（如 `/{category}/{slug}.html`）。单篇可在编辑页填「自定义链接」覆盖模板，页面固定为 `/<别名>/`；地址改动后旧链接自动 301 到新地址。
+在后台「设置」里可以改文章链接的模板，能用的变量有：`{slug}`（文章别名）、`{id}`、`{year}` / `{month}` / `{day}`（按站点时区）、`{category}`（第一个分类，没有分类就用 `uncategorized`）。模板以 `/` 结尾是目录式，比如 `/{year}/{month}/{slug}/`；以 `.html` 结尾是文件式，比如 `/{category}/{slug}.html`。某篇文章想用别的链接，在编辑页填「自定义链接」就能盖过模板；独立页面固定是 `/<别名>/`。改了地址之后，旧链接会自动 301 跳到新地址，不用自己配跳转。
 
 ### 命令行
 
 | 命令 | 作用 |
 | --- | --- |
-| `pagella --version` | 版本号及 schema / theme-api / plugin-api 版本 |
+| `pagella --version` | 版本号，以及 schema / theme-api / plugin-api 的版本 |
 | `pagella install` | 生成配置、建库、创建管理员（支持 `--non-interactive`） |
-| `pagella migrate` | 幂等执行数据库迁移，迁移前自动备份 |
+| `pagella migrate` | 执行数据库迁移，可重复跑，迁移前自动备份 |
 | `pagella serve [--bind ADDR]` | 启动 HTTP 服务 |
 | `pagella health` | 请求 `/healthz` 探活 |
-| `pagella backup` | 通过 `VACUUM INTO` 生成一致性备份 |
-| `pagella cache rebuild \| flush` | 重建全部静态页并预热 / 仅清空进程内缓存 |
-| `pagella user add \| passwd \| list` | 管理员维护 |
-| `pagella theme list \| check \| activate` | 主题校验与切换 |
-| `pagella plugin list \| enable \| disable` | 插件启停 |
+| `pagella backup` | 用 `VACUUM INTO` 生成一致性备份 |
+| `pagella cache rebuild \| flush` | 重建全部静态页并预热 / 只清空进程内缓存 |
+| `pagella user add \| passwd \| list` | 维护管理员账号 |
+| `pagella theme list \| check \| activate` | 检查、列出和切换主题 |
+| `pagella plugin list \| enable \| disable` | 插件的查看与启停 |
 | `pagella seed [--posts 1000 --comments 50000]` | 生成压测数据 |
 
 ### 备份、重建与升级
 
-`pagella backup` 用 `VACUUM INTO` 生成 `blog.db` 一致性副本，写入 `/var/lib/pagella/backup/`（一键脚本已写入每日定时任务）。`pagella cache rebuild` 清进程内缓存并重建全部静态页，`cache flush` 只清缓存；修改 `share/` 下的模板或静态资源后执行一次即生效。
+`pagella backup` 用 `VACUUM INTO` 给 `blog.db` 做一份一致的副本，写到 `/var/lib/pagella/backup/`（一键脚本已经把它加进每日定时任务）。`pagella cache rebuild` 会清空进程内缓存，再把所有静态页重新生成一遍；`cache flush` 只清缓存。改了 `share/` 里的模板或静态资源，执行一次 rebuild 就生效。
 
-升级：Docker 部署改镜像标签后执行 `docker compose pull app web && docker compose up -d app web`；裸机部署替换二进制后执行 `pagella migrate`（幂等，迁移前自动备份为 `blog.db.bak`）。回滚步骤与旧卷名迁移见 [UPGRADE.md](UPGRADE.md)，版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+升级：Docker 部署把镜像标签换成新版本，再执行 `docker compose pull app web && docker compose up -d app web`；裸机部署替换二进制后执行 `pagella migrate`（可以重复跑，迁移前会自动备份成 `blog.db.bak`）。回滚步骤和旧卷名的迁移方法见 [UPGRADE.md](UPGRADE.md)，每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 主题与插件
 
-主题是 `share/themes/<名称>/` 下的资源包（`theme.toml` + MiniJinja 模板 + 静态资源），可 zip 上传；`theme.toml` 的 settings 自动生成后台设置页，支持子主题继承。
+主题就是 `share/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
 
-插件是 `share/plugins/<id>/`，以 `plugin.toml` 声明钩子；内置 `read-count`、`comment-notify`、`code-copy` 与应用同进程运行，第三方插件以外部进程运行（每次钩子启动一次子进程，经 stdin/stdout 交换一个 JSON，默认超时 2000ms，连续失败熔断），任意语言可写、无需编译。进程插件没有沙箱，只安装可信来源的插件；WASM 接口（`wit/pagella-plugin.wit`）已定义，尚未接入执行引擎。
+插件放在 `share/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy` 跟 Pagella 在同一个进程里跑；第三方插件是外部进程，钩子每触发一次就起一个子进程，通过 stdin/stdout 交换一个 JSON，默认超时 2000ms，连续失败会被熔断（连续失败就先停掉，不再往下调）。所以用任何语言写都行，不用编译。要注意进程插件没有沙箱，它跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
 
-开发与从 WordPress / Typecho 移植的对照见 [docs/theme-dev.md](docs/theme-dev.md)、[docs/plugin-dev.md](docs/plugin-dev.md)；最小示例在 `examples/theme-mini`、`examples/plugin-demo`。
+写主题、写插件，或者想从 WordPress / Typecho 搬过来，可以看 [docs/theme-dev.md](docs/theme-dev.md) 和 [docs/plugin-dev.md](docs/plugin-dev.md)，里面有对照说明；最小的例子在 `examples/theme-mini` 和 `examples/plugin-demo`。
 
 ### 构建与测试
 
-Rust 2021 工作区，7 个 crate：`core`、`render`、`theme`、`plugin`、`plugin-sdk`、`web`、`cli`。在仓库根目录：
+项目是 Rust 2021 的工作区，一共 7 个 crate：`core`、`render`、`theme`、`plugin`、`plugin-sdk`、`web`、`cli`。在仓库根目录：
 
 ```bash
-cargo build --release --bin pagella   # 产物 target/release/pagella
-cargo test --workspace                # 单元测试
-bash scripts/e2e.sh                   # 端到端冒烟：起真实进程 + curl 断言
+cargo build --release --bin pagella   # 编译出来的程序在 target/release/pagella
+cargo test --workspace                # 跑单元测试
+bash scripts/e2e.sh                   # 端到端冒烟：起一个真实进程，用 curl 一项项验证
 ```
 
-`e2e.sh` 需先构建二进制，也可用 `PAGELLA_BIN` 指定路径、`PAGELLA_E2E_PORT` 指定端口（默认 18787）；加 `--docker` 或 `--oneclick` 追加对应冒烟分支。
+跑 `e2e.sh` 之前要先编译好二进制；也可以用 `PAGELLA_BIN` 指定程序路径、`PAGELLA_E2E_PORT` 指定端口（默认 18787）。加上 `--docker` 或 `--oneclick`，会多跑对应的部署冒烟测试。
 
 ### 限制
 
-- 单机单站个人博客，不做多站点、多租户、对象存储与主题 / 插件市场。
-- 媒体用纯 Rust 的 `image` 库，暂不支持 AVIF；进程插件无沙箱，WASM 尚未接入。
-- `simple`（Caddy）档没有静态页守卫与三限流区，生产环境建议用默认 Nginx 档。
-- 静态页里的评论数由后台防抖重建，评论变动后最多滞后约 5 秒。
-- 发布档启用 `panic = "abort"`，进程异常即退出，由 systemd 或容器重启策略拉起。
-- 数据库文件不加密，静态数据保护依赖磁盘或卷加密。
+- 定位就是给个人用的单机单站博客，不做多站点、多租户，不接对象存储，也没有主题和插件市场。
+- 图片处理用的是纯 Rust 的 `image` 库，暂时不支持 AVIF。进程插件没有沙箱，WASM 也还没接上。
+- `simple`（Caddy）档没有静态页守卫，也没有三处限流区，正式上线建议用默认的 Nginx 档。
+- 静态页里的评论数是后台等 5 秒再重建的，刚发完评论，页面上的数字最多晚 5 秒左右才变。
+- 发布版编译时开了 `panic = "abort"`，程序一出异常就退出，靠 systemd 或容器的重启策略拉起来。
+- 数据库文件本身没加密，要保护数据得靠磁盘或数据卷加密。
 
 ## 版权与致谢
 
-Copyright (c) 2026 Zime。本项目以 GNU General Public License v3.0（GPL-3.0-only，全文见 `LICENSE`）发布：可自由使用、研究、修改与分发（含商业用途）；对外分发本软件或其修改版须以相同许可开源、提供对应源代码并保留版权与许可声明；按「现状」提供，不附带任何明示或默示的担保。
+Copyright (c) 2026 Zime。本项目采用 GNU General Public License v3.0（GPL-3.0-only，全文见 `LICENSE`）：你可以自由使用、研究、修改和分发（包括商用）；如果对外分发本软件或修改版，需要以同样的许可开源、提供对应源代码，并保留版权和许可声明；软件按「现状」提供，不带任何明示或默示的担保。
 
-主要依赖：Rust、Tokio、Axum、Tower、sqlx、SQLite（FTS5）、pulldown-cmark、syntect、ammonia、MiniJinja、moka、brotli、RustCrypto、image、zip、clap、serde、tracing、mimalloc，以及 Nginx、ngx_brotli、Caddy、Docker、Debian、Let's Encrypt 与 Certbot。默认主题「纸墨」自托管的两支字体 Fraunces 与 JetBrains Mono 以 SIL Open Font License 1.1 授权。完整依赖见 `Cargo.lock`。
+用到的开源项目：Rust、Tokio、Axum、Tower、sqlx、SQLite（FTS5）、pulldown-cmark、syntect、ammonia、MiniJinja、moka、brotli、RustCrypto、image、zip、clap、serde、tracing、mimalloc，以及 Nginx、ngx_brotli、Caddy、Docker、Debian、Let's Encrypt 和 Certbot。默认主题「纸墨」自带的两款字体 Fraunces 和 JetBrains Mono 使用 SIL Open Font License 1.1 授权。完整依赖列表见 `Cargo.lock`。
