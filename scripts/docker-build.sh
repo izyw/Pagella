@@ -3,10 +3,10 @@
 #
 # 用法：bash scripts/docker-build.sh [--no-push]
 #
-# 作用：读取 Cargo.toml 的版本号，用仓库的 Dockerfile / Dockerfile.web 构建
-#       pagella:<ver> 与 pagella-web:<ver> 两个镜像，构建后断言
-#       （app 镜像 pagella --version 含版本号、两个镜像的 version 标签、web 镜像 nginx -t），
-#       再打 tag 并推送到 Docker Hub：<owner>/pagella:<ver>、<owner>/pagella-web:<ver>。
+# 作用：读取 Cargo.toml 的版本号，用仓库的 Dockerfile 构建单镜像 pagella:<ver>
+#       （Pagella 应用 + Nginx 反代合一），构建后断言
+#       （pagella --version 含版本号、镜像内 nginx -t 通过、version 标签），
+#       再打 tag 并推送到 Docker Hub：<owner>/pagella:<ver>。
 #       owner 默认 izyw，可用 PAGELLA_DOCKER_OWNER 覆盖；--no-push 或 PAGELLA_DOCKER_PUSH=0 只建不推。
 # 由 scripts/pack.sh（二进制包模式，默认开启）与 scripts/release.sh --docker 调用；
 # 出包流程里默认重建并推送，避免「出了包、镜像还是旧版 / 远端没更新」。
@@ -85,53 +85,43 @@ fi
 mkdir -p "$CTX/certbot/conf" "$CTX/certbot/www"
 log "构建上下文：$CTX（$(find "$CTX" -type f | wc -l | tr -d ' ') 个文件）"
 
-log "构建 pagella:$VERSION"
+log "构建 pagella:$VERSION（应用 + Nginx 反代单镜像）"
 docker build \
   --build-arg "APP_VERSION=$VERSION" \
   --build-arg "GIT_SHA=$GIT_SHA" \
   ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
   -f Dockerfile -t "pagella:$VERSION" "$CTX"
 
-log "构建 pagella-web:$VERSION"
-docker build \
-  --build-arg "APP_VERSION=$VERSION" \
-  --build-arg "GIT_SHA=$GIT_SHA" \
-  ${PROXY_ARGS[@]+"${PROXY_ARGS[@]}"} \
-  -f Dockerfile.web -t "pagella-web:$VERSION" "$CTX"
-
 # 构建后断言
 log "断言镜像"
 APP_OUT="$(docker run --rm --entrypoint pagella "pagella:$VERSION" --version 2>&1 | tr -d '\r' || true)"
 case "$APP_OUT" in
-  *"$VERSION"*) log "  app --version：$APP_OUT" ;;
-  *) die "app 镜像 --version 断言失败：期望含 $VERSION，实际：$APP_OUT" ;;
+  *"$VERSION"*) log "  pagella --version：$APP_OUT" ;;
+  *) die "镜像 --version 断言失败：期望含 $VERSION，实际：$APP_OUT" ;;
 esac
-docker run --rm --entrypoint nginx "pagella-web:$VERSION" -t >/dev/null 2>&1 || die "web 镜像 nginx -t 失败"
-log "  web nginx -t 通过"
-for img in "pagella:$VERSION" "pagella-web:$VERSION"; do
-  LBL="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "$img" 2>/dev/null || true)"
-  [ "$LBL" = "$VERSION" ] || die "$img 的版本标签错误：期望 $VERSION，实际 ${LBL:-<空>}"
-  log "  $img 版本标签：$LBL"
-done
+# 镜像内置主配置 + 已渲染的默认模板（构建期断言留下的临时产物已删除，这里手工渲染 HTTP 模板再测）
+docker run --rm --entrypoint sh "pagella:$VERSION" -c \
+  'DOMAIN=example.com envsubst "\${DOMAIN}" < /etc/nginx/templates/nginx.conf.tmpl > /etc/nginx/conf.d/default.conf && nginx -t && rm -f /etc/nginx/conf.d/default.conf' >/dev/null 2>&1 \
+  || die "镜像内 nginx -t 失败（主配置或模板无法加载）"
+log "  nginx -t 通过"
+LBL="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "pagella:$VERSION" 2>/dev/null || true)"
+[ "$LBL" = "$VERSION" ] || die "pagella:$VERSION 的版本标签错误：期望 $VERSION，实际 ${LBL:-<空>}"
+log "  pagella:$VERSION 版本标签：$LBL"
 
 # 推送：打 tag 到 Docker Hub 并 push（默认开启；--no-push / PAGELLA_DOCKER_PUSH=0 跳过）
 if [ "$DO_PUSH" = "1" ]; then
-  for name in pagella pagella-web; do
-    log "打 tag：$OWNER/$name:$VERSION"
-    docker tag "$name:$VERSION" "$OWNER/$name:$VERSION"
-  done
-  for name in pagella pagella-web; do
-    REMOTE="$OWNER/$name:$VERSION"
-    log "推送 $REMOTE"
-    PUSH_OUT="$(docker push "$REMOTE" 2>&1)" || {
-      printf '%s\n' "$PUSH_OUT" | tail -n 20 >&2
-      die "推送失败：$REMOTE（请先 docker login -u $OWNER；只建不推可加 --no-push）"
-    }
-    printf '%s\n' "$PUSH_OUT" | grep -E 'digest:|Pushed|Mounted' | tail -n 3 | while IFS= read -r line; do log "  $line"; done
-  done
+  log "打 tag：$OWNER/pagella:$VERSION"
+  docker tag "pagella:$VERSION" "$OWNER/pagella:$VERSION"
+  REMOTE="$OWNER/pagella:$VERSION"
+  log "推送 $REMOTE"
+  PUSH_OUT="$(docker push "$REMOTE" 2>&1)" || {
+    printf '%s\n' "$PUSH_OUT" | tail -n 20 >&2
+    die "推送失败：$REMOTE（请先 docker login -u $OWNER；只建不推可加 --no-push）"
+  }
+  printf '%s\n' "$PUSH_OUT" | grep -E 'digest:|Pushed|Mounted' | tail -n 3 | while IFS= read -r line; do log "  $line"; done
 else
   log "已跳过推送（--no-push / PAGELLA_DOCKER_PUSH=0）：仅本地镜像，未推送到 $OWNER"
 fi
 
 log "完成："
-docker images --format '{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}' | grep -E "^(pagella(-web)?|$OWNER/pagella(-web)?):$VERSION " || true
+docker images --format '{{.Repository}}:{{.Tag}} {{.ID}} {{.Size}}' | grep -E "^(pagella|$OWNER/pagella):$VERSION " || true

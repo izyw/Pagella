@@ -336,7 +336,7 @@ if [ "$MODE_ONECLICK" = "1" ]; then
   if ! command -v docker >/dev/null 2>&1; then
     echo "  SKIP 未安装 docker，跳过 --oneclick 分支（退出码 77）"; exit 77
   fi
-  PAGELLA_TEST=1 bash "$ROOT/deploy/setup.sh" --yes --domain localhost --http-only --skip-docker-install --profile simple > "$TMP/oneclick.log" 2>&1 \
+  PAGELLA_TEST=1 bash "$ROOT/deploy/setup.sh" --yes --domain localhost --http-only --skip-docker-install > "$TMP/oneclick.log" 2>&1 \
     && ok "setup.sh --yes 冒烟通过" || bad "setup.sh --yes 冒烟失败：$(tail -5 "$TMP/oneclick.log" | tr '\n' ' ')"
 fi
 

@@ -1,17 +1,40 @@
 #!/bin/sh
-# Pagella 容器入口脚本（0.6.6，规格见设计方案 v11 第 23.5.2 节）
+# Pagella 容器入口脚本（单镜像：Pagella 应用 + Nginx 反代）
+#
+# 容器以 root 启动（nginx master 需要绑 80/443）；Pagella 子进程一律降权到 uid 1000（pagella）运行。
 # 顺序固定、整体幂等：
-#   0) 非 serve 子命令（如 docker compose run --rm app pagella backup）直接透传；
-#   1) /etc/pagella/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install，否则提示并 exit 1；
-#   2) pagella migrate（幂等；schema 低于代码则升级，高于代码 exit 1 并打印降级提示）；
-#   3) exec pagella serve "$@"（让 pagella 接管进程，SIGTERM 直达，stop_grace_period 15s）。
+#   0) 非 serve 子命令（如 docker compose run --rm app pagella backup）降权后直接透传；
+#   1) 按 NGINX_CONF 选模板（nginx.conf.tmpl / nginx-https.conf.tmpl），envsubst 只替换 ${DOMAIN}，
+#      渲染到 /etc/nginx/conf.d/default.conf；nginx -t 预检，失败即退出并打印原因；
+#   2) /etc/pagella/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install（pagella 用户执行），否则提示并 exit 1；
+#   3) pagella migrate（幂等；schema 低于代码则升级，高于代码 exit 1 并打印降级提示）；
+#   4) 后台启动 pagella serve（uid 1000），等健康检查通过后启动 nginx（root master，daemon off）；
+#   5) 任一进程退出即整体退出；SIGTERM/SIGINT 优雅停止两者（nginx QUIT → pagella TERM）。
 set -eu
 
 BIN="${PAGELLA_BIN:-pagella}"
 CONFIG_PATH="${PAGELLA_CONFIG:-/etc/pagella/config.toml}"
 SHARE_DIR="${PAGELLA_SHARE_DIR:-/opt/pagella/share}"
+NGINX_CONF="${NGINX_CONF:-nginx.conf.tmpl}"
+NGINX_TMPL_DIR="${NGINX_TMPL_DIR:-/etc/nginx/templates}"
+DOMAIN="${DOMAIN:-localhost}"
+PAGELLA_UID="${PAGELLA_UID:-1000}"
+PAGELLA_GID="${PAGELLA_GID:-1000}"
 
-# 0) 透传非 serve 子命令（不触发初始化/迁移，便于手动 `docker compose run --rm app install`；
+export PAGELLA_CONFIG="$CONFIG_PATH"
+export PAGELLA_SHARE_DIR="$SHARE_DIR"
+export DOMAIN
+
+# 以 pagella 用户跑一条命令（已是非 root 时直接执行，便于本地调试）
+as_pagella() {
+    if [ "$(id -u)" = "0" ] && [ "$PAGELLA_UID" != "0" ]; then
+        setpriv --reuid="$PAGELLA_UID" --regid="$PAGELLA_GID" --clear-groups "$@"
+    else
+        "$@"
+    fi
+}
+
+# 0) 透传非 serve 子命令（不触发初始化/迁移/nginx；便于手动 `docker compose run --rm app install`；
 #    也兼容 `docker compose run --rm app pagella backup` 这种把二进制名写进命令的写法）
 if [ "$#" -gt 0 ]; then
     first="$1"
@@ -19,17 +42,39 @@ if [ "$#" -gt 0 ]; then
     case "${1:-}" in
         serve) shift ;;
         *)
-            export PAGELLA_CONFIG="$CONFIG_PATH"
-            export PAGELLA_SHARE_DIR="$SHARE_DIR"
-            exec "$BIN" "$@"
+            as_pagella "$BIN" "$@"
+            exit $?
             ;;
     esac
 fi
 
-export PAGELLA_CONFIG="$CONFIG_PATH"
-export PAGELLA_SHARE_DIR="$SHARE_DIR"
+# 1) 渲染 nginx server 配置并预检
+case "$DOMAIN" in
+    *[!a-zA-Z0-9.-]*|"")
+        echo "[pagella] DOMAIN 不合法或为空：${DOMAIN}" >&2
+        exit 1
+        ;;
+esac
 
-# 1) 首次启动初始化
+TMPL="${NGINX_TMPL_DIR}/${NGINX_CONF}"
+if [ ! -f "$TMPL" ]; then
+    echo "[pagella] 找不到 nginx 模板：${TMPL}（NGINX_CONF 可选 nginx.conf.tmpl / nginx-https.conf.tmpl）" >&2
+    exit 1
+fi
+# 仅替换 ${DOMAIN}，$host / $scheme 等 nginx 变量原样保留（等价原官方入口的 NGINX_ENVSUBST_FILTER）
+envsubst '${DOMAIN}' < "$TMPL" > /etc/nginx/conf.d/default.conf
+
+# tmpfs 挂载的 /var/cache/nginx 属主为 root，nginx worker（nginx 用户）需要读写权限
+mkdir -p /var/cache/nginx/client_temp /var/cache/nginx/proxy_temp /var/cache/nginx/fastcgi_temp \
+         /var/cache/nginx/uwsgi_temp /var/cache/nginx/scgi_temp
+chown -R nginx:nginx /var/cache/nginx 2>/dev/null || true
+
+if ! nginx -t; then
+    echo "[pagella] nginx 配置预检失败（若使用 HTTPS 模板，请确认证书已签发到 /etc/letsencrypt/live/${DOMAIN}/）" >&2
+    exit 1
+fi
+
+# 2) 首次启动初始化
 if [ ! -f "$CONFIG_PATH" ]; then
     if [ "${PAGELLA_INIT:-0}" = "1" ]; then
         PUBLIC="${PAGELLA__SERVER__PUBLIC_URL:-${PUBLIC_URL:-}}"
@@ -44,7 +89,7 @@ if [ ! -f "$CONFIG_PATH" ]; then
             exit 1
         fi
         echo "[pagella] 首次启动：执行非交互初始化 ……"
-        "$BIN" install \
+        as_pagella "$BIN" install \
             --site-name "$SITE_NAME" \
             --site-url "$PUBLIC" \
             --admin-user "$ADMIN_USER" \
@@ -59,8 +104,67 @@ if [ ! -f "$CONFIG_PATH" ]; then
     fi
 fi
 
-# 2) 幂等迁移
-"$BIN" migrate
+# 3) 幂等迁移
+as_pagella "$BIN" migrate
 
-# 3) 接管进程
-exec "$BIN" serve "$@"
+# 4) 启动两个进程：pagella（uid 1000）与 nginx（root master，worker 为 nginx 用户）
+PAGELLA_PID=""
+NGINX_PID=""
+
+cleanup() {
+    trap - TERM INT QUIT
+    if [ -n "$NGINX_PID" ]; then
+        kill -QUIT "$NGINX_PID" 2>/dev/null || true
+    fi
+    if [ -n "$PAGELLA_PID" ]; then
+        kill -TERM "$PAGELLA_PID" 2>/dev/null || true
+    fi
+    [ -n "$PAGELLA_PID" ] && wait "$PAGELLA_PID" 2>/dev/null || true
+    [ -n "$NGINX_PID" ] && wait "$NGINX_PID" 2>/dev/null || true
+    exit 0
+}
+trap cleanup TERM INT QUIT
+
+# 注意：后台启动不要走 as_pagella 函数——那样 $! 只是子 shell 的 PID，信号到不了真正的 pagella 进程
+if [ "$(id -u)" = "0" ] && [ "$PAGELLA_UID" != "0" ]; then
+    setpriv --reuid="$PAGELLA_UID" --regid="$PAGELLA_GID" --clear-groups "$BIN" serve "$@" &
+else
+    "$BIN" serve "$@" &
+fi
+PAGELLA_PID=$!
+
+# 等应用就绪（最多约 30s）再放 nginx 流量，避免启动瞬间大量 502
+READY=0
+i=0
+while [ "$i" -lt 60 ]; do
+    if ! kill -0 "$PAGELLA_PID" 2>/dev/null; then
+        echo "[pagella] 主程序启动失败并已退出，停止容器" >&2
+        wait "$PAGELLA_PID" || true
+        exit 1
+    fi
+    if as_pagella "$BIN" health >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.5
+done
+if [ "$READY" -ne 1 ]; then
+    echo "[pagella] 主程序在 30s 内未通过健康检查，停止容器" >&2
+    cleanup
+fi
+
+nginx -g 'daemon off;' &
+NGINX_PID=$!
+
+while :; do
+    if ! kill -0 "$PAGELLA_PID" 2>/dev/null; then
+        echo "[pagella] 主程序已退出，停止容器" >&2
+        cleanup
+    fi
+    if ! kill -0 "$NGINX_PID" 2>/dev/null; then
+        echo "[pagella] nginx 已退出，停止容器" >&2
+        cleanup
+    fi
+    sleep 1
+done

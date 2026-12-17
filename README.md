@@ -2,13 +2,13 @@
 
 Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写文章、发文章，别人打开就是一个完整的博客站点。
 
-它只有三样东西：一个 Rust 写的程序 `pagella`，前台、后台和命令行都在这一个文件里；一个 SQLite 数据库 `blog.db`，文章、评论、用户都存在里面；一个 `share/` 目录，放着默认主题、后台资源和内置插件。主题和插件都能自己写。平时用 Docker 部署，就是两个镜像：一个跑 Pagella，一个跑 Nginx。
+它只有三样东西：一个 Rust 写的程序 `pagella`，前台、后台和命令行都在这一个文件里；一个 SQLite 数据库 `blog.db`，文章、评论、用户都存在里面；一个 `share/` 目录，放着默认主题、后台资源和内置插件。主题和插件都能自己写。用 Docker 部署时只有一个镜像 `izyw/pagella`：里面同时带着博客程序和 Nginx 反代（HTTPS、Brotli 压缩、静态页直出），一条命令就能起完整站点。
 
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.6.6`（应用） · `izyw/pagella-web:0.6.6`（Nginx 1.28 + ngx_brotli） |
-| 版本 | `0.6.6`（数据库 schema 3 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.6.7`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.6.7`（数据库 schema 3 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -47,7 +47,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 ```
 
-脚本会依次：查最新的 Release → 下载并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 问站点域名、ACME 证书邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉两个镜像 → 启动 Pagella 并等健康检查通过 → 启动 Nginx 并申请 Let's Encrypt 证书 → 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。中途某一步失败了可以重跑，已经生成的东西不会丢。
+脚本会依次：查最新的 Release → 下载并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 问站点域名、ACME 证书邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS → 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。中途某一步失败了可以重跑，已经生成的东西不会丢。
 
 想提前填好，或者完全无人值守，就在 `--` 后面加上选项：
 
@@ -56,7 +56,6 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 | `--domain` / `--email` | 域名与 ACME 证书邮箱 |
 | `--yes` | 非交互，没指定的项用默认值 |
 | `--site-name` / `--admin-user` / `--admin-pass` / `--timezone` | 站点名、管理员账号密码、时区 |
-| `--profile nginx` / `--profile simple` | Nginx 极致档（默认）/ Caddy 降级档（自动 HTTPS） |
 | `--http-only` | 只部署 HTTP，之后再补证书 |
 | `--acme-staging` | 用 Let's Encrypt 的测试环境演练，免得触发签发频率限制 |
 | `--mirror cn` | 走国内源，必须同时提供 `DOCKER_APT_MIRROR` / `DOCKER_REGISTRY_MIRROR` |
@@ -68,32 +67,33 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 
 **机器上已经有 Docker**：`…get.sh | sudo bash -s -- --skip-docker-install`，跳过装 Docker，其余照常。
 
-**只想先看看效果：单容器**（没有 Nginx，没有 HTTPS，也没有静态页直出）：
+**只想先看看效果：一个容器**（应用和 Nginx 都在里面，映射到 8080，不占 80 端口也不申请证书）：
 
 ```bash
-docker run -d --name pagella --restart unless-stopped --network host \
+docker run -d --name pagella --restart unless-stopped \
+  -p 8080:80 \
   -v pagella_data:/var/lib/pagella -v pagella_config:/etc/pagella \
   -e PAGELLA_INIT=1 \
-  -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8787 \
+  -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.6.6
+  izyw/pagella:0.6.7
 ```
 
-第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8787>，后台在 `/admin`。
+第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
 
-**手动用 Compose 部署**（应用 + `pagella-web`，在解压出来的发布包目录里执行）：
+**手动用 Compose 部署**（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.6.6/pagella-0.6.6-linux-x86_64.tar.gz
-tar xzf pagella-0.6.6-linux-x86_64.tar.gz && cd pagella-0.6.6-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.6.7/pagella-0.6.7-linux-x86_64.tar.gz
+tar xzf pagella-0.6.7-linux-x86_64.tar.gz && cd pagella-0.6.7-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
-docker compose --profile nginx up -d        # 起 app 与 web，Nginx 先以 HTTP 在 80 端口服务
+docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
 docker compose exec -T app pagella health   # 期望 {"status":"ok",...}
 # 需要 HTTPS（域名已解析到本机、80 端口可公网访问）：
 docker compose --profile certbot run --rm certbot
 sed -i 's|^NGINX_CONF=.*|NGINX_CONF=nginx-https.conf.tmpl|' .env
-docker compose --profile nginx up -d web
+docker compose up -d app
 ```
 
 `.env` 里还能填这些：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`。初始化只做一次：第一次启动、而且 `/etc/pagella/config.toml` 还不存在的时候。
@@ -110,7 +110,7 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 
 装完先看一眼 `/etc/nginx/conf.d/pagella.conf`，确认没问题再 `nginx -t && systemctl reload nginx`。
 
-**卸载**：`sudo bash uninstall.sh`（默认保留 `/var/lib/pagella` 和 `/etc/pagella`，加 `--purge` 一起删）；Docker 部署就在安装目录执行 `docker compose --profile nginx down`（加 `-v` 连数据卷一起删）。
+**卸载**：`sudo bash uninstall.sh`（默认保留 `/var/lib/pagella` 和 `/etc/pagella`，加 `--purge` 一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
 
 ### 配置与路径
 
@@ -149,7 +149,7 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 
 `pagella backup` 用 `VACUUM INTO` 给 `blog.db` 做一份一致的副本，写到 `/var/lib/pagella/backup/`（一键脚本已经把它加进每日定时任务）。`pagella cache rebuild` 会清空进程内缓存，再把所有静态页重新生成一遍；`cache flush` 只清缓存。改了 `share/` 里的模板或静态资源，执行一次 rebuild 就生效。
 
-升级：Docker 部署把镜像标签换成新版本，再执行 `docker compose pull app web && docker compose up -d app web`；裸机部署替换二进制后执行 `pagella migrate`（可以重复跑，迁移前会自动备份成 `blog.db.bak`）。回滚步骤和旧卷名的迁移方法见 [UPGRADE.md](UPGRADE.md)，每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
+升级：Docker 部署把镜像标签换成新版本，再执行 `docker compose pull app && docker compose up -d app`；裸机部署替换二进制后执行 `pagella migrate`（可以重复跑，迁移前会自动备份成 `blog.db.bak`）。回滚步骤和旧卷名的迁移方法见 [UPGRADE.md](UPGRADE.md)，每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 主题与插件
 
@@ -175,7 +175,6 @@ bash scripts/e2e.sh                   # 端到端冒烟：起一个真实进程�
 
 - 定位就是给个人用的单机单站博客，不做多站点、多租户，不接对象存储，也没有主题和插件市场。
 - 图片处理用的是纯 Rust 的 `image` 库，暂时不支持 AVIF。进程插件没有沙箱，WASM 也还没接上。
-- `simple`（Caddy）档没有静态页守卫，也没有三处限流区，正式上线建议用默认的 Nginx 档。
 - 静态页里的评论数是后台等 5 秒再重建的，刚发完评论，页面上的数字最多晚 5 秒左右才变。
 - 发布版编译时开了 `panic = "abort"`，程序一出异常就退出，靠 systemd 或容器的重启策略拉起来。
 - 数据库文件本身没加密，要保护数据得靠磁盘或数据卷加密。
@@ -184,4 +183,4 @@ bash scripts/e2e.sh                   # 端到端冒烟：起一个真实进程�
 
 Copyright (c) 2026 Zime。本项目采用 GNU General Public License v3.0（GPL-3.0-only，全文见 `LICENSE`）：你可以自由使用、研究、修改和分发（包括商用）；如果对外分发本软件或修改版，需要以同样的许可开源、提供对应源代码，并保留版权和许可声明；软件按「现状」提供，不带任何明示或默示的担保。
 
-用到的开源项目：Rust、Tokio、Axum、Tower、sqlx、SQLite（FTS5）、pulldown-cmark、syntect、ammonia、MiniJinja、moka、brotli、RustCrypto、image、zip、clap、serde、tracing、mimalloc，以及 Nginx、ngx_brotli、Caddy、Docker、Debian、Let's Encrypt 和 Certbot。默认主题「纸墨」自带的两款字体 Fraunces 和 JetBrains Mono 使用 SIL Open Font License 1.1 授权。完整依赖列表见 `Cargo.lock`。
+用到的开源项目：Rust、Tokio、Axum、Tower、sqlx、SQLite（FTS5）、pulldown-cmark、syntect、ammonia、MiniJinja、moka、brotli、RustCrypto、image、zip、clap、serde、tracing、mimalloc，以及 Nginx、ngx_brotli、Docker、Debian、Let's Encrypt 和 Certbot。默认主题「纸墨」自带的两款字体 Fraunces 和 JetBrains Mono 使用 SIL Open Font License 1.1 授权。完整依赖列表见 `Cargo.lock`。

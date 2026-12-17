@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Pagella 发布打包脚本（0.6.6，规格见设计方案 v11 第 23.1 节）
+# Pagella 发布打包脚本（0.6.7，规格见设计方案 v11 第 23.1 节）
 #
 # 用法：
 #   bash scripts/pack.sh              组装二进制发布包 pagella-<ver>-linux-x86_64.tar.gz，
-#                                     并重建 Docker 镜像 pagella:<ver> / pagella-web:<ver>，
-#                                     再打 tag 推送到 Docker Hub izyw/pagella:<ver>、izyw/pagella-web:<ver>
+#                                     并重建单镜像 pagella:<ver>（应用 + Nginx 反代合一），
+#                                     再打 tag 推送到 Docker Hub izyw/pagella:<ver>
 #                                     （scripts/docker-build.sh；owner 可用 PAGELLA_DOCKER_OWNER 覆盖）
 #   bash scripts/pack.sh --no-docker  只打二进制包，跳过镜像重建与推送（无 Docker 环境）
 #   bash scripts/pack.sh --no-push    重建镜像但不推送（只更新本地镜像）
@@ -18,8 +18,8 @@
 #   - 包结构（二进制包）：
 #       bin/pagella  share/{themes,admin-assets,plugins,weak-passwords.txt}（含 .br）
 #       etc/{config.example.toml,pagella.service,nginx.conf.example}
-#       Dockerfile  Dockerfile.web  docker-compose.yml
-#       deploy/{setup.sh,docker-entrypoint.sh,nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,Caddyfile,.env.example}
+#       Dockerfile  docker-compose.yml
+#       deploy/{setup.sh,docker-entrypoint.sh,nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,.env.example}
 #       migrations/  scripts/  tests/  wit/
 #       install.sh  uninstall.sh  README.md  CHANGELOG.md  UPGRADE.md  LICENSE  SHA256SUMS
 #   - 输出到 dist/，并在 dist/SHA256SUMS 里追加该压缩包的 sha256。
@@ -63,7 +63,7 @@ if [ "$MODE" = "source" ]; then
     STAGE="$(mktemp -d)"
     OUT="$STAGE/$NAME"
     mkdir -p "$OUT"
-    cp Cargo.toml Cargo.lock Dockerfile Dockerfile.web docker-compose.yml \
+    cp Cargo.toml Cargo.lock Dockerfile docker-compose.yml \
        install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$OUT/"
     for d in crates migrations share wit etc deploy scripts tests examples docs; do
         [ -d "$d" ] && cp -R "$d" "$OUT/"
@@ -139,7 +139,7 @@ cp "$BIN" "$PKG/bin/pagella"
 for d in share etc deploy migrations scripts tests wit; do
     [ -d "$d" ] && cp -R "$d" "$PKG/"
 done
-cp Dockerfile Dockerfile.web docker-compose.yml install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$PKG/"
+cp Dockerfile docker-compose.yml install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$PKG/"
 [ -f LICENSES.txt ] && cp LICENSES.txt "$PKG/" || true
 
 chmod 0755 "$PKG/bin/pagella" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/deploy/setup.sh" "$PKG/deploy/docker-entrypoint.sh"

@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Pagella 一键部署脚本（版本 0.6.6，规格见设计方案 v11 第 23.7 / 23.8 节）
+# Pagella 一键部署脚本（版本 0.6.7，规格见设计方案 v11 第 23.7 / 23.8 节）
 #
-# 在全新 Ubuntu 24.04（Debian 12 次要支持）上把「装 Docker → 生成配置 → 取镜像 → 起应用 →
-# 起反代与证书 → 安全加固 → cron → 收尾」压成一条命令。
+# 在全新 Ubuntu 24.04（Debian 12 次要支持）上把「装 Docker → 生成配置 → 取镜像（单镜像：应用 + Nginx 反代合一）→
+# 起应用与反代 → 证书与 HTTPS → 安全加固 → cron → 收尾」压成一条命令。
 #
 # 退出码：0 成功；1 环境/参数/应用未起来；2 站点已起但证书或 HTTPS 验证失败（HTTP 仍可用）；
 #         3 镜像拉取（且本地构建）失败。任何失败都不删除已生成的 .env、卷与数据，重跑可续做。
 
 set -euo pipefail
 
-VERSION="0.6.6"
+VERSION="0.6.7"
 PROG="$(basename "$0")"
 
 # ---------------------------------------------------------------------------
@@ -23,7 +23,6 @@ ADMIN_USER="admin"
 ADMIN_PASS=""
 ADMIN_PASS_GENERATED=0
 TZ_NAME="Asia/Shanghai"
-PROFILE="nginx"
 HTTP_ONLY=0
 ACME_STAGING=0
 MIRROR=""
@@ -55,7 +54,6 @@ Pagella ${VERSION} 一键部署脚本
   --admin-user <name>    管理员用户名（默认 admin）
   --admin-pass <pass>    管理员密码（缺省自动生成 24 位；<12 位或弱密码拒绝）
   --timezone <iana>      站点时区（默认 Asia/Shanghai）
-  --profile nginx|simple 反代档（默认 nginx：极致；simple：Caddy 自动 HTTPS）
   --http-only            只起 HTTP、不申请证书（内网/无域名/先验证）
   --acme-staging         用 Let's Encrypt staging 试跑证书流程
   --mirror cn            安装 Docker / 拉镜像走国内镜像（需同时提供环境变量
@@ -89,7 +87,6 @@ while [ "$#" -gt 0 ]; do
         --admin-user) ADMIN_USER="${2:-}"; shift ;;
         --admin-pass) ADMIN_PASS="${2:-}"; shift ;;
         --timezone) TZ_NAME="${2:-}"; shift ;;
-        --profile) PROFILE="${2:-}"; shift ;;
         --http-only) HTTP_ONLY=1 ;;
         --acme-staging) ACME_STAGING=1 ;;
         --mirror) MIRROR="${2:-}"; shift ;;
@@ -106,17 +103,12 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-case "$PROFILE" in
-    nginx|simple) ;;
-    *) err "--profile 只能是 nginx 或 simple"; exit 1 ;;
-esac
-
 if [ "$ASSUME_YES" -eq 1 ]; then
     if [ -z "$DOMAIN" ]; then
         err "非交互模式（--yes）必须提供 --domain"
         exit 1
     fi
-    if [ "$HTTP_ONLY" -eq 0 ] && [ "$PROFILE" = "nginx" ] && [ -z "$EMAIL" ] && [ "$RECONFIGURE" -eq 0 ]; then
+    if [ "$HTTP_ONLY" -eq 0 ] && [ -z "$EMAIL" ] && [ "$RECONFIGURE" -eq 0 ]; then
         err "非交互模式（--yes）申请证书时必须提供 --email"
         exit 1
     fi
@@ -137,7 +129,7 @@ ask() {
 if [ "$ASSUME_YES" -eq 0 ]; then
     [ -z "$DOMAIN" ] && DOMAIN="$(ask '站点域名（如 blog.example.com）')"
     if [ -z "$EMAIL" ]; then
-        if [ "$HTTP_ONLY" -eq 0 ] && [ "$PROFILE" = "nginx" ]; then
+        if [ "$HTTP_ONLY" -eq 0 ]; then
             EMAIL="$(ask 'ACME 证书邮箱')"
         else
             EMAIL="$(ask '管理员邮箱（同时作为 ACME 邮箱，可留空）' "admin@${DOMAIN:-example.com}")"
@@ -155,7 +147,7 @@ if [ -z "$DOMAIN" ]; then
     err "缺少站点域名（--domain）"
     exit 1
 fi
-if [ "$HTTP_ONLY" -eq 0 ] && [ "$PROFILE" = "nginx" ] && [ -z "$EMAIL" ]; then
+if [ "$HTTP_ONLY" -eq 0 ] && [ -z "$EMAIL" ]; then
     err "申请证书需要 --email；不需要 HTTPS 请加 --http-only"
     exit 1
 fi
@@ -183,22 +175,10 @@ if [ "${#ADMIN_PASS}" -lt 12 ]; then
 fi
 SITE_NAME="${SITE_NAME:-我的博客}"
 
-if [ "$HTTP_ONLY" -eq 1 ] && [ "$PROFILE" != "simple" ]; then
+if [ "$HTTP_ONLY" -eq 1 ]; then
     PUBLIC_URL="http://${DOMAIN}"
 else
-    # simple 档 Caddy 始终自动 HTTPS（公网域名走 ACME，localhost 走内置 CA），
-    # 即使传了 --http-only，对外地址也必须是 https（否则绝对链接与 Cookie Secure 判定错）
     PUBLIC_URL="https://${DOMAIN}"
-fi
-
-# 非公网域名（localhost / 私有网段 / .local 等）在 simple 档由 Caddy 内置 CA 签发，
-# 宿主的 CA 信任库未必已加载，部署自检的 curl 需要 -k；公网域名仍严格校验证书链。
-TLS_INSECURE=0
-if [ "$PROFILE" = "simple" ]; then
-    case "$DOMAIN" in
-        localhost|127.0.0.1|::1|*.local|*.lan|*.home|*.internal|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*)
-            TLS_INSECURE=1 ;;
-    esac
 fi
 
 if [ "$MIRROR" = "cn" ]; then
@@ -287,11 +267,11 @@ if command -v ss >/dev/null 2>&1 && [ "$TEST_MODE" != "1" ]; then
     for port in 80 443; do
         HOLDERS="$(ss -ltnpH "sport = :${port}" 2>/dev/null || true)"
         if [ -n "$HOLDERS" ]; then
-            # 允许 nginx/docker-proxy 由本目录的 compose 项目持有（通过 docker compose ps 粗判）
-            if [ -f "$ENV_FILE" ] && (cd "$APP_DIR" && docker compose ps --status running --services 2>/dev/null | grep -Eq '^(web|caddy)$'); then
-                log "端口 ${port} 已由本项目的反代容器持有，沿用"
+            # 允许 nginx 由本目录的 compose 项目持有（通过 docker compose ps 粗判）
+            if [ -f "$ENV_FILE" ] && (cd "$APP_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx app); then
+                log "端口 ${port} 已由本项目的 app 容器持有，沿用"
             else
-                err "端口 ${port} 已被占用，且不是本项目的反代容器："
+                err "端口 ${port} 已被占用，且不是本项目的容器："
                 printf '%s\n' "$HOLDERS" >&2
                 err "请先停止占用进程（或 docker compose down）后重试"
                 exit 1
@@ -314,7 +294,7 @@ if command -v ss >/dev/null 2>&1 && [ "$TEST_MODE" != "1" ]; then
         fi
     fi
 fi
-log "预检通过：架构 ${ARCH}，域名 ${DOMAIN}，对外地址 ${PUBLIC_URL}，反代档 ${PROFILE}$([ "$PROFILE" = "nginx" ] && [ "$HTTP_ONLY" -eq 1 ] && echo '（仅 HTTP）')"
+log "预检通过：架构 ${ARCH}，域名 ${DOMAIN}，对外地址 ${PUBLIC_URL}$([ "$HTTP_ONLY" -eq 1 ] && echo '（仅 HTTP）')"
 
 # ---------------------------------------------------------------------------
 # [2/8] 安装 Docker（已有或 --skip-docker-install 则跳过）
@@ -418,16 +398,12 @@ if [ "$ENV_WRITE" -eq 1 ]; then
     fi
     ADMIN_MAIL_FINAL="${EMAIL:-admin@${DOMAIN}}"
     NGINX_CONF_DEFAULT="nginx.conf.tmpl"
-    if [ "$HTTP_ONLY" -eq 0 ]; then
-        NGINX_CONF_DEFAULT="nginx.conf.tmpl"
-    fi
     umask 077
     cat > "$ENV_FILE" <<EOF
 # 由 deploy/setup.sh 于 $(date '+%Y-%m-%d %H:%M:%S') 生成（Pagella ${VERSION}），权限 0600。
 DOMAIN=${DOMAIN}
 PUBLIC_URL=${PUBLIC_URL}
 ACME_EMAIL=${EMAIL}
-COMPOSE_PROFILES=${PROFILE}
 NGINX_CONF=${NGINX_CONF_DEFAULT}
 PAGELLA_INIT=1
 PAGELLA_INIT_SITE_NAME=${SITE_NAME}
@@ -455,42 +431,37 @@ fi
 cd "$APP_DIR"
 
 # ---------------------------------------------------------------------------
-# [4/8] 取镜像（拉取失败则回退本地构建；都失败退出码 3）
+# [4/8] 取镜像（单镜像：应用 + Nginx 反代合一；本地已有同版本镜像则直接用）
 # ---------------------------------------------------------------------------
-step 4 "获取镜像（profile=${PROFILE}）"
+step 4 "获取镜像"
 
-if [ "$PROFILE" = "nginx" ]; then
-    SERVICES=(app web)
-    log "本次拉取 2 个镜像，均由 docker compose 调度，不需要分别 docker run："
-    log "  - pagella       应用镜像：博客主程序"
-    log "  - pagella-web   反代镜像：Nginx + ngx_brotli + HTTP/3（HTTPS、压缩、静态资源直出）"
-else
-    SERVICES=(app caddy)
-    log "本次拉取 2 个镜像，均由 docker compose 调度，不需要分别 docker run："
-    log "  - pagella       应用镜像：博客主程序"
-    log "  - caddy:2       反代镜像：Caddy（自动申请并续期 HTTPS 证书）"
-fi
+IMAGE_REF="docker.io/izyw/pagella:${VERSION}"
+log "本次只需 1 个镜像（博客程序与 Nginx 反代已合并在同一镜像内）："
+log "  - izyw/pagella:${VERSION}   Pagella 博客 + Nginx（HTTPS、Brotli、HTTP/3、静态页直出）"
 
-if docker compose --profile "$PROFILE" pull "${SERVICES[@]}"; then
-    log "镜像拉取完成（app + $([ "$PROFILE" = "nginx" ] && echo web || echo caddy)）"
+if docker image inspect "$IMAGE_REF" >/dev/null 2>&1; then
+    log "本地已有镜像 ${IMAGE_REF}，跳过拉取（如需更新请先 docker rmi ${IMAGE_REF}）"
+elif docker compose pull app; then
+    log "镜像拉取完成（${IMAGE_REF}）"
 else
     warn "从镜像仓库拉取失败，尝试本地构建（需要 Dockerfile 与网络/缓存）"
-    if docker compose --profile "$PROFILE" build "${SERVICES[@]}"; then
+    if docker compose build app; then
         log "本地构建完成"
     else
         err "镜像拉取与本地构建均失败。可选替代："
         err "  1) 配置镜像加速（export DOCKER_REGISTRY_MIRROR=… 后重跑，或改 /etc/docker/daemon.json）；或"
-        err "  2) 离线导入：开发机 docker save pagella:${VERSION} pagella-web:${VERSION} | gzip > pagella-images.tgz，scp 到本机后 docker load -i pagella-images.tgz"
+        err "  2) 离线导入：在能联网的机器 docker pull izyw/pagella:${VERSION} && docker save izyw/pagella:${VERSION} | gzip > pagella-image.tgz，"
+        err "     scp 到本机后 docker load -i pagella-image.tgz，再重跑本脚本（检测到本地镜像即直接使用）"
         exit 3
     fi
 fi
 
 # ---------------------------------------------------------------------------
-# [5/8] 起应用
+# [5/8] 起应用（单容器内同时起 Pagella 与 Nginx）
 # ---------------------------------------------------------------------------
-step 5 "启动应用容器并等待健康检查（最多 60s）"
+step 5 "启动容器并等待健康检查（最多 60s）"
 
-docker compose --profile "$PROFILE" up -d app
+docker compose up -d app
 
 APP_READY=0
 for i in $(seq 1 30); do
@@ -508,12 +479,12 @@ if [ "$APP_READY" -ne 1 ]; then
     docker compose logs --tail=80 app >&2 || true
     exit 1
 fi
-log "应用已就绪：127.0.0.1:8787（仅回环）"
+log "容器已就绪：Pagella 127.0.0.1:8787（仅回环）+ Nginx 80"
 
 # ---------------------------------------------------------------------------
-# [6/8] 起反代 + 证书 + HTTPS
+# [6/8] 反代模板、证书与 HTTPS
 # ---------------------------------------------------------------------------
-step 6 "启动反向代理与证书（profile=${PROFILE}$([ "$PROFILE" = "nginx" ] && [ "$HTTP_ONLY" -eq 1 ] && echo '，仅 HTTP')）"
+step 6 "配置反向代理与证书$([ "$HTTP_ONLY" -eq 1 ] && echo '（仅 HTTP）')"
 
 set_env_key() {
     local key="$1" val="$2"
@@ -527,8 +498,8 @@ set_env_key() {
 wait_http() {
     local url="$1" tries="$2" n=0
     local -a tls_args=()
-    # 冒烟模式或 simple 档内置 CA（localhost/私有网段）不校验证书链，否则 curl 直接失败
-    if [ "$TEST_MODE" = "1" ] || [ "$TLS_INSECURE" = "1" ]; then tls_args=(-k); fi
+    # 冒烟模式不校验证书链，否则 curl 直接失败
+    if [ "$TEST_MODE" = "1" ]; then tls_args=(-k); fi
     while [ "$n" -lt "$tries" ]; do
         if curl -fsS --max-time 3 "${tls_args[@]}" "${url}" >/dev/null 2>&1; then
             return 0
@@ -539,60 +510,48 @@ wait_http() {
     return 1
 }
 
-if [ "$PROFILE" = "nginx" ]; then
-    set_env_key "NGINX_CONF" "nginx.conf.tmpl"
-    docker compose --profile nginx up -d web
-    if [ "$HTTP_ONLY" -eq 1 ]; then
-        if wait_http "http://${DOMAIN}/healthz" 30; then
-            log "HTTP 站点可用：http://${DOMAIN}/healthz"
-        else
-            err "HTTP 站点在 60s 内未就绪，最近日志："
-            docker compose logs --tail=80 web >&2 || true
-            exit 2
-        fi
+# 先确保服务端模板是 HTTP 版（ACME webroot 需要 80 端口；沿用旧 .env 时可能还停在 https 模板/证书已失效）
+set_env_key "NGINX_CONF" "nginx.conf.tmpl"
+docker compose up -d app
+if [ "$HTTP_ONLY" -eq 1 ]; then
+    if wait_http "http://${DOMAIN}/healthz" 30; then
+        log "HTTP 站点可用：http://${DOMAIN}/healthz"
     else
-        if ! wait_http "http://${DOMAIN}/healthz" 30; then
-            warn "HTTP 阶段健康检查未通过，仍尝试申请证书（可能 DNS 未生效）"
-        fi
-        CERT_ARGS=()
-        if [ "$ACME_STAGING" -eq 1 ]; then
-            CERT_ARGS=(--staging)
-        fi
-        set +e
-        if [ "${#CERT_ARGS[@]}" -gt 0 ]; then
-            docker compose --profile certbot run --rm certbot "${CERT_ARGS[@]}"
-        else
-            docker compose --profile certbot run --rm certbot
-        fi
-        CERT_RC=$?
-        set -e
-        if [ "$CERT_RC" -ne 0 ]; then
-            err "证书申请失败（站点仍保持 HTTP 可用，可用 http://${DOMAIN}/ 验证）"
-            err "排查要点：域名 DNS 是否已指向本机；云安全组与防火墙是否放行 80；域名是否被拦截；"
-            err "也可加 --acme-staging 先试跑，或改用 --profile simple（Caddy 自动 HTTPS）"
-            exit 2
-        fi
-        set_env_key "NGINX_CONF" "nginx-https.conf.tmpl"
-        docker compose --profile nginx up -d web
-        if wait_http "https://${DOMAIN}/healthz" 15; then
-            log "HTTPS 站点可用：https://${DOMAIN}/healthz"
-        else
-            warn "HTTPS 验证未通过，回滚到 HTTP 模板"
-            set_env_key "NGINX_CONF" "nginx.conf.tmpl"
-            docker compose --profile nginx up -d web
-            err "HTTPS 未在 30s 内就绪（证书可能尚未生效），已回滚为 HTTP 模板；请检查 certbot 日志后重跑"
-            exit 2
-        fi
+        err "HTTP 站点在 60s 内未就绪，最近日志："
+        docker compose logs --tail=80 app >&2 || true
+        exit 2
     fi
 else
-    docker compose --profile simple up -d caddy
-    # simple 档 Caddy 始终自动 HTTPS（公网域名走 ACME，localhost 走内置 CA），等待 https 端点
-    CHECK_URL="https://${DOMAIN}/healthz"
-    if wait_http "$CHECK_URL" 45; then
-        log "站点可用：${CHECK_URL}"
+    if ! wait_http "http://${DOMAIN}/healthz" 30; then
+        warn "HTTP 阶段健康检查未通过，仍尝试申请证书（可能 DNS 未生效）"
+    fi
+    CERT_ARGS=()
+    if [ "$ACME_STAGING" -eq 1 ]; then
+        CERT_ARGS=(--staging)
+    fi
+    set +e
+    if [ "${#CERT_ARGS[@]}" -gt 0 ]; then
+        docker compose --profile certbot run --rm certbot "${CERT_ARGS[@]}"
     else
-        err "simple 档站点在 90s 内未就绪，最近日志："
-        docker compose logs --tail=80 caddy >&2 || true
+        docker compose --profile certbot run --rm certbot
+    fi
+    CERT_RC=$?
+    set -e
+    if [ "$CERT_RC" -ne 0 ]; then
+        err "证书申请失败（站点仍保持 HTTP 可用，可用 http://${DOMAIN}/ 验证）"
+        err "排查要点：域名 DNS 是否已指向本机；云安全组与防火墙是否放行 80；域名是否被拦截；"
+        err "也可加 --acme-staging 先试跑，或先用 --http-only 只部署 HTTP"
+        exit 2
+    fi
+    set_env_key "NGINX_CONF" "nginx-https.conf.tmpl"
+    docker compose up -d app
+    if wait_http "https://${DOMAIN}/healthz" 15; then
+        log "HTTPS 站点可用：https://${DOMAIN}/healthz"
+    else
+        warn "HTTPS 验证未通过，回滚到 HTTP 模板"
+        set_env_key "NGINX_CONF" "nginx.conf.tmpl"
+        docker compose up -d app
+        err "HTTPS 未在 30s 内就绪（证书可能尚未生效），已回滚为 HTTP 模板；请检查 certbot 日志后重跑"
         exit 2
     fi
 fi
@@ -655,12 +614,12 @@ EOF
     chmod 644 /etc/cron.d/pagella-backup
     log "已写入 /etc/cron.d/pagella-backup（每日 02:30 备份）"
 
-    if [ "$PROFILE" = "nginx" ] && [ -f "${APP_DIR}/certbot/conf/live/${DOMAIN}/fullchain.pem" ]; then
+    if [ -f "${APP_DIR}/certbot/conf/live/${DOMAIN}/fullchain.pem" ]; then
         cat > /etc/cron.d/pagella-certbot <<EOF
 # Pagella 证书自动续期（deploy/setup.sh 生成；每月 1 日 04:00）
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-0 4 1 * * root cd ${APP_DIR} && docker compose --profile certbot run --rm --entrypoint certbot certbot renew --quiet && docker compose exec -T web nginx -s reload
+0 4 1 * * root cd ${APP_DIR} && docker compose --profile certbot run --rm --entrypoint certbot certbot renew --quiet && docker compose exec -T app nginx -s reload
 EOF
         chmod 644 /etc/cron.d/pagella-certbot
         log "已写入 /etc/cron.d/pagella-certbot（每月续期并热加载）"
@@ -674,8 +633,8 @@ check_header() {
     local url="$1" name="$2" pattern="$3"
     local hdrs
     local -a tls_args=()
-    # 冒烟模式或 simple 档内置 CA（localhost/私有网段）允许跳过证书链校验
-    if [ "$TEST_MODE" = "1" ] || [ "$TLS_INSECURE" = "1" ]; then tls_args=(-k); fi
+    # 冒烟模式允许跳过证书链校验
+    if [ "$TEST_MODE" = "1" ]; then tls_args=(-k); fi
     hdrs="$(curl -fsSI --max-time 5 "${tls_args[@]}" "$url" 2>/dev/null | tr -d '\r' || true)"
     if [ -z "$hdrs" ]; then
         warn "响应头断言跳过：无法请求 ${url}"
@@ -688,8 +647,8 @@ check_header() {
     fi
 }
 SCHEME="https"
-# nginx 档在 --http-only 或尚未切 https 模板时是纯 HTTP；simple 档 Caddy 始终自动 HTTPS
-if [ "$PROFILE" = "nginx" ] && { [ "$HTTP_ONLY" -eq 1 ] || ! grep -q '^NGINX_CONF=nginx-https.conf.tmpl' "$ENV_FILE"; }; then
+# --http-only 或尚未切到 https 模板时是纯 HTTP
+if [ "$HTTP_ONLY" -eq 1 ] || ! grep -q '^NGINX_CONF=nginx-https.conf.tmpl' "$ENV_FILE"; then
     SCHEME="http"
 fi
 BASE_URL="${SCHEME}://${DOMAIN}"
@@ -728,11 +687,11 @@ EOF
 fi
 cat <<EOF
   配置文件：${ENV_FILE}（0600）
-  反代档：  ${PROFILE}$([ "$PROFILE" = "nginx" ] && [ "$HTTP_ONLY" -eq 1 ] && echo '（仅 HTTP，未申请证书）')$([ "$PROFILE" = "simple" ] && echo '（Caddy 自动 HTTPS）')
+  部署形态：单镜像单容器（Pagella 应用 + Nginx 反代）$([ "$HTTP_ONLY" -eq 1 ] && echo '，仅 HTTP（未申请证书）')
 --------------------------------------------------------------------
   常用命令（在 ${APP_DIR} 下执行）：
-    docker compose ps                  查看容器状态（应只有 app 与反代两个常驻容器）
-    docker compose logs -f app         查看应用日志
+    docker compose ps                  查看容器状态（应只有 app 一个常驻容器）
+    docker compose logs -f app         查看应用与 Nginx 日志
     docker compose exec -T app pagella backup    立即备份数据库
     docker compose pull && docker compose up -d   升级镜像后重启
     docker compose --profile certbot run --rm --entrypoint certbot certbot renew   手动续期证书

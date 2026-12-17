@@ -2,6 +2,25 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.7] - 2026-12-17
+
+双镜像并为单镜像：只需拉一个 `izyw/pagella`，Pagella 程序与 Nginx 反代（ngx_brotli、HTTP/3、静态页直出）在同一个容器里；`izyw/pagella-web` 退役，Caddy 降级档（simple）与 `--profile` 一并移除。
+
+### Changed
+
+- **镜像合一**：`Dockerfile` 重写为三段构建（brotli 模块 → Rust 二进制 → `nginx:1.28.0-bookworm` 运行基）；一个镜像同时含 `/usr/local/bin/pagella`、Nginx 主配置与两份 server 模板、`/opt/pagella/share/`；`Dockerfile.web` 删除。
+- **容器入口重写**（`deploy/docker-entrypoint.sh`）：root 启动入口脚本（为绑 80/443 与降权 Pagella 进程）；按 `NGINX_CONF` 选模板并用 `envsubst '${DOMAIN}'` 渲染 `/etc/nginx/conf.d/default.conf`（替代原官方入口的模板机制）；修正 tmpfs `/var/cache/nginx` 属主；初始化 / 迁移 / 非 serve 子命令一律降权到 uid 1000 的 `pagella` 用户执行；后台起 pagella serve，等健康检查通过再起 nginx（`daemon off`）；SIGTERM/SIGINT 时 nginx 优雅退出、pagella 收 TERM；任一进程退出即整体退出。
+- **Compose 收敛为一个常驻服务**：`docker-compose.yml` 只剩 `app`（+ 按需 `certbot`）；移除 `web`、`caddy` 服务与 `caddy_data` / `caddy_config` 卷；`mem_limit` 由 512m 调为 768m（应用 + nginx 合计）；因 root 入口去掉了 `cap_drop: ALL` 与 `no-new-privileges`；新增 `./certbot/conf`、`./certbot/www` 只读挂载到 `app`，`tmpfs /var/cache/nginx` 移入 `app`。
+- **一键脚本去档位**：`deploy/setup.sh` 移除 `--profile nginx|simple`、`--profile` 参数与 `COMPOSE_PROFILES`；第 4 步改为单镜像说明（本地已有同版本镜像时跳过拉取，离线导入只需 `docker save izyw/pagella:<ver>`）；启动、健康检查、证书与 HTTPS 模板切换全部针对 `app` 单容器；证书续期 cron 的 reload 改为 `docker compose exec -T app nginx -s reload`；删除 `deploy/Caddyfile`。
+- **构建与打包**：`scripts/docker-build.sh` 只构建/断言/推送 `pagella:<ver>`（断言新增镜像内 `nginx -t`）；`scripts/pack.sh` 不再携带 `Dockerfile.web` 与 `Caddyfile`；`scripts/e2e.sh --oneclick` 去掉 `--profile simple`。
+- **文档**：`deploy/dockerhub-pagella.md` 改写为单镜像部署（快速试跑可 `-p 8080:80`，正式部署走 HTTP → certbot → HTTPS 模板）；`deploy/dockerhub-pagella-web.md` 改为已合并通知；`README.md`、`UPGRADE.md`（新增 0.6.6 → 0.6.7 升级说明：先 `docker compose down --remove-orphans` 停旧 web）、`deploy/get.sh`、`deploy/.env.example` 同步更新。
+
+### Notes
+
+- 数据 schema 仍为 3，无迁移；程序代码未改，升级只需换镜像 / 发布包。
+- 旧 `app` 容器若曾单独限制 `cap_drop` / `no-new-privileges`，升级时必须使用新版 compose 文件，否则 nginx 无法绑 80/443。
+- 宿主机上的 `deploy/nginx-main.conf` 与 `deploy/*.tmpl` 不再被挂载进容器（模板已内置于镜像），修改后需重新构建镜像。
+
 ## [0.6.6] - 2026-12-17
 
 部署脚本提示补全：一键脚本在拉取镜像前先讲清楚会拉哪两个镜像、各自是什么，不再让人误以为要逐个安装或运行。

@@ -25,10 +25,31 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 
 1. 备份：`pagella backup`（容器内同）。
 2. 替换二进制 / 拉取新镜像：
-   - 容器：把 `.env` 或 `docker-compose.yml` 里的镜像标签改为新版本，`docker compose pull app web`（或 `caddy`），`docker compose up -d app web`。
+   - 容器：把 `docker-compose.yml` 里的镜像标签改为新版本（或 `.env` 的 `PAGELLA_IMAGE`），`docker compose pull app && docker compose up -d app`（单容器内含 Pagella + Nginx）。
    - 裸机：解包新包，`sudo bash install.sh`（会原子替换 `/opt/pagella/share` 与二进制，保留 `/etc/pagella` 与 `/var/lib/pagella`），`sudo systemctl restart pagella`。
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
+
+## 0.6.6 → 0.6.7：双镜像并为单镜像（`izyw/pagella-web` 退役）
+
+从 0.6.7 起只需要一个镜像 `izyw/pagella:<ver>`：Pagella 程序与 Nginx 反代（ngx_brotli、HTTP/3）在同一个容器里，`docker compose` 里只剩 `app` 一个常驻服务，Caddy 降级档（`--profile simple`）已移除。数据卷 `pagella_data` / `pagella_config` 不变，数据库与配置原样沿用。
+
+从 0.6.6 及更早的 Compose 部署升级：
+
+```bash
+cd /opt/pagella-docker        # 你的安装目录
+sudo bash deploy/setup.sh --reconfigure   # 用新发布包里的文件重建配置与容器（或手工更新下面的文件）
+# 手工升级时：
+#   docker compose down --remove-orphans    # 先停掉旧的 app + web（旧 web 占着 80/443）
+#   docker compose pull app
+#   docker compose up -d app
+```
+
+注意：
+- 旧 `.env` 里的 `COMPOSE_PROFILES=nginx` 可以删掉（留着无害）。
+- 旧 `web` 容器如果不先停掉会继续占着 80/443，务必用 `down --remove-orphans` 或手工 `docker rm -f`。
+- 镜像内已自带 Nginx 主配置与模板；宿主机上的 `deploy/nginx-main.conf`、`deploy/*.tmpl` 不再被挂载，改它们需要重新构建镜像；模板选择只由 `.env` 的 `NGINX_CONF` 控制。
+- 容器以 root 启动入口脚本（为绑 80/443 与降权 Pagella 进程），原 `cap_drop: ALL` / `no-new-privileges` 已移除。
 
 ## 旧卷名迁移：`zime_data` / `zime_config` → `pagella_data` / `pagella_config`（仅早期实例需要）
 

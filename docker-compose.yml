@@ -1,16 +1,22 @@
-# Pagella Docker Compose（0.6.6，规格见设计方案 v11 第 23.5.3 节）
+# Pagella Docker Compose（0.6.7）
 #
-# 只允许四个服务：app / web（默认档 nginx）/ certbot（独立 profile，仅 run 调用）/ caddy（simple 档）。
-# 禁止 DB / Redis 容器。app、web、caddy 均为 network_mode: host：反代经回环 127.0.0.1:8787 访问 app，
-# 宿主上不存在 compose 端口映射，8787 只在 127.0.0.1 监听（禁止把 server.bind 改成 0.0.0.0）。
+# 只允许两个服务：app（唯一常驻服务：Pagella 应用 + Nginx 反代合一，单镜像）与
+# certbot（独立 profile，仅 run 调用一次申请证书）。
+# 禁止 DB / Redis 容器。app 为 network_mode: host：nginx 监听 80/443，反代经回环 127.0.0.1:8787
+# 访问同容器内的 Pagella；8787 只在 127.0.0.1 监听（禁止把 server.bind 改成 0.0.0.0）。
 #
-# 默认档：.env 里 COMPOSE_PROFILES=nginx（setup.sh 写入），`docker compose up -d` 即起 app + web。
-# simple 档：COMPOSE_PROFILES=simple → app + caddy；切换前先 `docker compose --profile nginx down --remove-orphans`。
-# 镜像：默认拉取 Docker Hub 镜像（docker.io/izyw/pagella:<ver> / pagella-web:<ver>，可用 PAGELLA_IMAGE / PAGELLA_WEB_IMAGE 覆盖）；拉不到时可本地构建（Dockerfile / Dockerfile.web），由 setup.sh 自动回退。
+# `docker compose up -d app` 即起完整站点（应用 + 反代），无需额外服务。
+# 镜像：默认拉取 Docker Hub 镜像 docker.io/izyw/pagella:<ver>（可用 PAGELLA_IMAGE 覆盖）；
+# 拉不到时 setup.sh 回退本地构建（Dockerfile）。
+#
+# HTTPS 流程（setup.sh 自动完成；手工部署时参考 deploy/dockerhub-pagella.md）：
+#   1) .env 里 NGINX_CONF=nginx.conf.tmpl → up -d app → 80 端口起 HTTP + ACME webroot
+#   2) docker compose --profile certbot run --rm certbot → 证书签发到 ./certbot/conf
+#   3) .env 里 NGINX_CONF=nginx-https.conf.tmpl → up -d app → 443/HTTP3 生效
 
 services:
   app:
-    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.6.6}
+    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.6.7}
     build:
       context: .
       dockerfile: Dockerfile
@@ -22,42 +28,23 @@ services:
       PAGELLA__SERVER__TRUST_PROXY: "true"
       PAGELLA__SERVER__PUBLIC_URL: "${PUBLIC_URL}"
       PAGELLA__LOG__JSON: "true"
+      DOMAIN: "${DOMAIN}"
+      NGINX_CONF: "${NGINX_CONF:-nginx.conf.tmpl}"
     volumes:
       - pagella_data:/var/lib/pagella
       - pagella_config:/etc/pagella
-    mem_limit: 512m
+      - ./certbot/conf:/etc/letsencrypt:ro
+      - ./certbot/www:/var/www/certbot:ro
+    # 应用 + nginx 同容器合计上限（原两容器时 app 为 512m，nginx 另计；合并后取 768m）
+    mem_limit: 768m
     init: true
-    stop_grace_period: 15s
-    ulimits:
-      nofile:
-        soft: 65535
-        hard: 65535
-    security_opt:
-      - "no-new-privileges:true"
-    cap_drop:
-      - ALL
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  web:
-    image: ${PAGELLA_WEB_IMAGE:-docker.io/izyw/pagella-web:0.6.6}
-    build:
-      context: .
-      dockerfile: Dockerfile.web
-    profiles: ["nginx"]
-    restart: unless-stopped
-    depends_on:
-      app:
-        condition: service_healthy
-    network_mode: host
+    stop_grace_period: 20s
     ulimits:
       nofile:
         soft: 65535
         hard: 65535
     # 短语法（与 docker run --tmpfs 一致）；Compose v2 的 tmpfs 字段不接受长语法对象。
+    # nginx 临时目录落内存盘；入口脚本启动时会修正属主为 nginx 用户。
     tmpfs:
       - /var/cache/nginx:size=64m
     logging:
@@ -65,16 +52,6 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    environment:
-      DOMAIN: "${DOMAIN}"
-      NGINX_ENVSUBST_FILTER: "^(DOMAIN)$"
-    volumes:
-      - ./deploy/nginx-main.conf:/etc/nginx/nginx.conf:ro
-      - ./deploy/${NGINX_CONF:-nginx.conf.tmpl}:/etc/nginx/templates/default.conf.template:ro
-      - ./share:/opt/pagella/share:ro
-      - pagella_data:/var/lib/pagella:ro
-      - ./certbot/conf:/etc/letsencrypt:ro
-      - ./certbot/www:/var/www/certbot:ro
 
   certbot:
     image: certbot/certbot
@@ -95,30 +72,6 @@ services:
       - --agree-tos
       - --non-interactive
 
-  caddy:
-    image: caddy:2
-    profiles: ["simple"]
-    restart: unless-stopped
-    depends_on:
-      app:
-        condition: service_healthy
-    network_mode: host
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-    environment:
-      DOMAIN: "${DOMAIN}"
-    volumes:
-      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
-      - caddy_config:/config
-      - ./share:/opt/pagella/share:ro
-      - pagella_data:/var/lib/pagella:ro
-
 volumes:
   pagella_data:
   pagella_config:
-  caddy_data:
-  caddy_config:
