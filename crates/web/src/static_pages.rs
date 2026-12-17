@@ -145,27 +145,6 @@ pub fn write_page(
     Ok(true)
 }
 
-/// 动态渲染时顺带落盘（仅匿名、无 query、符合落盘集合的页面）。
-pub fn persist_inline(st: &AppState, url_path: &str, html: &str) {
-    if !st.cfg.cache.static_pages {
-        return;
-    }
-    let site = st.site_opts();
-    if site.bool("maintenance_mode", false) {
-        return;
-    }
-    if let Err(e) = write_page(
-        &st.static_dir,
-        url_path,
-        site.epoch(),
-        &site.theme(),
-        html,
-        st.cfg.cache.static_br,
-    ) {
-        tracing::warn!("静态落盘失败 {url_path}: {e}");
-    }
-}
-
 fn sibling_renamed(st: &AppState, prefix: &str) -> PathBuf {
     let parent = st
         .static_dir
@@ -451,6 +430,9 @@ async fn rebuild_worker(st: Arc<AppState>) {
                 Err(e) => tracing::warn!("静态落盘局部更新失败：{e:#}"),
             }
         }
+        // 静态线程自持 mimalloc 堆：渲染与 q=11 压缩产生的大块缓冲在本线程释放后
+        // 需主动 collect 才会归还操作系统，否则空闲后仍长期占用提交内存。
+        unsafe { libmimalloc_sys::mi_collect(true) };
     }
 }
 

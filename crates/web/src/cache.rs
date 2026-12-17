@@ -73,10 +73,30 @@ pub fn etag_of(body: &[u8]) -> String {
 }
 
 /// brotli 压缩（Tier 0 `.html.br` 用 q=11，动态缓存用 q=4）。
+///
+/// 窗口大小按输入长度选择，而不是固定 lgwin=22（4MB 滑窗）：brotli 编码器状态会为
+/// 窗口分配环形缓冲区，固定 4MB 时每次并发压缩都要占用数 MB，高并发缓存未命中时
+/// 瞬时内存可达数百 MB（压测 0.6.4 实测 Private 峰值 791MB 的主因之一）。
+/// 只要窗口 ≥ 输入长度，压缩率与 lgwin=22 等价（输入放得下整个窗口内），
+/// 而常见 10–256KB 页面只需 64KB–256KB 窗口，单次压缩内存下降 16–64 倍。
+pub fn lgwin_for(input_len: usize) -> u32 {
+    // brotli 窗口实际可用大小为 2^lgwin - 16 字节
+    let need = input_len.saturating_add(32);
+    if need <= (1 << 16) {
+        16
+    } else if need <= (1 << 18) {
+        18
+    } else if need <= (1 << 20) {
+        20
+    } else {
+        22
+    }
+}
+
 pub fn compress_br(data: &[u8], quality: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     {
-        let mut w = brotli::CompressorWriter::new(&mut out, 4096, quality, 22);
+        let mut w = brotli::CompressorWriter::new(&mut out, 4096, quality, lgwin_for(data.len()));
         use std::io::Write;
         if w.write_all(data).is_err() {
             return Vec::new();
@@ -122,12 +142,26 @@ where
     Ok((v, hit.load(std::sync::atomic::Ordering::SeqCst)))
 }
 
+/// 单条缓存实际占用估算：key + 响应结构/头部/ETag/Content-Type + 原始体 + br 压缩体 + 固定开销。
+/// 旧实现只计 `body_raw + body_br + 64`，漏掉 key（含 epoch/主题/查询串）、响应头（CSP 等）与
+/// Vec/HashMap 桶开销；攻击者用大量不同查询串/路径时实际内存可明显超出 64MB 上限。
+pub fn cache_entry_weight(key: &str, v: &CachedResponse) -> u32 {
+    let header_bytes: usize = v.headers.iter().map(|(a, b)| a.len() + b.len() + 2).sum();
+    let total = std::mem::size_of::<CachedResponse>()
+        + key.len()
+        + v.content_type.len()
+        + v.etag.len()
+        + header_bytes
+        + v.body_raw.len()
+        + v.body_br.len()
+        + 128; // Arc 分配头、Vec 容量余量与 moka 节点元数据估算
+    total.min(u32::MAX as usize) as u32
+}
+
 impl PageCache {
     pub fn new(max_bytes: u64) -> Self {
         let mb = max_bytes.max(1024 * 1024);
-        let weigher = |_k: &String, v: &Arc<CachedResponse>| -> u32 {
-            (v.body_raw.len() + v.body_br.len() + 64).min(u32::MAX as usize) as u32
-        };
+        let weigher = |k: &String, v: &Arc<CachedResponse>| -> u32 { cache_entry_weight(k, v) };
         let inner = moka::future::Cache::builder()
             .weigher(weigher)
             .max_capacity(mb)
@@ -170,12 +204,26 @@ impl PageCache {
         self.search.entry_count()
     }
 
+    /// 同步清空页面缓存与搜索缓存（旧实现漏清 `search`，搜索缓存只能等 30s TTL 自然过期）。
     pub fn clear(&self) {
         self.inner.invalidate_all();
+        self.search.invalidate_all();
+    }
+
+    /// 推进 moka 的异步维护任务（容量淘汰 + TTL 过期回收）。
+    /// moka 的 `entry_count`/`weighted_size` 与内存回收是最终一致的；高压下由后台维护任务定期调用，
+    /// 避免过期/超限条目在内存里滞留过久。
+    pub async fn run_pending_tasks(&self) {
+        self.inner.run_pending_tasks().await;
+        self.search.run_pending_tasks().await;
     }
 
     pub fn entry_count(&self) -> u64 {
         self.inner.entry_count()
+    }
+
+    pub fn search_weighted_size(&self) -> u64 {
+        self.search.weighted_size()
     }
 
     pub fn max_bytes(&self) -> u64 {
@@ -237,5 +285,53 @@ mod tests {
         // moka 的计数是最终一致的：先推进维护任务再断言
         c.inner.run_pending_tasks().await;
         assert!(c.entry_count() >= 1);
+    }
+
+    #[test]
+    fn weight_counts_key_headers_and_bodies() {
+        let c = CachedResponse::html(200, "x".repeat(1000), "no-store", Some("default-src 'self'"), true);
+        let base = cache_entry_weight("k", &c);
+        assert!(base >= 1000, "计权至少应包含 body 长度：{base}");
+        // 更长的 key / 额外响应头应显著增加权重
+        let big_key = "q".repeat(500);
+        let w_big_key = cache_entry_weight(&big_key, &c);
+        assert_eq!(w_big_key, base + 499, "计权应计入 key 长度：{base} -> {w_big_key}");
+        let with_headers = CachedResponse {
+            headers: {
+                let mut h = c.headers.clone();
+                for i in 0..10 {
+                    h.push((format!("x-test-{i}"), "v".repeat(100)));
+                }
+                h
+            },
+            ..c.clone()
+        };
+        let w_headers = cache_entry_weight("k", &with_headers);
+        assert!(w_headers >= base + 1000, "计权应计入响应头长度：{base} -> {w_headers}");
+    }
+
+    #[test]
+    fn lgwin_scales_with_input() {
+        assert_eq!(lgwin_for(0), 16);
+        assert_eq!(lgwin_for(32 * 1024), 16);
+        assert_eq!(lgwin_for(128 * 1024), 18);
+        assert_eq!(lgwin_for(512 * 1024), 20);
+        assert_eq!(lgwin_for(4 * 1024 * 1024), 22);
+    }
+
+    #[tokio::test]
+    async fn clear_also_clears_search_cache() {
+        let c = PageCache::new(1024 * 1024);
+        let mk = || async {
+            Ok(CachedResponse::html(200, "search-result".to_string(), "no-store", None, false))
+        };
+        let _ = c.get_or_try_search("s:k1", mk).await.unwrap();
+        let _ = c.get_or_try("p:k1", mk).await.unwrap();
+        c.run_pending_tasks().await;
+        assert!(c.search_entry_count() >= 1);
+        c.clear();
+        c.run_pending_tasks().await;
+        assert_eq!(c.entry_count(), 0);
+        assert_eq!(c.search_entry_count(), 0);
     }
 }

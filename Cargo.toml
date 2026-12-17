@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.4"
+version = "0.6.5"
 edition = "2021"
 license = "GPL-3.0-only"
 authors = ["Zime"]
@@ -48,6 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 zip = { version = "2", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 
 [profile.release]

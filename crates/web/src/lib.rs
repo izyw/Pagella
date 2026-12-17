@@ -130,6 +130,8 @@ pub struct AppState {
     pub rebuild_q: Mutex<static_pages::RebuildQueue>,
     /// argon2 口令校验/哈希的全局并发闸门（防并发放大）。
     pub pw_sem: Arc<tokio::sync::Semaphore>,
+    /// 动态渲染并发闸门：缓存未命中时限制同时渲染/压缩的请求数，避免高并发下瞬时内存随并发线性放大。
+    pub render_sem: Arc<tokio::sync::Semaphore>,
     pub started_at: i64,
     pub req_counter: AtomicU64,
     pub stats: Metrics,
@@ -208,6 +210,7 @@ impl AppState {
             comment_vers: RwLock::new(HashMap::new()),
             rebuild_q: Mutex::new(static_pages::RebuildQueue::default()),
             pw_sem: Arc::new(tokio::sync::Semaphore::new(pw_permits)),
+            render_sem: Arc::new(tokio::sync::Semaphore::new(32)),
             started_at: now(),
             req_counter: AtomicU64::new(0),
             stats: Metrics::default(),
@@ -244,7 +247,12 @@ impl AppState {
 
     /// 重新读取 options 并刷新主题运行时（站点 URL/时区可能变化）。
     pub async fn refresh_site(&self) -> Result<SiteOptions> {
+        let old_epoch = self.site_opts().epoch();
         let s = SiteOptions::load(&self.db).await?;
+        // epoch 变化后旧缓存键（含 epoch）已不可达：直接清空两层缓存，避免旧条目继续占内存直到容量淘汰
+        if s.epoch() != old_epoch {
+            self.cache.clear();
+        }
         *self.site.write().unwrap_or_else(|e| e.into_inner()) = s.clone();
         let _ = self.reload_theme();
         Ok(s)
@@ -281,12 +289,72 @@ impl AppState {
     /// 评论增/删/审核后调用：只让该内容页的缓存键失效，不写库、不 bump 全站 epoch、不重建索引。
     pub fn bump_comment_ver(&self, cid: i64) -> u64 {
         let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
+        let mut reset = false;
         if g.len() > 65_536 {
-            g.retain(|_, v| *v > 0);
+            // 旧实现 retain(|_, v| *v > 0) 永远不删任何项（版本号只会递增）。
+            // 超上限时整体重置并清空页面缓存，避免版本号回绕到 0 命中旧 c0 缓存。
+            g.clear();
+            reset = true;
         }
         let e = g.entry(cid).or_insert(0);
         *e = e.wrapping_add(1);
-        *e
+        let v = *e;
+        drop(g);
+        if reset {
+            self.cache.clear();
+        }
+        v
+    }
+
+    /// 清理内存限频/登录失败表：去除过期项，并在键数量异常偏大时按最近活跃度裁剪，
+    /// 保证高并发/随机 IP 攻击下内存占用有上界（旧实现仅在超过 4096 且再次触发限频时清理）。
+    pub fn prune_mem_state(&self) {
+        let t = now();
+        let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.events.is_empty() {
+            g.events.retain(|_, ev| ev.last().map(|ts| t - *ts < 3600).unwrap_or(false));
+            if g.events.len() > 8192 {
+                let mut recent: Vec<(i64, String)> = g
+                    .events
+                    .iter()
+                    .map(|(k, v)| (*v.last().unwrap_or(&0), k.clone()))
+                    .collect();
+                recent.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                let keep: std::collections::HashSet<String> =
+                    recent.into_iter().take(4096).map(|(_, k)| k).collect();
+                g.events.retain(|k, _| keep.contains(k));
+            }
+        }
+        if !g.login_fails.is_empty() {
+            g.login_fails.retain(|_, (_, first)| t - *first < 900);
+            if g.login_fails.len() > 8192 {
+                let mut recent: Vec<(i64, String)> = g
+                    .login_fails
+                    .iter()
+                    .map(|(k, (_, first))| (*first, k.clone()))
+                    .collect();
+                recent.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                let keep: std::collections::HashSet<String> =
+                    recent.into_iter().take(4096).map(|(_, k)| k).collect();
+                g.login_fails.retain(|k, _| keep.contains(k));
+            }
+        }
+    }
+
+    /// 内存状态表规模快照：(events, login_fails, pending_2fa)。
+    pub fn mem_stats(&self) -> (usize, usize, usize) {
+        let g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        (g.events.len(), g.login_fails.len(), g.pending_2fa.len())
+    }
+
+    /// 缓存与内存状态维护：推进 moka 异步淘汰/TTL 回收 + 清理限频表。由 `serve` 后台周期调用。
+    pub async fn maintenance(&self) {
+        self.cache.run_pending_tasks().await;
+        public::maintain_share_cache().await;
+        self.prune_mem_state();
+        // 高压后主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
+        // 需要在各 tokio 工作线程上分别 collect 才能 decommit 归还给系统。
+        collect_worker_heaps().await;
     }
 
     /// 入队后台静态重建任务：`full` 为全量，否则增量路径集合；`delay` 为防抖窗口。
@@ -436,19 +504,7 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let n = st.req_counter.fetch_add(1, Ordering::Relaxed);
-    let req_id = format!(
-        "{:x}{:04x}",
-        now() as u64,
-        (n as u16) ^ (pagella_core::util::random_bytes(2)[0] as u16)
-    );
-    let accept_encoding = req
-        .headers()
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    // 无 Accept-Encoding 时显式标记为空串，避免克隆请求头
-    let _ = accept_encoding;
+    let req_id = format!("{:x}{:08x}", now() as u64, n as u32);
     let mut resp = next.run(req).await;
     let dur_ms = start.elapsed().as_millis() as u64;
     let status = resp.status();
@@ -517,12 +573,47 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
         state.cfg.cache.static_pages
     );
     let app = build_router(state.clone());
-    spawn_daily_cron(state);
+    spawn_daily_cron(state.clone());
+    spawn_maintenance(state.clone());
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("HTTP 服务异常退出")?;
     Ok(())
+}
+
+/// 在所有 tokio 工作线程上执行一次 mimalloc 强制回收（跨线程释放的页滞留在线程堆中）。
+async fn collect_worker_heaps() {
+    let n = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        .clamp(2, 64);
+    let barrier = Arc::new(tokio::sync::Barrier::new(n));
+    let mut tasks = Vec::with_capacity(n);
+    for _ in 0..n {
+        let b = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            unsafe {
+                libmimalloc_sys::mi_collect(true);
+            }
+        }));
+    }
+    for t in tasks {
+        let _ = t.await;
+    }
+}
+
+/// 周期维护：每 5 秒推进 moka 淘汰/TTL 回收、清理内存限频表并让各工作线程归还空闲页，
+/// 避免高压期间各线程堆缓存空闲页导致 RSS 随并发上涨。
+fn spawn_maintenance(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        loop {
+            state.maintenance().await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
 }
 
 /// 每日任务调度：站点时区 03:00 之后第一次检查时触发 `action.cron.daily`，每天一次。

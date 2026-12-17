@@ -8,6 +8,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use pagella_core::models::Content;
 use pagella_core::repo;
+use pagella_core::version::RENDERER_VERSION;
 use pagella_core::util::{now, random_hex};
 
 use crate::cache::CachedResponse;
@@ -79,10 +80,10 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
             let v = render_public::render_healthz(&st).await;
             return json_response(StatusCode::OK, &v);
         }
-        "/feed" | "/feed/" => return serve_feed(&st, false).await,
-        "/feed/atom" | "/feed/atom/" | "/atom/" | "/atom" => return serve_feed(&st, true).await,
-        "/sitemap.xml" => return serve_sitemap(&st).await,
-        "/robots.txt" => return serve_robots(&st).await,
+        "/feed" | "/feed/" => return serve_feed(&st, false, req.headers()).await,
+        "/feed/atom" | "/feed/atom/" | "/atom/" | "/atom" => return serve_feed(&st, true, req.headers()).await,
+        "/sitemap.xml" => return serve_sitemap(&st, req.headers()).await,
+        "/robots.txt" => return serve_robots(&st, req.headers()).await,
         _ => {}
     }
 
@@ -208,10 +209,36 @@ fn cached_to_response_with_cc(c: &CachedResponse, req: &Request, status: &'stati
     cached_to_response(c, req, status)
 }
 
-async fn serve_feed(st: &Arc<AppState>, atom: bool) -> Response {
-    let nonce = random_hex(16);
-    match render_public::render_feed(st, atom, &nonce).await {
-        Ok(c) => cache_with_key(st, if atom { "f:atom" } else { "f:rss" }, c, is_none(&nonce)).await,
+async fn serve_feed(st: &Arc<AppState>, atom: bool, headers: &HeaderMap) -> Response {
+    let ae = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let site = st.site_opts();
+    let key = format!(
+        "f:{}:{}:{}:{}",
+        if atom { "atom" } else { "rss" },
+        site.epoch(),
+        site.theme(),
+        RENDERER_VERSION
+    );
+    let st2 = st.clone();
+    match st
+        .cache
+        .get_or_try(&key, move || async move {
+            render_public::render_feed(&st2, atom, &nonce)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        })
+        .await
+    {
+        Ok((c, hit)) => respond_cached(&c, &ae, inm.as_deref(), if hit { "hit" } else { "miss" }),
         Err(e) => {
             tracing::error!("Feed 渲染失败: {e:#}");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
@@ -219,31 +246,35 @@ async fn serve_feed(st: &Arc<AppState>, atom: bool) -> Response {
     }
 }
 
-fn is_none(_s: &str) -> Option<Request> {
-    None
-}
-
-/// Feed/Sitemap/Robots 统一走 moka（键里带 day bucket 太碎，这里直接用 epoch 之外的固定键 + 短 TTL 语义：
-/// 用内容 ETag 自校验，缓存条目随 epoch 失效）。
-async fn cache_with_key(_st: &Arc<AppState>, _key: &str, c: CachedResponse, _req: Option<Request>) -> Response {
-    // 简化：Feed/Sitemap/Robots 直接构建响应（内容短，渲染代价仅一次查询）；缓存语义由 Cache-Control 300s 承担。
-    let mut b = Response::builder()
-        .status(StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK))
-        .header(header::CONTENT_TYPE, &c.content_type)
-        .header(header::ETAG, &c.etag);
-    for (k, v) in &c.headers {
-        b = b.header(k.as_str(), v.as_str());
-    }
-    b = b.header(header::CACHE_CONTROL, render_public::CC_FEED);
-    let mut resp = b.body(Body::from(c.body_raw.clone())).unwrap_or_else(|_| Response::new(Body::empty()));
-    resp.extensions_mut().insert(CacheStatus("bypass"));
-    resp
-}
-
-async fn serve_sitemap(st: &Arc<AppState>) -> Response {
-    let nonce = random_hex(16);
-    match render_public::render_sitemap(st, &nonce).await {
-        Ok(c) => cache_with_key(st, "f:sitemap", c, None).await,
+async fn serve_sitemap(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
+    let ae = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let site = st.site_opts();
+    let key = format!(
+        "f:sitemap:{}:{}:{}",
+        site.epoch(),
+        site.theme(),
+        RENDERER_VERSION
+    );
+    let st2 = st.clone();
+    match st
+        .cache
+        .get_or_try(&key, move || async move {
+            render_public::render_sitemap(&st2, &nonce)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        })
+        .await
+    {
+        Ok((c, hit)) => respond_cached(&c, &ae, inm.as_deref(), if hit { "hit" } else { "miss" }),
         Err(e) => {
             tracing::error!("Sitemap 渲染失败: {e:#}");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
@@ -251,10 +282,35 @@ async fn serve_sitemap(st: &Arc<AppState>) -> Response {
     }
 }
 
-async fn serve_robots(st: &Arc<AppState>) -> Response {
-    let nonce = random_hex(16);
-    match render_public::render_robots(st, &nonce).await {
-        Ok(c) => cache_with_key(st, "f:robots", c, None).await,
+async fn serve_robots(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
+    let ae = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let inm = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
+    let nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let site = st.site_opts();
+    let key = format!(
+        "f:robots:{}:{}:{}",
+        site.epoch(),
+        site.theme(),
+        RENDERER_VERSION
+    );
+    let st2 = st.clone();
+    match st
+        .cache
+        .get_or_try(&key, move || async move {
+            render_public::render_robots(&st2, &nonce)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        })
+        .await
+    {
+        Ok((c, hit)) => respond_cached(&c, &ae, inm.as_deref(), if hit { "hit" } else { "miss" }),
         Err(e) => {
             tracing::error!("robots.txt 渲染失败: {e:#}");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
@@ -298,12 +354,17 @@ fn share_cache() -> &'static moka::future::Cache<String, Arc<ShareAsset>> {
     static C: OnceLock<moka::future::Cache<String, Arc<ShareAsset>>> = OnceLock::new();
     C.get_or_init(|| {
         moka::future::Cache::builder()
-            .weigher(|_k: &String, v: &Arc<ShareAsset>| -> u32 {
-                (v.body.len() + 64).min(u32::MAX as usize) as u32
+            .weigher(|k: &String, v: &Arc<ShareAsset>| -> u32 {
+                (v.body.len() + k.len() + v.etag.len() + v.enc.len() + 128).min(u32::MAX as usize) as u32
             })
             .max_capacity(16 * 1024 * 1024)
             .build()
     })
+}
+
+/// 推进静态资源缓存的异步维护（容量淘汰 / 过期回收），由全局维护任务周期调用。
+pub async fn maintain_share_cache() {
+    share_cache().run_pending_tasks().await;
 }
 
 async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
@@ -644,9 +705,24 @@ pub async fn invalidate_after_comment_change(st: &Arc<AppState>, cid: i64) {
 }
 
 async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
+    // 公开评论表单体积极小：超限时按 Content-Length 直接拒绝并断开连接，
+    // 不读取请求体、也不让 keep-alive 连接读缓冲被撑大后长期占用。
+    const COMMENT_BODY_MAX: usize = 64 * 1024;
+    let too_large = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n > COMMENT_BODY_MAX)
+        .unwrap_or(false);
+    if too_large {
+        let mut resp = text_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大");
+        resp.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("close"));
+        return resp;
+    }
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
-    let Ok(bytes) = axum::body::to_bytes(body, 1024 * 1024).await else {
+    let Ok(bytes) = axum::body::to_bytes(body, COMMENT_BODY_MAX).await else {
         return text_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大");
     };
     let form = parse_pairs(&String::from_utf8_lossy(&bytes));

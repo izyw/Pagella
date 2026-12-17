@@ -592,7 +592,29 @@ pub async fn render_route(
     Ok((c, "bypass"))
 }
 
+/// 缓存未命中统一入口：匿名静态候选页若落盘文件缺失，交给独立静态重建线程补建，
+/// 绝不在 HTTP 请求线程同步写文件/做 q=11 压缩（0.6.4 压测中这是高并发卡顿数秒的直接原因）。
 async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> Result<CachedResponse> {
+    // 限制同时进行的动态渲染/压缩数量：600 并发缓存未命中时避免内存随并发线性膨胀。
+    let _permit = st
+        .render_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
+    let c = render_uncached_core(st, route, rc).await?;
+    if rc.count_view
+        && c.status == 200
+        && route.is_static_eligible()
+        && st.cfg.cache.static_pages
+        && !crate::static_pages::file_for(&st.static_dir, &route.canonical_path()).exists()
+    {
+        st.schedule_static_paths([route.canonical_path()]);
+    }
+    Ok(c)
+}
+
+async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> Result<CachedResponse> {
     let site = st.site_opts();
     let rt = st.themes.runtime();
     let tz = tz_parse(&rc.tz).unwrap_or(chrono_tz::UTC);
@@ -689,7 +711,6 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
             );
             let html = rt.render("index.html", &ctx)?;
             let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), st.cfg.cache.static_br);
-            maybe_persist(st, route, rc, &c);
             Ok(c)
         }
         Route::BySlug { slug } => {
@@ -771,7 +792,6 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
             );
             let html = rt.render("index.html", &ctx)?;
             let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), st.cfg.cache.static_br);
-            maybe_persist(st, route, rc, &c);
             Ok(c)
         }
         Route::Archives { page } => render_listing(
@@ -951,7 +971,7 @@ fn search_card(h: &SearchHit, site: &crate::SiteOptions, category_slug: &str) ->
 async fn render_listing(
     st: &Arc<AppState>,
     route: &Route,
-    rc: &RenderCtx,
+    _rc: &RenderCtx,
     site: &crate::SiteOptions,
     rt: &ThemeRuntime,
     tz: chrono_tz::Tz,
@@ -1023,7 +1043,6 @@ async fn render_listing(
     );
     let html = rt.render("index.html", &ctx)?;
     let c = CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br);
-    maybe_persist(st, route, rc, &c);
     Ok(c)
 }
 
@@ -1032,7 +1051,7 @@ async fn render_listing(
 async fn render_content(
     st: &Arc<AppState>,
     c: &Content,
-    route: &Route,
+    _route: &Route,
     rc: &RenderCtx,
     site: &crate::SiteOptions,
     rt: &ThemeRuntime,
@@ -1148,9 +1167,7 @@ async fn render_content(
             .await;
     }
     let _ = tz;
-    let c_resp = CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br);
-    maybe_persist(st, route, rc, &c_resp);
-    Ok(c_resp)
+    Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br))
 }
 
 /// 从入库 HTML 重建 TOC（h2/h3 的 id 与文本）。
@@ -1214,15 +1231,14 @@ async fn render_not_found(
     Ok(CachedResponse::html(404, html, "no-store", Some(csp), false))
 }
 
-fn maybe_persist(st: &Arc<AppState>, route: &Route, rc: &RenderCtx, c: &CachedResponse) {
-    if rc.count_view && c.status == 200 && route.is_static_eligible() && st.cfg.cache.static_pages {
-        let html = String::from_utf8_lossy(&c.body_raw);
-        crate::static_pages::persist_inline(st, &route.canonical_path(), &html);
-    }
-}
-
 /// 渲染 Feed（RSS 2.0 / Atom）。缓存 300s。
 pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<CachedResponse> {
+    let _permit = st
+        .render_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
     let site = st.site_opts();
     let rt = st.themes.runtime();
     let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
@@ -1324,6 +1340,12 @@ const ATOM_FALLBACK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// Sitemap（W3C Datetime）。
 pub async fn render_sitemap(st: &Arc<AppState>, nonce: &str) -> Result<CachedResponse> {
+    let _permit = st
+        .render_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
     let site = st.site_opts();
     let rt = st.themes.runtime();
     let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
@@ -1372,6 +1394,12 @@ const SITEMAP_FALLBACK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// robots.txt。
 pub async fn render_robots(st: &Arc<AppState>, nonce: &str) -> Result<CachedResponse> {
+    let _permit = st
+        .render_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
     let site = st.site_opts();
     let rt = st.themes.runtime();
     let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
@@ -1426,7 +1454,9 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         .filter(|p| p.enabled && p.runnable)
         .map(|p| p.id)
         .collect();
-    json!({
+    let (mem_events, mem_login_fails, mem_pending_2fa) = st.mem_stats();
+    let comment_vers = st.comment_vers.read().unwrap_or_else(|e| e.into_inner()).len();
+    let mut v = json!({
         "status": if db_ok { "ok" } else { "degraded" },
         "version": APP_VERSION,
         "schema": schema,
@@ -1435,8 +1465,34 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         "db": if db_ok { "ok" } else { "error" },
         "cache_entries": entries,
         "cache_hit_rate": (rate * 1000.0).round() / 1000.0,
+        "cache_weighted_bytes": st.cache.weighted_size(),
+        "cache_max_bytes": st.cache.max_bytes(),
+        "search_entries": st.cache.search_entry_count(),
+        "search_weighted_bytes": st.cache.search_weighted_size(),
+        "mem_events": mem_events,
+        "mem_login_fails": mem_login_fails,
+        "mem_pending_2fa": mem_pending_2fa,
+        "comment_vers": comment_vers,
         "uptime_sec": now() - st.started_at,
-    })
+    });
+    if std::env::var_os("PAGELLA_MEMSTATS").is_some() {
+        unsafe {
+            let p = libmimalloc_sys::mi_stats_get_json(
+                0,
+                std::ptr::null::<std::os::raw::c_char>() as *mut _,
+            );
+            if !p.is_null() {
+                let s = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                libmimalloc_sys::mi_free(p as *mut _);
+                if let Ok(mut m) = serde_json::from_str::<Value>(&s) {
+                    v["mimalloc"] = m.take();
+                } else {
+                    v["mimalloc_raw"] = Value::String(s);
+                }
+            }
+        }
+    }
+    v
 }
 
 /// 供后台与工具使用：把客户端 IP 转 ip_prefix（占位，保持 API 稳定）。

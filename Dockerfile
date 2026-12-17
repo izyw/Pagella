@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
-# Pagella 应用镜像（0.6.4，规格见设计方案 v11 第 23.5.1 节）
+# Pagella 应用镜像（0.6.5，规格见设计方案 v11 第 23.5.1 节）
 # 多阶段：rust:1-bookworm 构建 → debian:bookworm-slim 运行（glibc 与构建基一致）；运行时非 root（uid 1000）。
-# 构建：docker build -t pagella:0.6.4 .
+# 构建：docker build -t pagella:0.6.5 .
 # 运行时依赖：libvips42、ca-certificates。
 
-ARG APP_VERSION=0.6.4
+ARG APP_VERSION=0.6.5
 ARG GIT_SHA=unknown
 
 # ---------------------------------------------------------------------------

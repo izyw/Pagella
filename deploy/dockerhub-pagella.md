@@ -19,14 +19,14 @@ Pagella 是一个开源的博客引擎：一个 Rust 程序 + 一个 SQLite 数�
 拉取并启动，不带反代和 HTTPS，先看看效果：
 
 ```bash
-docker pull izyw/pagella:0.6.4
+docker pull izyw/pagella:0.6.5
 
 docker run -d --name pagella-try --restart unless-stopped --network host \
   -v pagella_try_data:/var/lib/pagella -v pagella_try_config:/etc/pagella \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8787 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.6.4
+  izyw/pagella:0.6.5
 ```
 
 第一次启动会自动建库、建管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8787>，后台在 `/admin`。
@@ -35,13 +35,13 @@ docker run -d --name pagella-try --restart unless-stopped --network host \
 
 ## 安装方式二：应用 + Nginx 反代（正式部署）
 
-再拉一个 `izyw/pagella-web:0.6.4` 做反代。下面以 `~/pagella` 为工作目录、`blog.example.com` 为域名，换成你自己的即可。
+再拉一个 `izyw/pagella-web:0.6.5` 做反代。下面以 `~/pagella` 为工作目录、`blog.example.com` 为域名，换成你自己的即可。
 
 **1. 拉取两个镜像**
 
 ```bash
-docker pull izyw/pagella:0.6.4
-docker pull izyw/pagella-web:0.6.4
+docker pull izyw/pagella:0.6.5
+docker pull izyw/pagella-web:0.6.5
 ```
 
 **2. 从应用镜像里取出 Nginx 配置与主题资源**
@@ -50,7 +50,7 @@ docker pull izyw/pagella-web:0.6.4
 
 ```bash
 mkdir -p ~/pagella/deploy ~/pagella/share ~/pagella/certbot/conf ~/pagella/certbot/www
-docker create --name pagella-src izyw/pagella:0.6.4
+docker create --name pagella-src izyw/pagella:0.6.5
 docker cp pagella-src:/opt/pagella/share/. ~/pagella/share/
 docker cp pagella-src:/usr/local/share/pagella/nginx-main.conf ~/pagella/deploy/
 docker cp pagella-src:/usr/local/share/pagella/nginx.conf.tmpl ~/pagella/deploy/
@@ -67,7 +67,7 @@ docker run -d --name pagella --restart unless-stopped --network host \
   -e PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com \
   -e PAGELLA__SERVER__TRUST_PROXY=true \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.6.4
+  izyw/pagella:0.6.5
 docker exec pagella pagella health   # 期望 {"status":"ok",...}
 ```
 
@@ -84,7 +84,7 @@ docker run -d --name pagella-web --restart unless-stopped --network host \
   -v ~/pagella/certbot/conf:/etc/letsencrypt:ro \
   -v ~/pagella/certbot/www:/var/www/certbot:ro \
   --tmpfs /var/cache/nginx:size=64m \
-  izyw/pagella-web:0.6.4
+  izyw/pagella-web:0.6.5
 curl -I http://blog.example.com/   # 期望 200
 ```
 
@@ -114,7 +114,7 @@ docker run -d --name pagella-web --restart unless-stopped --network host \
   -v ~/pagella/certbot/conf:/etc/letsencrypt:ro \
   -v ~/pagella/certbot/www:/var/www/certbot:ro \
   --tmpfs /var/cache/nginx:size=64m \
-  izyw/pagella-web:0.6.4
+  izyw/pagella-web:0.6.5
 ```
 
 HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/2、HTTP/3）。
@@ -141,11 +141,11 @@ HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/
 | `/var/lib/pagella` | `blog.db`、静态页 `static/`、图片 `media/`、备份 `backup/` |
 | `/etc/pagella` | `config.toml` |
 
-备份：`docker exec pagella pagella backup`（或起一个临时容器 `docker run --rm -v pagella_data:/var/lib/pagella -v pagella_config:/etc/pagella izyw/pagella:0.6.4 pagella backup`），只备 `blog.db`，一致性副本写到卷里的 `/var/lib/pagella/backup/`。
+备份：`docker exec pagella pagella backup`（或起一个临时容器 `docker run --rm -v pagella_data:/var/lib/pagella -v pagella_config:/etc/pagella izyw/pagella:0.6.5 pagella backup`），只备 `blog.db`，一致性副本写到卷里的 `/var/lib/pagella/backup/`。
 
 ## 标签
 
-仓库只推送带版本号的标签，当前为 `0.6.4`（另有 `0.6.1`、`0.6.2`、`0.6.3` 三个旧版本），不提供 `latest`，请固定版本号使用。升级步骤与回滚见 <https://github.com/izyw/pagella/blob/main/UPGRADE.md>。
+仓库只推送带版本号的标签，当前为 `0.6.5`（另有 `0.6.1`、`0.6.2`、`0.6.3` 三个旧版本），不提供 `latest`，请固定版本号使用。升级步骤与回滚见 <https://github.com/izyw/pagella/blob/main/UPGRADE.md>。
 
 ## 定位与限制
 

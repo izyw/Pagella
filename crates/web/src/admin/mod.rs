@@ -568,7 +568,15 @@ where
     let Ok(_permit) = st.pw_sem.clone().try_acquire_owned() else {
         return None;
     };
-    tokio::task::spawn_blocking(f).await.ok()
+    // 口令校验的 argon2 内存在此阻塞线程上分配（单次可达数十 MB）。
+    // 结束时立即在该线程归还页，避免阻塞池线程堆长期滞留大块缓冲。
+    tokio::task::spawn_blocking(move || {
+        let out = f();
+        unsafe { libmimalloc_sys::mi_collect(true) };
+        out
+    })
+    .await
+    .ok()
 }
 
 async fn login_submit(a: &mut Actx) -> Response {

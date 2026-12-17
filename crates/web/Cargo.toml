@@ -33,6 +33,7 @@ tracing = { workspace = true }
 image = { workspace = true }
 zip = { workspace = true }
 percent-encoding = "2"
+libmimalloc-sys = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

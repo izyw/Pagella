@@ -28,12 +28,13 @@ impl Db {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_millis(busy_timeout_ms))
             .foreign_keys(true)
-            .pragma("mmap_size", "268435456")
-            .pragma("temp_store", "MEMORY")
-            .pragma("cache_size", "-32000")
-            .pragma("wal_autocheckpoint", "1000");
+            .pragma("mmap_size", "67108864")
+            .pragma("temp_store", "FILE")
+            .pragma("cache_size", "-4000")
+            .pragma("wal_autocheckpoint", "1000")
+            .pragma("journal_size_limit", "67108864");
         let pool = SqlitePoolOptions::new()
-            .max_connections(16)
+            .max_connections(8)
             .acquire_timeout(Duration::from_secs(10))
             .connect_with(opts)
             .await

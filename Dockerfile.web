@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# Pagella 反代镜像 pagella-web（0.6.4，规格见设计方案 v11 第 23.5.1 节）
+# Pagella 反代镜像 pagella-web（0.6.5，规格见设计方案 v11 第 23.5.1 节）
 #
 #   - 运行基：官方 nginx:1.28.0-bookworm（版本写死，同时记录在 README 与 CHANGELOG）
 #   - 构建阶段：debian:bookworm-slim 内取与运行基完全相同版本的 nginx 源码（校验 sha256），
@@ -15,7 +15,7 @@
 ARG NGINX_VERSION=1.28.0
 ARG NGINX_SHA256=c6b5c6b086c0df9d3ca3ff5e084c1d0ef909e6038279c71c1c3e985f576ff76a
 ARG NGX_BROTLI_COMMIT=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
-ARG APP_VERSION=0.6.4
+ARG APP_VERSION=0.6.5
 ARG GIT_SHA=unknown
 
 # ---------------------------------------------------------------------------
