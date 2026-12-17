@@ -121,6 +121,13 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let qmap = parse_pairs(&raw_query);
     let route = if path == "/search" || path == "/search/" {
         let q = qmap.get("q").cloned().unwrap_or_default();
+        // 超长搜索词快速失败：既不进搜索缓存/渲染闸门，也不做 FTS/LIKE 查询（攻击性超长 q 的唯一开销就是这一次长度检查）
+        if q.trim().chars().count() > render_public::SEARCH_Q_MAX_CHARS {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                &format!("搜索词过长（最多 {} 个字符）", render_public::SEARCH_Q_MAX_CHARS),
+            );
+        }
         let page = qmap.get("page").and_then(|p| p.parse::<u32>().ok()).unwrap_or(1).max(1);
         Route::Search { q, page }
     } else {
@@ -162,14 +169,18 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
                         _ => None,
                     },
                 };
-                if let Some(c) = found {
-                    let metas = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
-                    let target = render_public::permalink(&c, &site, render_public::first_category_slug(&metas));
-                    if target != p {
-                        return redirect_301(&target);
+                match found {
+                    Some(c) => {
+                        let metas = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+                        let target = render_public::permalink(&c, &site, render_public::first_category_slug(&metas));
+                        if target != p {
+                            return redirect_301(&target);
+                        }
+                        Route::BySlug { slug }
                     }
+                    // 已确认不存在：直接归入共享负缓存路由，不再交给渲染层重复查两次 content_by_slug
+                    None => Route::NotFound,
                 }
-                Route::BySlug { slug }
             }
         }
         r => r,
@@ -238,7 +249,7 @@ async fn serve_feed(st: &Arc<AppState>, atom: bool, headers: &HeaderMap) -> Resp
         })
         .await
     {
-        Ok((c, hit)) => respond_cached(&c, &ae, inm.as_deref(), if hit { "hit" } else { "miss" }),
+        Ok((c, outcome)) => respond_cached(&c, &ae, inm.as_deref(), outcome.as_str()),
         Err(e) => {
             tracing::error!("Feed 渲染失败: {e:#}");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
@@ -274,7 +285,7 @@ async fn serve_sitemap(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
         })
         .await
     {
-        Ok((c, hit)) => respond_cached(&c, &ae, inm.as_deref(), if hit { "hit" } else { "miss" }),
+        Ok((c, outcome)) => respond_cached(&c, &ae, inm.as_deref(), outcome.as_str()),
         Err(e) => {
             tracing::error!("Sitemap 渲染失败: {e:#}");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")
@@ -310,7 +321,7 @@ async fn serve_robots(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
         })
         .await
     {
-        Ok((c, hit)) => respond_cached(&c, &ae, inm.as_deref(), if hit { "hit" } else { "miss" }),
+        Ok((c, outcome)) => respond_cached(&c, &ae, inm.as_deref(), outcome.as_str()),
         Err(e) => {
             tracing::error!("robots.txt 渲染失败: {e:#}");
             text_response(StatusCode::INTERNAL_SERVER_ERROR, "500")

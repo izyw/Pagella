@@ -93,9 +93,71 @@ impl SiteOptions {
 pub struct Metrics {
     pub cache_hits: AtomicU64,
     pub cache_misses: AtomicU64,
+    pub cache_waits: AtomicU64,
     pub render_count: AtomicU64,
     pub plugin_calls: AtomicU64,
     pub plugin_failures: AtomicU64,
+}
+
+/// 单条内容的评论版本记录：`bump` 在防抖窗口内只登记 `pending_at`，读取时窗口已过才递增 `ver`。
+#[derive(Clone, Copy, Default)]
+pub struct CommentVer {
+    pub ver: u64,
+    /// 上次版本生效（缓存键变化）的时间；0 表示从未生效。
+    pub applied_at: i64,
+    /// 最近一次评论写入时间；`pending_at > applied_at` 表示有待生效的写入。
+    pub pending_at: i64,
+}
+
+/// 评论缓存失效去抖窗口（秒）：同一内容 2 秒内的多次评论合并为一次缓存失效。
+/// 评论高峰（数百条/秒）下逐条 `bump_comment_ver` 会让文章页缓存键持续变化、
+/// 触发单飞重渲染风暴；合并后该文章页每 2 秒最多重渲染一次，评论最多滞后 2 秒可见。
+pub const COMMENT_VER_DEBOUNCE_SECS: i64 = 2;
+
+#[derive(Default)]
+pub struct CommentVers {
+    map: HashMap<i64, CommentVer>,
+}
+
+impl CommentVers {
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// 读取版本号；若有待生效写入且距上次生效已超过防抖窗口，在这里惰性递增（无需后台任务）。
+    pub fn get(&mut self, cid: i64, now: i64) -> u64 {
+        let Some(cv) = self.map.get_mut(&cid) else {
+            return 0;
+        };
+        if cv.pending_at > cv.applied_at && now - cv.applied_at >= COMMENT_VER_DEBOUNCE_SECS {
+            cv.ver = cv.ver.wrapping_add(1);
+            cv.applied_at = now;
+        }
+        cv.ver
+    }
+
+    /// 登记一次评论写入：窗口外立即生效（版本 +1），窗口内只记 pending。
+    /// 返回 (当前版本号, 是否触发整体重置)。
+    pub fn bump(&mut self, cid: i64, now: i64) -> (u64, bool) {
+        let mut reset = false;
+        if self.map.len() > 65_536 {
+            // 版本号只会递增、条目不会自然消失：超上限时整体重置并清空页面缓存，
+            // 避免版本号回绕到 0 命中旧 c0 缓存。
+            self.map.clear();
+            reset = true;
+        }
+        let cv = self.map.entry(cid).or_insert(CommentVer { ver: 0, applied_at: 0, pending_at: 0 });
+        if cv.applied_at == 0 || now - cv.applied_at >= COMMENT_VER_DEBOUNCE_SECS {
+            cv.ver = cv.ver.wrapping_add(1);
+            cv.applied_at = now;
+        }
+        cv.pending_at = now;
+        (cv.ver, reset)
+    }
 }
 
 #[derive(Default)]
@@ -124,8 +186,8 @@ pub struct AppState {
     pub site: RwLock<SiteOptions>,
     /// 有效访问路径 → 内容 id 的内存索引（按 content_epoch 缓存；写路径变更后下次访问自动重建）。
     pub permalink_index: RwLock<Option<(i64, Arc<HashMap<String, i64>>)>>,
-    /// 每条内容的评论版本号：评论增/删/审核后 +1，仅使该内容页的 moka 键失效（不再 bump 全站 epoch）。
-    pub comment_vers: RwLock<HashMap<i64, u64>>,
+    /// 每条内容的评论版本号：评论增/删/审核后按 2 秒窗口去抖递增，仅使该内容页的 moka 键失效。
+    pub comment_vers: RwLock<CommentVers>,
     /// 静态落盘后台队列（去重 + 防抖 + 单飞，独立线程执行）。
     pub rebuild_q: Mutex<static_pages::RebuildQueue>,
     /// argon2 口令校验/哈希的全局并发闸门（防并发放大）。
@@ -207,7 +269,7 @@ impl AppState {
             backups_dir,
             site: RwLock::new(site),
             permalink_index: RwLock::new(None),
-            comment_vers: RwLock::new(HashMap::new()),
+            comment_vers: RwLock::new(CommentVers::default()),
             rebuild_q: Mutex::new(static_pages::RebuildQueue::default()),
             pw_sem: Arc::new(tokio::sync::Semaphore::new(pw_permits)),
             render_sem: Arc::new(tokio::sync::Semaphore::new(32)),
@@ -277,29 +339,33 @@ impl AppState {
     }
 
     /// 内容级评论版本号（moka 缓存键的一部分）。未评论过的内容为 0。
+    /// 评论高峰时版本号按 2 秒窗口去抖，窗口内的待生效写入在读取时惰性递增。
     pub fn comment_ver(&self, cid: i64) -> u64 {
-        self.comment_vers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&cid)
-            .copied()
-            .unwrap_or(0)
+        let t = now();
+        {
+            let g = self.comment_vers.read().unwrap_or_else(|e| e.into_inner());
+            match g.map.get(&cid) {
+                None => return 0,
+                Some(cv)
+                    if cv.pending_at <= cv.applied_at
+                        || t - cv.applied_at < COMMENT_VER_DEBOUNCE_SECS =>
+                {
+                    return cv.ver;
+                }
+                _ => {}
+            }
+        }
+        let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
+        g.get(cid, t)
     }
 
-    /// 评论增/删/审核后调用：只让该内容页的缓存键失效，不写库、不 bump 全站 epoch、不重建索引。
+    /// 评论增/删/审核后调用：只让该内容页的缓存键失效（2 秒内多次写入合并为一次），
+    /// 不写库、不 bump 全站 epoch、不重建索引。
     pub fn bump_comment_ver(&self, cid: i64) -> u64 {
-        let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
-        let mut reset = false;
-        if g.len() > 65_536 {
-            // 旧实现 retain(|_, v| *v > 0) 永远不删任何项（版本号只会递增）。
-            // 超上限时整体重置并清空页面缓存，避免版本号回绕到 0 命中旧 c0 缓存。
-            g.clear();
-            reset = true;
-        }
-        let e = g.entry(cid).or_insert(0);
-        *e = e.wrapping_add(1);
-        let v = *e;
-        drop(g);
+        let (v, reset) = {
+            let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
+            g.bump(cid, now())
+        };
         if reset {
             self.cache.clear();
         }
@@ -705,4 +771,43 @@ pub async fn current_admin_user(st: &AppState, headers: &axum::http::HeaderMap) 
         let _ = repo::session_touch(&st.db, &id_hash).await;
     }
     Some((user, id_hash))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn comment_vers_debounce_merges_bursts_and_applies_lazily() {
+        let mut cv = CommentVers::default();
+        // 首次写入立即生效（0 -> 1）
+        let (v, reset) = cv.bump(7, 1000);
+        assert_eq!(v, 1);
+        assert!(!reset);
+        assert_eq!(cv.get(7, 1000), 1);
+        // 防抖窗口内连续写入：版本不变，只登记 pending
+        let (v, _) = cv.bump(7, 1001);
+        assert_eq!(v, 1);
+        let (v, _) = cv.bump(7, 1001);
+        assert_eq!(v, 1);
+        assert_eq!(cv.get(7, 1001), 1);
+        // 距上次生效满 2 秒后读取：惰性生效（1 -> 2）
+        assert_eq!(cv.get(7, 1002), 2);
+        assert_eq!(cv.get(7, 1003), 2, "pending 已消化，不应重复递增");
+        // 窗口外的新写入立即生效（2 -> 3）
+        let (v, _) = cv.bump(7, 1004);
+        assert_eq!(v, 3);
+        // 其它内容互不影响
+        assert_eq!(cv.get(8, 1004), 0);
+        assert_eq!(cv.bump(8, 1004).0, 1);
+        // 超过上限整体重置
+        let mut big = CommentVers::default();
+        for cid in 0..=65_536 {
+            let (_, r) = big.bump(cid, 1000);
+            assert!(!r, "未超上限不应重置");
+        }
+        let (_, r) = big.bump(1, 1000);
+        assert!(r, "条目数超过 65,536 应触发整体重置");
+        assert_eq!(big.len(), 1);
+    }
 }

@@ -29,7 +29,7 @@ impl CachedResponse {
         let body: Bytes = body.into();
         let etag = etag_of(&body);
         let body_br = if br_enabled && body.len() >= 256 {
-            Bytes::from(compress_br(&body, 4))
+            Bytes::from(compress_br(&body, dynamic_br_quality(body.len())))
         } else {
             Bytes::new()
         };
@@ -93,6 +93,19 @@ pub fn lgwin_for(input_len: usize) -> u32 {
     }
 }
 
+/// 动态渲染（缓存未命中时同步压缩）的 brotli 质量档位：页面越大越降档。
+/// 0.6.5 固定 q=4；压测显示长稳阶段文章页/列表页变大后，渲染线程同步 q=4 压缩明显拖慢吞吐，
+/// 而 q=2/3 对 64KB 以上 HTML 的压缩率损失很小（静态落盘仍用 q=11，不受影响）。
+pub fn dynamic_br_quality(input_len: usize) -> u32 {
+    if input_len >= 256 * 1024 {
+        2
+    } else if input_len >= 64 * 1024 {
+        3
+    } else {
+        4
+    }
+}
+
 pub fn compress_br(data: &[u8], quality: u32) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() / 2 + 32);
     {
@@ -120,26 +133,57 @@ pub struct PageCache {
     max_bytes: u64,
 }
 
+/// 取缓存结果的三种来源（指标口径）：
+/// - `Hit`：调用前条目已在缓存中；
+/// - `Miss`：本次调用执行了 `init`（渲染/查询）；
+/// - `Wait`：同 key 已有请求在执行 `init`，本次调用等待并复用了它的结果（单飞等待者）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CacheOutcome {
+    Hit,
+    Miss,
+    Wait,
+}
+
+impl CacheOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheOutcome::Hit => "hit",
+            CacheOutcome::Miss => "miss",
+            CacheOutcome::Wait => "wait",
+        }
+    }
+}
+
 async fn get_or_try_in<F, Fut>(
     cache: &moka::future::Cache<String, Arc<CachedResponse>>,
     key: &str,
     init: F,
-) -> Result<(Arc<CachedResponse>, bool), String>
+) -> Result<(Arc<CachedResponse>, CacheOutcome), String>
 where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<CachedResponse, String>>,
 {
     // try_get_with 会合并同 key 并发求值；用 AtomicBool 判断本次是否走了 init。
-    let hit = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let hit2 = hit.clone();
+    // 旧实现把「等待他人求值」也记为 hit（hit 标志保持 true），导致大量 0.7–1.2s 的
+    // 单飞等待在指标/日志里显示成慢 hit，掩盖了真实的未命中重渲染。
+    let existed = cache.get(key).await.is_some();
+    let ran_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_init2 = ran_init.clone();
     let v = cache
         .try_get_with(key.to_string(), async move {
-            hit2.store(false, std::sync::atomic::Ordering::SeqCst);
+            ran_init2.store(true, std::sync::atomic::Ordering::SeqCst);
             init().await.map(Arc::new)
         })
         .await
         .map_err(|e| format!("{e}"))?;
-    Ok((v, hit.load(std::sync::atomic::Ordering::SeqCst)))
+    let outcome = if ran_init.load(std::sync::atomic::Ordering::SeqCst) {
+        CacheOutcome::Miss
+    } else if existed {
+        CacheOutcome::Hit
+    } else {
+        CacheOutcome::Wait
+    };
+    Ok((v, outcome))
 }
 
 /// 单条缓存实际占用估算：key + 响应结构/头部/ETag/Content-Type + 原始体 + br 压缩体 + 固定开销。
@@ -174,12 +218,12 @@ impl PageCache {
         PageCache { inner, search, max_bytes: mb }
     }
 
-    /// 页面缓存单飞：同 key 并发只执行一次 `init`。返回 (值, 是否命中)。
+    /// 页面缓存单飞：同 key 并发只执行一次 `init`。返回 (值, 来源: hit / miss / wait)。
     pub async fn get_or_try<F, Fut>(
         &self,
         key: &str,
         init: F,
-    ) -> Result<(Arc<CachedResponse>, bool), String>
+    ) -> Result<(Arc<CachedResponse>, CacheOutcome), String>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CachedResponse, String>>,
@@ -187,12 +231,12 @@ impl PageCache {
         get_or_try_in(&self.inner, key, init).await
     }
 
-    /// 搜索结果缓存（30 秒 TTL）：同查询并发单飞。返回 (值, 是否命中)。
+    /// 搜索结果缓存（30 秒 TTL）：同查询并发单飞。返回 (值, 来源: hit / miss / wait)。
     pub async fn get_or_try_search<F, Fut>(
         &self,
         key: &str,
         init: F,
-    ) -> Result<(Arc<CachedResponse>, bool), String>
+    ) -> Result<(Arc<CachedResponse>, CacheOutcome), String>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CachedResponse, String>>,
@@ -273,12 +317,12 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!hit1);
+        assert_eq!(hit1, CacheOutcome::Miss);
         let (_, hit2) = c
             .get_or_try("k", || async { panic!("不应重复求值") })
             .await
             .unwrap();
-        assert!(hit2);
+        assert_eq!(hit2, CacheOutcome::Hit);
         assert_eq!(v1.body_raw.len(), 1024);
         assert!(!v1.body_br.is_empty());
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -317,6 +361,54 @@ mod tests {
         assert_eq!(lgwin_for(128 * 1024), 18);
         assert_eq!(lgwin_for(512 * 1024), 20);
         assert_eq!(lgwin_for(4 * 1024 * 1024), 22);
+    }
+
+    #[test]
+    fn dynamic_br_quality_shifts_by_size() {
+        assert_eq!(dynamic_br_quality(0), 4);
+        assert_eq!(dynamic_br_quality(64 * 1024 - 1), 4);
+        assert_eq!(dynamic_br_quality(64 * 1024), 3);
+        assert_eq!(dynamic_br_quality(256 * 1024 - 1), 3);
+        assert_eq!(dynamic_br_quality(256 * 1024), 2);
+    }
+
+    #[tokio::test]
+    async fn single_flight_waiter_is_reported_as_wait() {
+        let c = Arc::new(PageCache::new(1024 * 1024));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let c1 = c.clone();
+        let started1 = started.clone();
+        let release1 = release.clone();
+        let t1 = tokio::spawn(async move {
+            c1.get_or_try("k", || async move {
+                started1.notify_one();
+                release1.notified().await;
+                Ok(CachedResponse::html(200, "x".repeat(512), "no-store", None, false))
+            })
+            .await
+            .unwrap()
+        });
+        started.notified().await;
+        // 第二个调用与 init 并发：自身不执行 init，属于等待者
+        let c2 = c.clone();
+        let t2 = tokio::spawn(async move {
+            c2.get_or_try("k", || async { panic!("等待者不应重复求值") })
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        release.notify_one();
+        let r1 = t1.await.unwrap();
+        let r2 = t2.await.unwrap();
+        assert_eq!(r1.1, CacheOutcome::Miss, "首个调用应为 miss");
+        assert_eq!(r2.1, CacheOutcome::Wait, "同 key 等待者应为 wait 而不是 hit");
+        // 之后再取才是真正的 hit
+        let (_, r3) = c
+            .get_or_try("k", || async { panic!("不应重复求值") })
+            .await
+            .unwrap();
+        assert_eq!(r3, CacheOutcome::Hit);
     }
 
     #[tokio::test]

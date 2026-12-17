@@ -11,12 +11,14 @@ use pagella_core::util::{fmt_rfc3339, fmt_rss, ip_prefix, now, tz_parse};
 use pagella_core::version::{APP_VERSION, RENDERER_VERSION};
 use pagella_theme::ThemeRuntime;
 
-use crate::cache::CachedResponse;
+use crate::cache::{CacheOutcome, CachedResponse};
 use crate::http_util::csp_with_nonce;
 use crate::AppState;
 
 pub const CC_PAGE: &str = "public, max-age=0, must-revalidate";
 pub const CC_FEED: &str = "public, max-age=300";
+/// 搜索词最大长度（字符）：超过直接 400 快速失败，不进渲染队列、不做 FTS/LIKE 查询。
+pub const SEARCH_Q_MAX_CHARS: usize = 64;
 
 /// 公开路由（解析后的形态）。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,8 +179,10 @@ impl Route {
     }
 
     /// 是否进 moka 缓存（search 为 no-store，不进）。
+    /// 404 也进缓存：所有未命中路径的 `NotFound` 共享同一个缓存键（`/__404`），
+    /// 第一次渲染后其余唯一 404 路径直接命中，不再逐个进入渲染闸门。
     pub fn is_cacheable(&self) -> bool {
-        !matches!(self, Route::Search { .. } | Route::NotFound)
+        !matches!(self, Route::Search { .. })
     }
 }
 
@@ -207,6 +211,9 @@ pub struct RenderCtx {
     pub tz: String,
     pub user: Option<User>,
     pub count_view: bool,
+    /// 是否需要生成响应用的 br 压缩体：动态请求页需要；静态重建只用 `body_raw` 写盘
+    /// （落盘 `.br` 由 `write_page` 以 q=11 单独压缩），渲染时再压一遍 q=4 纯属浪费 CPU。
+    pub br: bool,
     /// 模板变量 `now_ts`（评论表单 `_ts` 隐藏域，防「提交过快/表单过期」）：动态页为渲染时刻；
     /// 静态页按天取整（见 `for_static`），使同一天内重复重建产物逐字节一致、ETag 稳定。
     pub now_ts: i64,
@@ -223,6 +230,7 @@ impl RenderCtx {
             tz: tz.to_string(),
             user: None,
             count_view: true,
+            br: true,
             now_ts: t - t.rem_euclid(86400) - 60,
         }
     }
@@ -238,6 +246,7 @@ impl RenderCtx {
             tz: tz.to_string(),
             user: None,
             count_view: false,
+            br: false,
             now_ts,
         }
     }
@@ -487,9 +496,9 @@ fn flatten_comments(mut list: Vec<Comment>, content_author_id: i64) -> Vec<Value
 }
 
 /// 缓存键的评论变体：评论只影响部分页面，不再全站 bump epoch。
-/// - 内容页：按该内容的评论版本号失效（评论增删审后立即生效）；
+/// - 内容页：按该内容的评论版本号失效（版本号按 2 秒窗口去抖，评论增删审后最多滞后 2 秒生效）；
 /// - 列表页（首页/分类/标签/归档）：按 5 秒时间桶失效（卡片上的评论数最多滞后 5 秒，与静态页口径一致）；
-/// - 其它（如未解析出 id 的路由）：固定值。
+/// - 其它（如 404）：固定值（所有 404 共享同一个缓存键）。
 fn cache_variant(st: &AppState, route: &Route) -> String {
     match route {
         Route::ByPath { id, .. } | Route::PostById { id, .. } if *id > 0 => {
@@ -505,17 +514,26 @@ fn cache_variant(st: &AppState, route: &Route) -> String {
     }
 }
 
-fn note_cache_stat(st: &AppState, hit: bool) -> &'static str {
-    if hit {
-        st.stats
-            .cache_hits
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        "hit"
-    } else {
-        st.stats
-            .cache_misses
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        "miss"
+fn note_cache_stat(st: &AppState, outcome: CacheOutcome) -> &'static str {
+    match outcome {
+        CacheOutcome::Hit => {
+            st.stats
+                .cache_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "hit"
+        }
+        CacheOutcome::Miss => {
+            st.stats
+                .cache_misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "miss"
+        }
+        CacheOutcome::Wait => {
+            st.stats
+                .cache_waits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            "wait"
+        }
     }
 }
 
@@ -535,6 +553,7 @@ pub async fn render_route(
             tz: rc.tz.clone(),
             user: rc.user.clone(),
             count_view: rc.count_view,
+            br: rc.br,
             now_ts: rc.now_ts,
         };
         if let Route::Search { q, page } = route {
@@ -550,17 +569,17 @@ pub async fn render_route(
             );
             let st2 = st.clone();
             let route2 = route.clone();
-            let (res, hit) = st
+            let (res, outcome) = st
                 .cache
                 .get_or_try_search(&key, || async move {
                     let st3 = st2.clone();
-                    render_uncached(&st3, &route2, &rc2)
+                    render_uncached(&st3, &route2, &rc2, true)
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let status = note_cache_stat(st, hit);
+            let status = note_cache_stat(st, outcome);
             return Ok(((*res).clone(), status));
         }
         if route.is_cacheable() {
@@ -574,34 +593,46 @@ pub async fn render_route(
             );
             let st2 = st.clone();
             let route2 = route.clone();
-            let (res, hit) = st
+            let (res, outcome) = st
                 .cache
                 .get_or_try(&key, || async move {
                     let st3 = st2.clone();
-                    render_uncached(&st3, &route2, &rc2)
+                    render_uncached(&st3, &route2, &rc2, true)
                         .await
                         .map_err(|e| format!("{e:#}"))
                 })
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let status = note_cache_stat(st, hit);
+            let status = note_cache_stat(st, outcome);
             return Ok(((*res).clone(), status));
         }
     }
-    let c = render_uncached(st, route, rc).await?;
+    let c = render_uncached(st, route, rc, allow_cache).await?;
     Ok((c, "bypass"))
 }
 
 /// 缓存未命中统一入口：匿名静态候选页若落盘文件缺失，交给独立静态重建线程补建，
 /// 绝不在 HTTP 请求线程同步写文件/做 q=11 压缩（0.6.4 压测中这是高并发卡顿数秒的直接原因）。
-async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> Result<CachedResponse> {
+/// `use_permit`：请求路径的渲染受 `render_sem` 并发闸门约束；静态重建（`allow_cache=false`）
+/// 只在独立 `pagella-static` 单线程里串行执行，天然单并发，不再占用请求渲染的并发预算。
+async fn render_uncached(
+    st: &Arc<AppState>,
+    route: &Route,
+    rc: &RenderCtx,
+    use_permit: bool,
+) -> Result<CachedResponse> {
     // 限制同时进行的动态渲染/压缩数量：600 并发缓存未命中时避免内存随并发线性膨胀。
-    let _permit = st
-        .render_sem
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
+    let _permit = if use_permit {
+        Some(
+            st.render_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("渲染并发闸门已关闭"))?,
+        )
+    } else {
+        None
+    };
     let c = render_uncached_core(st, route, rc).await?;
     if rc.count_view
         && c.status == 200
@@ -710,7 +741,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), st.cfg.cache.static_br);
+            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
         }
         Route::BySlug { slug } => {
@@ -791,7 +822,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), st.cfg.cache.static_br);
+            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
         }
         Route::Archives { page } => render_listing(
@@ -899,7 +930,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             );
             let html = rt.render("index.html", &ctx)?;
             // 浏览器侧 no-store（不落盘）；服务端由 render_route 放进 30s TTL 的搜索结果缓存，并生成 br 压缩体
-            Ok(CachedResponse::html(200, html, "no-store", Some(&csp), st.cfg.cache.static_br))
+            Ok(CachedResponse::html(200, html, "no-store", Some(&csp), rc.br && st.cfg.cache.static_br))
         }
         Route::NotFound => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
     }
@@ -971,7 +1002,7 @@ fn search_card(h: &SearchHit, site: &crate::SiteOptions, category_slug: &str) ->
 async fn render_listing(
     st: &Arc<AppState>,
     route: &Route,
-    _rc: &RenderCtx,
+    rc: &RenderCtx,
     site: &crate::SiteOptions,
     rt: &ThemeRuntime,
     tz: chrono_tz::Tz,
@@ -1042,7 +1073,7 @@ async fn render_listing(
         }),
     );
     let html = rt.render("index.html", &ctx)?;
-    let c = CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br);
+    let c = CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br);
     Ok(c)
 }
 
@@ -1167,7 +1198,7 @@ async fn render_content(
             .await;
     }
     let _ = tz;
-    Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), st.cfg.cache.static_br))
+    Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
 }
 
 /// 从入库 HTML 重建 TOC（h2/h3 的 id 与文本）。
@@ -1456,6 +1487,7 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         .collect();
     let (mem_events, mem_login_fails, mem_pending_2fa) = st.mem_stats();
     let comment_vers = st.comment_vers.read().unwrap_or_else(|e| e.into_inner()).len();
+    let cache_waits = st.stats.cache_waits.load(std::sync::atomic::Ordering::Relaxed);
     let mut v = json!({
         "status": if db_ok { "ok" } else { "degraded" },
         "version": APP_VERSION,
@@ -1465,6 +1497,7 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         "db": if db_ok { "ok" } else { "error" },
         "cache_entries": entries,
         "cache_hit_rate": (rate * 1000.0).round() / 1000.0,
+        "cache_waits": cache_waits,
         "cache_weighted_bytes": st.cache.weighted_size(),
         "cache_max_bytes": st.cache.max_bytes(),
         "search_entries": st.cache.search_entry_count(),

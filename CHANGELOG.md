@@ -2,6 +2,31 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.8] - 2026-12-18
+
+高强度压测暴露的四项瓶颈收口：评论写风暴下的缓存反复失效、单飞等待被误记为命中、404 与超长搜索词占满渲染队列、静态重建占用请求渲染预算。数据 schema 仍为 3，主题接口 1、插件接口 1 不变；无迁移。
+
+### Changed
+
+- **评论失效 2 秒去抖**：`comment_vers` 由 `HashMap<i64, u64>` 改为 `CommentVers`（`CommentVer { ver, applied_at, pending_at }`）。`bump` 在窗口外立即把版本号 +1，窗口内只记录 `pending_at`；读取方按 `now - applied_at >= COMMENT_VER_DEBOUNCE_SECS (2)` 惰性生效，无后台任务。一篇文章短时间多条评论合并为一次缓存失效，不再逐条清掉文章页缓存。
+- **缓存来源改为三态 `CacheOutcome`**：`get_or_try_in` 区分 `Miss`（本次执行了渲染）、`Hit`（直接取到）、`Wait`（未执行渲染，等到了并发的单飞结果）；新增 `Metrics.cache_waits`、`/healthz` 的 `cache_waits` 字段与访问日志 `cache:"wait"`。原先等待者被记作 hit，掩盖了真实未命中量。
+- **404 共享负缓存**：`is_cacheable()` 不再排除 `Route::NotFound`，所有 404 共用 `p:.../__404:-:c0` 一个缓存条目（仍受 TTL 约束）；`Route::BySlug` 在路由阶段确认 slug 不存在时直接转 `NotFound`，不再进渲染层重复查两次 `content_by_slug`。
+- **搜索词长度上限**：`SEARCH_Q_MAX_CHARS = 64`（`trim` 后按字符计）；超过上限的 `GET /search/?q=…` 在路由阶段直接返回 400「搜索词过长（最多 64 个字符）」，不进渲染闸门、不查 FTS/LIKE、不写搜索缓存。
+- **静态重建不占请求渲染预算**：`render_uncached(..., use_permit)`，只有请求路径（含缓存未命中的渲染）申请全局 `render_sem`（32 并发）；`pagella-static` 后台补建线程（`allow_cache=false`）不再占用该预算。
+- **动态渲染 br 按体积降档**：`dynamic_br_quality(len)`：≥256KB 用 q=2、≥64KB 用 q=3、其余 q=4。静态重建渲染不再额外压一份 br（`RenderCtx.br=false`，落盘 `.br` 仍由静态写页以 q=11 生成）。
+
+### Fixed
+
+- 1000 并发混合压测中恶意路径（随机 404 / 超长 slug / 超长搜索词 / 超长 POST 路径）把渲染队列占满导致整站卡在 5s 级超时的问题：abuse 阶段由 435.8 升至 9,780.9 rps（约 22 倍），p99 由 4,933.7ms 降到 255.3ms。
+- 60 秒长时混合压测吞吐由 2,222.8 升至 6,974.9 rps（约 3.1 倍），p99 由 1,853.7ms 降到 1,375.1ms。
+- 新增 `dynamic_br_quality_shifts_by_size`、`single_flight_waiter_is_reported_as_wait`、`comment_vers_debounce_merges_bursts_and_applies_lazily` 单元测试。
+
+### Notes
+
+- 评论提交后文章页（含评论数 / 新版块）最长约 2 秒后才反映新评论，属去抖预期；后台编辑等其它失效路径仍即时生效。
+- 404 页由全站共享一个缓存条目，页内按天派生的 CSP nonce 对所有 404 相同（既有匿名渲染设计，未改动）。
+- 升级只需替换二进制 / 拉取 `0.6.8` 镜像，配置与数据库无需改动。
+
 ## [0.6.7] - 2026-12-17
 
 双镜像并为单镜像：只需拉一个 `izyw/pagella`，Pagella 程序与 Nginx 反代（ngx_brotli、HTTP/3、静态页直出）在同一个容器里；`izyw/pagella-web` 退役，Caddy 降级档（simple）与 `--profile` 一并移除。

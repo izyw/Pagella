@@ -76,7 +76,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").contains("no-store"));
     let txt = body_text(resp).await;
-    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":3", "\"version\":\"0.6.7\"", "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
+    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":3", "\"version\":\"0.6.8\"", "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
         assert!(txt.contains(key), "healthz 缺字段 {key}：{txt}");
     }
 
