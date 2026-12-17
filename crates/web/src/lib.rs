@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use axum::extract::{Request, State};
@@ -124,6 +124,12 @@ pub struct AppState {
     pub site: RwLock<SiteOptions>,
     /// 有效访问路径 → 内容 id 的内存索引（按 content_epoch 缓存；写路径变更后下次访问自动重建）。
     pub permalink_index: RwLock<Option<(i64, Arc<HashMap<String, i64>>)>>,
+    /// 每条内容的评论版本号：评论增/删/审核后 +1，仅使该内容页的 moka 键失效（不再 bump 全站 epoch）。
+    pub comment_vers: RwLock<HashMap<i64, u64>>,
+    /// 静态落盘后台队列（去重 + 防抖 + 单飞，独立线程执行）。
+    pub rebuild_q: Mutex<static_pages::RebuildQueue>,
+    /// argon2 口令校验/哈希的全局并发闸门（防并发放大）。
+    pub pw_sem: Arc<tokio::sync::Semaphore>,
     pub started_at: i64,
     pub req_counter: AtomicU64,
     pub stats: Metrics,
@@ -183,6 +189,7 @@ impl AppState {
         let enabled = plugins.reload(&db).await?;
         tracing::info!("插件：已启用且可执行 {enabled} 个");
         let cache = PageCache::new(cfg.cache.cache_max_bytes);
+        let pw_permits = cfg.security.argon2_max_concurrency.clamp(1, 64);
         Ok(Arc::new(AppState {
             cfg,
             db,
@@ -198,6 +205,9 @@ impl AppState {
             backups_dir,
             site: RwLock::new(site),
             permalink_index: RwLock::new(None),
+            comment_vers: RwLock::new(HashMap::new()),
+            rebuild_q: Mutex::new(static_pages::RebuildQueue::default()),
+            pw_sem: Arc::new(tokio::sync::Semaphore::new(pw_permits)),
             started_at: now(),
             req_counter: AtomicU64::new(0),
             stats: Metrics::default(),
@@ -258,16 +268,73 @@ impl AppState {
         self.plugins.reload(&self.db).await
     }
 
-    /// 写入/保存类操作后的统一收尾：刷新静态落盘（后台重建）并清理 `static.old.*`。
-    pub fn spawn_static_rebuild(self: &Arc<Self>) {
-        let st = self.clone();
-        tokio::spawn(async move {
-            match static_pages::rebuild_all(&st).await {
-                Ok(n) => tracing::info!("静态落盘重建完成：{n} 页"),
-                Err(e) => tracing::warn!("静态落盘重建失败：{e:#}"),
+    /// 内容级评论版本号（moka 缓存键的一部分）。未评论过的内容为 0。
+    pub fn comment_ver(&self, cid: i64) -> u64 {
+        self.comment_vers
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cid)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 评论增/删/审核后调用：只让该内容页的缓存键失效，不写库、不 bump 全站 epoch、不重建索引。
+    pub fn bump_comment_ver(&self, cid: i64) -> u64 {
+        let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
+        if g.len() > 65_536 {
+            g.retain(|_, v| *v > 0);
+        }
+        let e = g.entry(cid).or_insert(0);
+        *e = e.wrapping_add(1);
+        *e
+    }
+
+    /// 入队后台静态重建任务：`full` 为全量，否则增量路径集合；`delay` 为防抖窗口。
+    /// 只入队不等待，同一时刻最多一个 worker（独立线程），触发方不会阻塞在渲染/压缩上。
+    fn enqueue_rebuild(self: &Arc<Self>, full: bool, paths: Vec<String>, delay: Duration) {
+        let need_spawn = {
+            let mut q = self.rebuild_q.lock().unwrap_or_else(|e| e.into_inner());
+            let due = Instant::now() + delay;
+            if full {
+                q.full_due = Some(match q.full_due {
+                    Some(old) if old <= due => old,
+                    _ => due,
+                });
+                // 全量会覆盖所有增量路径，清掉冗余的增量项
+                q.paths.clear();
+            } else {
+                for p in paths {
+                    let keep = match q.paths.get(&p) {
+                        Some(old) if *old <= due => *old,
+                        _ => due,
+                    };
+                    q.paths.insert(p, keep);
+                }
             }
-            static_pages::cleanup_old(&st);
-        });
+            if q.worker_running {
+                false
+            } else {
+                q.worker_running = true;
+                true
+            }
+        };
+        if need_spawn {
+            static_pages::spawn_rebuild_worker(self.clone());
+        }
+    }
+
+    /// 全量重建静态落盘（短防抖合并突发触发；换主题/改设置/后台保存等全站级变更用）。
+    pub fn spawn_static_rebuild(self: &Arc<Self>) {
+        self.enqueue_rebuild(true, Vec::new(), static_pages::FULL_REBUILD_DEBOUNCE);
+    }
+
+    /// 局部重建指定规范路径（评论变动等只影响少数页面的写路径用；攒 5 秒合并处理）。
+    pub fn schedule_static_paths(self: &Arc<Self>, paths: impl IntoIterator<Item = String>) {
+        let paths: Vec<String> = paths.into_iter().filter(|p| !p.is_empty()).collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.enqueue_rebuild(false, paths, static_pages::PATH_REBUILD_DEBOUNCE);
     }
 
     /// 固定窗口限频：window_sec 内最多 max 次。返回 true 表示放行。
@@ -288,10 +355,15 @@ impl AppState {
 
     /// 登录失败锁定：15 分钟内 5 次失败即锁定。
     pub fn login_is_locked(&self, key: &str) -> bool {
+        self.login_is_locked_max(key, 5)
+    }
+
+    /// 指定阈值的登录失败锁定（同 IP 维度 5 次；用户名全局维度可设更高阈值）。
+    pub fn login_is_locked_max(&self, key: &str, max: u32) -> bool {
         let t = now();
         let g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
         match g.login_fails.get(key) {
-            Some((n, first)) => *n >= 5 && t - *first < 900,
+            Some((n, first)) => *n >= max && t - *first < 900,
             None => false,
         }
     }
@@ -299,6 +371,10 @@ impl AppState {
     pub fn login_record_fail(&self, key: &str) -> u32 {
         let t = now();
         let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
+        if g.login_fails.len() > 4096 {
+            let cutoff = t - 900;
+            g.login_fails.retain(|_, (_, first)| *first >= cutoff);
+        }
         let e = g.login_fails.entry(key.to_string()).or_insert((0, t));
         if t - e.1 >= 900 {
             *e = (0, t);
@@ -396,16 +472,18 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     if let Ok(v) = HeaderValue::from_str(&req_id) {
         h.insert(header::HeaderName::from_static("x-request-id"), v);
     }
-    tracing::info!(
-        target: "pagella::http",
-        req_id = %req_id,
-        method = %method,
-        path = %path,
-        status = status.as_u16(),
-        dur_ms,
-        cache = cache_status,
-        "http"
-    );
+    if st.cfg.log.access {
+        tracing::info!(
+            target: "pagella::http",
+            req_id = %req_id,
+            method = %method,
+            path = %path,
+            status = status.as_u16(),
+            dur_ms,
+            cache = cache_status,
+            "http"
+        );
+    }
     resp
 }
 

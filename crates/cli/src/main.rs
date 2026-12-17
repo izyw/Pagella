@@ -241,13 +241,68 @@ fn resolve_share_dir() -> PathBuf {
     PathBuf::from("share")
 }
 
+/// 非阻塞日志 writer：每条事件格式化后的字节经有界 channel 交给独立 OS 线程写 stdout。
+/// 队列满时直接丢弃该条日志（不阻塞、不等待），避免 stdout 重定向到慢磁盘/管道时拖住业务线程。
+struct AsyncLogWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl Write for AsyncLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = self.tx.try_send(buf.to_vec());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct AsyncLogMakeWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for AsyncLogMakeWriter {
+    type Writer = AsyncLogWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        AsyncLogWriter { tx: self.tx.clone() }
+    }
+}
+
+/// 日志队列容量（条）。每条访问日志约 100–300 字节，16384 条约几 MB 上限。
+const LOG_QUEUE_CAP: usize = 16384;
+
 fn init_tracing(cfg: &Config) {
     let level = std::env::var("RUST_LOG").unwrap_or_else(|_| cfg.log.level.clone());
-    let builder = tracing_subscriber::fmt().with_env_filter(
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .or_else(|_| tracing_subscriber::EnvFilter::try_new(&level))
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-    );
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CAP);
+    let _ = std::thread::Builder::new().name("pagella-log".into()).spawn(move || {
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+        while let Ok(first) = rx.recv() {
+            buf.clear();
+            buf.extend_from_slice(&first);
+            // 能合并多少算多少，减少 write/flush 系统调用
+            while buf.len() < 256 * 1024 {
+                match rx.try_recv() {
+                    Ok(next) => buf.extend_from_slice(&next),
+                    Err(_) => break,
+                }
+            }
+            // 只在写这一段持有 stdout 锁：等待日志时不持锁，否则主线程的 println! 会饿死
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            if out.write_all(&buf).is_err() {
+                break;
+            }
+            let _ = out.flush();
+        }
+    });
+    let builder = tracing_subscriber::fmt()
+        .with_writer(AsyncLogMakeWriter { tx })
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .or_else(|_| tracing_subscriber::EnvFilter::try_new(&level))
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        );
     if cfg.log.json {
         let _ = builder.json().try_init();
     } else {

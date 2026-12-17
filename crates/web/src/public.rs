@@ -27,8 +27,14 @@ pub fn request_tokens(
     }
     let _ = headers;
     let t = now();
-    // 公开页使用无状态令牌（不绑 Cookie），使页面可安全进入 moka / Tier 0 静态页
-    (nonce, make_csrf_stateless(&st.cfg.security.secret_key, t), None)
+    // 公开页使用无状态令牌（不绑 Cookie），使页面可安全进入 moka / Tier 0 静态页；
+    // 时间戳按天取整：同一天内重复渲染字节一致，ETag 不随 5 秒缓存桶/重建抖动（跨天由 365 天 TTL 兼容）。
+    // CSP nonce 同样按天由密钥派生（与静态落盘共用），避免内联脚本的 nonce 逐次渲染变化导致 ETag 抖动。
+    (
+        page_nonce_day(&st.cfg.security.secret_key, t),
+        make_csrf_stateless_day(&st.cfg.security.secret_key, t),
+        None,
+    )
 }
 
 pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
@@ -588,6 +594,55 @@ fn count_links(text: &str) -> usize {
     n
 }
 
+/// 评论区变动会影响到的静态页：文章页本身 + 可能展示其评论数的列表页（首页/归档/年月/所属分类与标签第 1 页）。
+/// 只列候选项，内容未变的页面由 `write_page` 比对跳过，不会重写/重压缩。
+fn comment_static_paths(
+    st: &AppState,
+    content: &Content,
+    metas: &[pagella_core::models::Meta],
+    site: &crate::SiteOptions,
+) -> Vec<String> {
+    if !st.cfg.cache.static_pages {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let cat = render_public::first_category_slug(metas);
+    out.push(render_public::permalink(content, site, cat));
+    if content.r#type == "post" {
+        out.push("/".to_string());
+        out.push("/archives/".to_string());
+        let tz = pagella_core::util::tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+        let y = pagella_core::util::fmt_local(content.created_at, tz, "%Y");
+        let m = pagella_core::util::fmt_local(content.created_at, tz, "%m");
+        out.push(format!("/archives/{y}/"));
+        out.push(format!("/archives/{y}/{m}/"));
+        for meta in metas {
+            match meta.r#type.as_str() {
+                "category" => out.push(format!("/category/{}/", meta.slug)),
+                "tag" => out.push(format!("/tag/{}/", meta.slug)),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// 后台评论变动（审核 / 删除）后的局部失效：与公开提交评论（`comment_post`）同口径——
+/// 只让该内容页的 moka 缓存键失效，并把受影响的静态页入队攒 5 秒局部更新；
+/// 不再 bump 全站 epoch / 全量重建。
+pub async fn invalidate_after_comment_change(st: &Arc<AppState>, cid: i64) {
+    st.bump_comment_ver(cid);
+    let site = st.site_opts();
+    let Ok(Some(content)) = repo::content_by_id(&st.db, cid).await else {
+        st.spawn_static_rebuild();
+        return;
+    };
+    let metas = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
+    st.schedule_static_paths(comment_static_paths(st, &content, &metas, &site));
+}
+
 async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     let (parts, body) = req.into_parts();
     let headers = parts.headers;
@@ -610,10 +665,8 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         return text_response(StatusCode::FORBIDDEN, "该文章不允许评论");
     }
     let site = st.site_opts();
-    let back = {
-        let metas = repo::rels_for_content(&st.db, content.id).await.unwrap_or_default();
-        render_public::permalink(&content, &site, render_public::first_category_slug(&metas))
-    };
+    let metas = repo::rels_for_content(&st.db, content.id).await.unwrap_or_default();
+    let back = render_public::permalink(&content, &site, render_public::first_category_slug(&metas));
 
     // 3) 蜜罐与时间戳
     let hp = form.get("_hp").map(|s| s.trim()).unwrap_or("");
@@ -708,8 +761,10 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         }
     };
     let _ = repo::recompute_comments_num(&st.db, cid).await;
-    let _ = st.bump_epoch().await;
-    st.spawn_static_rebuild();
+    // 评论写路径不再 bump 全站 epoch / 全量重建：
+    // 只让该内容页的 moka 键失效（comment_ver），受影响的静态页入队攒 5 秒局部更新（去重 + 单飞 + 独立线程）。
+    st.bump_comment_ver(cid);
+    st.schedule_static_paths(comment_static_paths(&st, &content, &metas, &site));
     let payload = serde_json::json!({
         "id": new_id,
         "post_id": cid,

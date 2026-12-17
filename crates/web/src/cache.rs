@@ -88,25 +88,59 @@ pub fn compress_br(data: &[u8], quality: u32) -> Vec<u8> {
     out
 }
 
+/// 搜索结果缓存：短 TTL + 独立容量上限，命中后免 FTS/LIKE 查询与模板渲染，并可返回 br 压缩体。
+/// 响应头仍为 `Cache-Control: no-store`（浏览器不缓存），这里只是服务端对相同查询的短期结果缓存。
+pub const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+pub const SEARCH_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
 /// moka 页面缓存。
 pub struct PageCache {
     inner: moka::future::Cache<String, Arc<CachedResponse>>,
+    search: moka::future::Cache<String, Arc<CachedResponse>>,
     max_bytes: u64,
+}
+
+async fn get_or_try_in<F, Fut>(
+    cache: &moka::future::Cache<String, Arc<CachedResponse>>,
+    key: &str,
+    init: F,
+) -> Result<(Arc<CachedResponse>, bool), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<CachedResponse, String>>,
+{
+    // try_get_with 会合并同 key 并发求值；用 AtomicBool 判断本次是否走了 init。
+    let hit = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hit2 = hit.clone();
+    let v = cache
+        .try_get_with(key.to_string(), async move {
+            hit2.store(false, std::sync::atomic::Ordering::SeqCst);
+            init().await.map(Arc::new)
+        })
+        .await
+        .map_err(|e| format!("{e}"))?;
+    Ok((v, hit.load(std::sync::atomic::Ordering::SeqCst)))
 }
 
 impl PageCache {
     pub fn new(max_bytes: u64) -> Self {
         let mb = max_bytes.max(1024 * 1024);
+        let weigher = |_k: &String, v: &Arc<CachedResponse>| -> u32 {
+            (v.body_raw.len() + v.body_br.len() + 64).min(u32::MAX as usize) as u32
+        };
         let inner = moka::future::Cache::builder()
-            .weigher(|_k: &String, v: &Arc<CachedResponse>| -> u32 {
-                (v.body_raw.len() + v.body_br.len()).min(u32::MAX as usize) as u32
-            })
+            .weigher(weigher)
             .max_capacity(mb)
             .build();
-        PageCache { inner, max_bytes: mb }
+        let search = moka::future::Cache::builder()
+            .weigher(weigher)
+            .max_capacity(SEARCH_CACHE_MAX_BYTES)
+            .time_to_live(SEARCH_CACHE_TTL)
+            .build();
+        PageCache { inner, search, max_bytes: mb }
     }
 
-    /// 单飞：同 key 并发只执行一次 `init`。返回 (值, 是否命中)。
+    /// 页面缓存单飞：同 key 并发只执行一次 `init`。返回 (值, 是否命中)。
     pub async fn get_or_try<F, Fut>(
         &self,
         key: &str,
@@ -116,18 +150,24 @@ impl PageCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<CachedResponse, String>>,
     {
-        // try_get_with 会合并同 key 并发求值；用 AtomicBool 判断本次是否走了 init。
-        let hit = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let hit2 = hit.clone();
-        let v = self
-            .inner
-            .try_get_with(key.to_string(), async move {
-                hit2.store(false, std::sync::atomic::Ordering::SeqCst);
-                init().await.map(Arc::new)
-            })
-            .await
-            .map_err(|e| format!("{e}"))?;
-        Ok((v, hit.load(std::sync::atomic::Ordering::SeqCst)))
+        get_or_try_in(&self.inner, key, init).await
+    }
+
+    /// 搜索结果缓存（30 秒 TTL）：同查询并发单飞。返回 (值, 是否命中)。
+    pub async fn get_or_try_search<F, Fut>(
+        &self,
+        key: &str,
+        init: F,
+    ) -> Result<(Arc<CachedResponse>, bool), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CachedResponse, String>>,
+    {
+        get_or_try_in(&self.search, key, init).await
+    }
+
+    pub fn search_entry_count(&self) -> u64 {
+        self.search.entry_count()
     }
 
     pub fn clear(&self) {

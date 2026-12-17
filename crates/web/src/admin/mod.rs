@@ -532,6 +532,7 @@ fn login_page(a: &Actx) -> Response {
         "1" => "<p class=\"flash err\">用户名或密码错误。</p>",
         "2" => "<p class=\"flash err\">失败次数过多，已临时锁定 15 分钟。</p>",
         "3" => "<p class=\"flash err\">表单校验失败，请重试。</p>",
+        "4" => "<p class=\"flash err\">服务繁忙，请稍后再试。</p>",
         _ => "",
     };
     let body = format!(
@@ -554,6 +555,22 @@ async fn issue_session(st: &AppState, uid: i64, ip: &str, ua: &str) -> (String, 
     (id_hash, cookie)
 }
 
+/// 用户名全局维度的登录失败锁定阈值（防多 IP 换着打同一个账号；单 IP 维度仍为 5 次）。
+const LOGIN_USER_FAIL_MAX: u32 = 20;
+
+/// 在全局 argon2 并发上限（`security.argon2_max_concurrency`）内执行一次口令校验/哈希。
+/// 拿不到许可立即返回 `None`，由调用方提示「服务繁忙」，避免大量并发登录/改密把 CPU 与内存打爆。
+async fn argon2_run<T, F>(st: &AppState, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let Ok(_permit) = st.pw_sem.clone().try_acquire_owned() else {
+        return None;
+    };
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
 async fn login_submit(a: &mut Actx) -> Response {
     let form = a.form();
     if !a.verify_post_csrf(&form) {
@@ -564,8 +581,10 @@ async fn login_submit(a: &mut Actx) -> Response {
     if username.is_empty() || password.is_empty() {
         return a.redirect("/admin/login?e=1");
     }
-    let key = format!("login:{}:{}", a.ip, username.to_lowercase());
-    if a.st.login_is_locked(&key) {
+    let uname_lower = username.to_lowercase();
+    let key = format!("login:{}:{}", a.ip, uname_lower);
+    let user_key = format!("login_user:{}", uname_lower);
+    if a.st.login_is_locked(&key) || a.st.login_is_locked_max(&user_key, LOGIN_USER_FAIL_MAX) {
         return a.redirect("/admin/login?e=2");
     }
     if !a.st.rate_limit(&format!("login_ip:{}", a.ip), 30, 900) {
@@ -576,20 +595,26 @@ async fn login_submit(a: &mut Actx) -> Response {
         Ok(Some(u)) => u,
         _ => {
             a.st.login_record_fail(&key);
+            a.st.login_record_fail(&user_key);
             let _ = repo::audit(&a.st.db, 0, "login.failed", &username, &a.ip, "用户不存在").await;
             return a.redirect("/admin/login?e=1");
         }
     };
     let hash = user.password_hash.clone();
     let pw = password.clone();
-    let ok = tokio::task::spawn_blocking(move || password_verify(&hash, &pw))
-        .await
-        .unwrap_or(false);
+    let Some(ok) = argon2_run(&a.st, move || password_verify(&hash, &pw)).await else {
+        return a.redirect("/admin/login?e=4");
+    };
     if !ok {
         let n = a.st.login_record_fail(&key);
+        let nu = a.st.login_record_fail(&user_key);
         let _ = repo::audit(&a.st.db, user.id, "login.failed", &username, &a.ip, "密码错误").await;
         if n >= 5 {
             let _ = repo::audit(&a.st.db, user.id, "login.locked", &username, &a.ip, "15 分钟内 5 次失败").await;
+            return a.redirect("/admin/login?e=2");
+        }
+        if nu >= LOGIN_USER_FAIL_MAX {
+            let _ = repo::audit(&a.st.db, user.id, "login.locked", &username, &a.ip, "15 分钟内多来源累计失败，账号临时锁定").await;
             return a.redirect("/admin/login?e=2");
         }
         return a.redirect("/admin/login?e=1");
@@ -599,6 +624,7 @@ async fn login_submit(a: &mut Actx) -> Response {
         return a.redirect("/admin/login?e=1");
     }
     a.st.login_clear(&key);
+    a.st.login_clear(&user_key);
     if user.totp_enabled != 0 {
         let ticket = make_2fa_ticket(&a.st.cfg.security.secret_key, user.id, now());
         a.set_cookies.push(set_cookie(TWOFA_COOKIE, &ticket, Some(300), true));
@@ -796,12 +822,14 @@ async fn reset_submit(a: &mut Actx) -> Response {
     }
     let sec = a.st.cfg.security.clone();
     let pwc = pw.clone();
-    let hash = match tokio::task::spawn_blocking(move || {
+    let Some(hashed) = argon2_run(&a.st, move || {
         password_hash(&pwc, sec.argon2_memory_kib, sec.argon2_iterations, sec.argon2_parallelism)
     })
     .await
-    .unwrap_or_else(|_| Err(anyhow::anyhow!("hash task failed")))
-    {
+    else {
+        return a.auth_page("重置密码", "<p class=\"flash err\">服务繁忙，请稍后再试。</p>");
+    };
+    let hash = match hashed {
         Ok(h) => h,
         Err(_) => return a.auth_page("重置密码", "<p class=\"flash err\">服务器内部错误。</p>"),
     };
@@ -1168,9 +1196,9 @@ async fn profile_password(a: &mut Actx) -> Response {
     let new2 = a.f(&form, "new2");
     let hash = user.password_hash.clone();
     let oldc = old.clone();
-    let ok = tokio::task::spawn_blocking(move || password_verify(&hash, &oldc))
-        .await
-        .unwrap_or(false);
+    let Some(ok) = argon2_run(&a.st, move || password_verify(&hash, &oldc)).await else {
+        return a.message_page("修改失败", "服务繁忙，请稍后再试。");
+    };
     if !ok {
         return a.message_page("修改失败", "当前密码不正确。");
     }
@@ -1182,12 +1210,14 @@ async fn profile_password(a: &mut Actx) -> Response {
     }
     let sec = a.st.cfg.security.clone();
     let newc = new.clone();
-    let Ok(new_hash) = tokio::task::spawn_blocking(move || {
+    let Some(hashed) = argon2_run(&a.st, move || {
         password_hash(&newc, sec.argon2_memory_kib, sec.argon2_iterations, sec.argon2_parallelism)
     })
     .await
-    .unwrap_or_else(|_| Err(anyhow::anyhow!("hash failed")))
     else {
+        return a.message_page("修改失败", "服务繁忙，请稍后再试。");
+    };
+    let Ok(new_hash) = hashed else {
         return a.message_page("修改失败", "服务器内部错误。");
     };
     let _ = repo::user_set_password(&a.st.db, user.id, &new_hash).await;
@@ -1205,9 +1235,9 @@ async fn twofa_enable_post(a: &mut Actx) -> Response {
     let form = a.form();
     let pw = a.f(&form, "password");
     let hash = user.password_hash.clone();
-    let ok = tokio::task::spawn_blocking(move || password_verify(&hash, &pw))
-        .await
-        .unwrap_or(false);
+    let Some(ok) = argon2_run(&a.st, move || password_verify(&hash, &pw)).await else {
+        return a.message_page("操作失败", "服务繁忙，请稍后再试。");
+    };
     if !ok {
         return a.message_page("操作失败", "密码不正确。");
     }
@@ -1287,9 +1317,9 @@ async fn twofa_disable_post(a: &mut Actx) -> Response {
     let form = a.form();
     let pw = a.f(&form, "password");
     let hash = user.password_hash.clone();
-    let ok = tokio::task::spawn_blocking(move || password_verify(&hash, &pw))
-        .await
-        .unwrap_or(false);
+    let Some(ok) = argon2_run(&a.st, move || password_verify(&hash, &pw)).await else {
+        return a.message_page("操作失败", "服务繁忙，请稍后再试。");
+    };
     if !ok {
         return a.message_page("操作失败", "密码不正确。");
     }

@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use minijinja::value::Value;
-use minijinja::{AutoEscape, Environment};
+use minijinja::{AutoEscape, Environment, Output, State};
 use serde::{Deserialize, Serialize};
 use pagella_core::util::{
     extract_zip_safe, fmt_local, now, random_hex, safe_join, slugify_ascii,
@@ -488,6 +488,7 @@ impl ThemeEngine {
                 AutoEscape::None
             }
         });
+        env.set_formatter(template_formatter);
         env.set_loader(move |name: &str| {
             if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains("..") {
                 return Ok(None);
@@ -783,6 +784,37 @@ impl ThemeEngine {
     }
 }
 
+/// 自定义模板值格式化：在 HTML 自动转义模式下，与 minijinja 默认行为一致地转义
+/// `< > & " '`，但**不转义 `/`**。minijinja 默认的 `HtmlEscape` 会把每个 `/` 写成
+/// `&#x2f;`，页面里所有 URL（href/src/action）都被实体膨胀；`/` 出现在文本或带引号的
+/// 属性值里无需转义，去掉后产出更小、更干净。安全字符串原样输出；非 HTML 模式原样输出。
+fn template_formatter(
+    out: &mut Output,
+    state: &State,
+    value: &Value,
+) -> std::result::Result<(), minijinja::Error> {
+    let raw = value.to_string();
+    if value.is_safe() || state.auto_escape() != AutoEscape::Html {
+        return out.write_str(&raw).map_err(minijinja::Error::from);
+    }
+    if raw.bytes().any(|b| matches!(b, b'<' | b'>' | b'&' | b'"' | b'\'')) {
+        let mut esc = String::with_capacity(raw.len() + 16);
+        for c in raw.chars() {
+            match c {
+                '<' => esc.push_str("&lt;"),
+                '>' => esc.push_str("&gt;"),
+                '&' => esc.push_str("&amp;"),
+                '"' => esc.push_str("&quot;"),
+                '\'' => esc.push_str("&#x27;"),
+                other => esc.push(other),
+            }
+        }
+        out.write_str(&esc).map_err(minijinja::Error::from)
+    } else {
+        out.write_str(&raw).map_err(minijinja::Error::from)
+    }
+}
+
 fn is_editable_path(rel: &str) -> bool {
     let ext = Path::new(rel)
         .extension()
@@ -938,6 +970,43 @@ mod tests {
         assert!(out.contains("1970-01-01 08:00"), "out={out}");
         assert!(out.contains("#b23"));
         assert!(out.contains("|no"), "out={out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn html_formatter_keeps_slash_and_escapes_dangerous() {
+        let root = tmp_dir("fmt");
+        let builtin = root.join("builtin");
+        let user = root.join("user");
+        let backups = root.join("backups");
+        write_min_theme(&builtin.join("default"), "default");
+        fs::write(
+            builtin.join("default/index.html"),
+            "{% extends \"layout.html\" %}{% block content %}<a href=\"{{ u }}\">{{ t }}</a>|{{ s }}{% endblock %}",
+        )
+        .unwrap();
+        let eng = ThemeEngine::load(builtin, user, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        let out = eng
+            .runtime()
+            .render(
+                "index.html",
+                &minijinja::context! {
+                    u => "/2026/12/hello/",
+                    t => "<script>\"x\"&'y'</script>",
+                    s => minijinja::Value::from_safe_string("<b>ok</b>".to_string())
+                },
+            )
+            .unwrap();
+        // 斜杠保持原样（不再输出 &#x2f;），URL 不被实体膨胀
+        assert!(out.contains("href=\"/2026/12/hello/\""), "out={out}");
+        assert!(!out.contains("&#x2f;"), "斜杠不应被转义: {out}");
+        // 其余危险字符照旧转义
+        assert!(
+            out.contains("&lt;script&gt;&quot;x&quot;&amp;&#x27;y&#x27;&lt;/script&gt;"),
+            "out={out}"
+        );
+        // safe 字符串原样输出
+        assert!(out.contains("|<b>ok</b>"), "safe 字符串应原样输出: {out}");
         let _ = fs::remove_dir_all(&root);
     }
 }

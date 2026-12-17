@@ -185,7 +185,12 @@ pub fn unescape_html(s: &str) -> String {
     let b = s.as_bytes();
     while i < b.len() {
         if b[i] == b'&' {
-            if let Some(semi) = s[i..s.len().min(i + 12)].find(';') {
+            // 12 字节窗口可能落在多字节字符中间：回退到合法字符边界再切片
+            let mut win_end = s.len().min(i + 12);
+            while win_end > i && !s.is_char_boundary(win_end) {
+                win_end -= 1;
+            }
+            if let Some(semi) = s[i..win_end].find(';') {
                 let ent = &s[i + 1..i + semi];
                 let rep: Option<char> = match ent {
                     "amp" => Some('&'),
@@ -640,5 +645,45 @@ mod tests {
     fn excerpt_plain_text() {
         let r = render_markdown("**hello** `code` <b>x</b>\n");
         assert!(r.excerpt.starts_with("hello code"));
+    }
+
+    #[test]
+    fn unescape_does_not_panic_on_multibyte_after_amp() {
+        // 回归测试（压测 P0-1）：`&` 后 +12 字节窗口原本会落在多字节字符内部导致
+        // `&s[i..i+12]` 切片 panic。以下输入在修复前会直接让进程 abort。
+        let s = "甲& 引号测试文本内容，后续还有更多文字。";
+        let out = unescape_html(s);
+        assert_eq!(out, s);
+
+        // 各种偏移逐一扫，确保 `&` 位置任意时都不 panic 且结果等于原串。
+        for k in 0..16 {
+            let mut probe = String::new();
+            for _ in 0..k {
+                probe.push('a');
+            }
+            probe.push('&');
+            probe.push_str("中文引号测试内容；末尾&amp;");
+            let got = unescape_html(&probe);
+            assert!(got.starts_with(&probe[..k + 1]));
+            assert!(got.ends_with("末尾&"));
+        }
+    }
+
+    #[test]
+    fn unescape_decodes_common_entities() {
+        assert_eq!(
+            unescape_html("a &amp; b &lt;c&gt; &quot;d&quot; &#39;e&#39; &#x4e2d; &nbsp;f"),
+            "a & b <c> \"d\" 'e' 中  f"
+        );
+        // 不完整实体原样保留
+        assert_eq!(unescape_html("x && y &unknown; z"), "x && y &unknown; z");
+    }
+
+    #[test]
+    fn excerpt_from_html_handles_chinese_and_entities() {
+        let html = "<p>第一段 &amp; 第二段</p><p>更多内容……</p>";
+        assert_eq!(excerpt_from_html(html, 4), "第一段 …");
+        // 块级标签直接剔除（不补空格），沿用 0.6.3 的既有口径
+        assert_eq!(strip_html(html), "第一段 & 第二段更多内容……");
     }
 }

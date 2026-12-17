@@ -8,10 +8,12 @@
 //! - 维护模式：`static` 改名 `static.off.<ts>`
 //! - 全站级变更：`static` 改名 `static.old.<ts>`，后台分批重建后清理
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pagella_core::repo;
@@ -19,8 +21,26 @@ use pagella_core::util::{fmt_local, now, sha256_hex};
 use pagella_core::version::RENDERER_VERSION;
 
 use crate::cache::compress_br;
+use crate::http_util::{make_csrf_stateless_day, page_nonce_day};
 use crate::render_public::{self, RenderCtx, Route};
 use crate::AppState;
+
+/// 评论等局部变更攒 5 秒再处理（与 README 口径一致），合并同一窗口内的多次触发。
+pub const PATH_REBUILD_DEBOUNCE: Duration = Duration::from_millis(5000);
+/// 全量重建（换主题、改设置、后台保存等）短防抖，合并突发写入。
+pub const FULL_REBUILD_DEBOUNCE: Duration = Duration::from_millis(200);
+
+/// 静态落盘后台队列：去重 + 防抖 + 单飞。同一时刻只有一个重建 worker（独立线程），
+/// 触发方只入队不等待，HTTP 线程永远不会被 brotli q=11 压缩阻塞。
+#[derive(Default)]
+pub struct RebuildQueue {
+    /// 全量重建的最早到期时间（`None` = 无全量待办）。
+    pub full_due: Option<Instant>,
+    /// 增量重建：规范路径 → 最早到期时间。
+    pub paths: BTreeMap<String, Instant>,
+    /// 后台 worker 是否在运行（保证单飞）。
+    pub worker_running: bool,
+}
 
 /// URL 路径 → 静态文件路径：
 /// - `/` → `static/index.html`
@@ -56,22 +76,43 @@ pub fn banner(epoch: i64, theme: &str, html: &str) -> String {
     )
 }
 
+/// 进程内单调序号：并发写入同一目标时临时文件名也互不相同（修复压测 P2-1 撞名竞态）。
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
-        "{}.tmp-{}",
+        "{}.tmp-{}-{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
-        std::process::id()
+        std::process::id(),
+        seq
     ));
     fs::write(&tmp, data)?;
-    if fs::rename(&tmp, path).is_err() {
-        // Windows 上 rename 不能覆盖已存在文件
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path)?;
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // Windows 上 rename 不能覆盖已存在文件 / 目标被短暂占用：删除目标后重试
+                let _ = fs::remove_file(path);
+                match fs::rename(&tmp, path) {
+                    Ok(()) => return Ok(()),
+                    Err(e2) => {
+                        last_err = Some(e2);
+                        if attempt < 3 {
+                            std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
+                        }
+                        let _ = e;
+                    }
+                }
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
 }
 
 /// 写入单页静态文件；内容未变化时跳过。返回是否实际写入。
@@ -248,10 +289,13 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
     routes.sort_by(|a, b| a.canonical_path().cmp(&b.canonical_path()));
     routes.dedup_by(|a, b| a.canonical_path() == b.canonical_path());
 
+    let csrf_static = make_csrf_stateless_day(&st.cfg.security.secret_key, now());
+    let page_nonce = page_nonce_day(&st.cfg.security.secret_key, now());
     let mut written = 0usize;
     for route in &routes {
         let p = route.canonical_path();
-        match render_public::render_route(st, route, &RenderCtx::for_static(&p, &tz_name), false).await {
+        let rc = RenderCtx::for_static(&p, &tz_name, &csrf_static, &page_nonce);
+        match render_public::render_route(st, route, &rc, false).await {
             Ok((c, _)) => {
                 let html = String::from_utf8_lossy(&c.body_raw).to_string();
                 match write_page(&st.static_dir, &p, epoch, &theme, &html, st.cfg.cache.static_br) {
@@ -267,6 +311,147 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
         }
     }
     Ok(written)
+}
+
+/// 增量重建：只重渲染给定的规范路径（评论变动等局部写）并落盘。
+/// 内容未变的页面由 `write_page` 比对跳过（不重写、不重压缩）。返回 (实际写入数, 处理路径数)。
+pub async fn rebuild_paths(st: &Arc<AppState>, paths: &[String]) -> Result<(usize, usize)> {
+    if !st.cfg.cache.static_pages || paths.is_empty() {
+        return Ok((0, 0));
+    }
+    let site = st.site_opts();
+    if site.bool("maintenance_mode", false) {
+        tracing::info!("维护模式开启，跳过静态落盘局部更新");
+        return Ok((0, 0));
+    }
+    fs::create_dir_all(&st.static_dir)?;
+    let epoch = site.epoch();
+    let theme = site.theme();
+    let tz_name = site.tz_name();
+    let csrf_static = make_csrf_stateless_day(&st.cfg.security.secret_key, now());
+    let page_nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let idx = st.path_index().await;
+    let mut written = 0usize;
+    let mut seen = 0usize;
+    for p in paths {
+        // 内容路径优先按索引反查成 ByPath{id}（模板渲染需要 id）；其余走路由解析（首页/分类/归档等）。
+        let route = if let Some(cid) = idx.get(p) {
+            Route::ByPath { path: p.clone(), id: *cid }
+        } else {
+            match Route::parse_path(p) {
+                Some(
+                    r @ (Route::Home { .. }
+                    | Route::Category { .. }
+                    | Route::Tag { .. }
+                    | Route::Archives { .. }
+                    | Route::Year { .. }
+                    | Route::Month { .. }),
+                ) => r,
+                _ => continue,
+            }
+        };
+        seen += 1;
+        let canon = route.canonical_path();
+        let rc = RenderCtx::for_static(&canon, &tz_name, &csrf_static, &page_nonce);
+        match render_public::render_route(st, &route, &rc, false).await {
+            Ok((c, _)) if c.status == 200 => {
+                let html = String::from_utf8_lossy(&c.body_raw).to_string();
+                match write_page(&st.static_dir, &canon, epoch, &theme, &html, st.cfg.cache.static_br) {
+                    Ok(true) => written += 1,
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("写入静态页失败 {canon}: {e}"),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("渲染静态页失败 {canon}: {e:#}"),
+        }
+    }
+    Ok((written, seen))
+}
+
+/// 启动后台静态重建 worker（独立 OS 线程 + 单线程 runtime，避免占用 HTTP worker 或被 brotli 压缩阻塞）。
+pub fn spawn_rebuild_worker(st: Arc<AppState>) {
+    let st_thread = st.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pagella-static".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::warn!("静态重建线程 runtime 创建失败：{e}");
+                    let mut q = st_thread.rebuild_q.lock().unwrap_or_else(|e| e.into_inner());
+                    q.worker_running = false;
+                    return;
+                }
+            };
+            rt.block_on(rebuild_worker(st_thread));
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("静态重建线程启动失败：{e}");
+        let mut q = st.rebuild_q.lock().unwrap_or_else(|e| e.into_inner());
+        q.worker_running = false;
+    }
+}
+
+/// 后台 worker 主循环：等到最早到期项 → 取出一批（全量优先，覆盖所有增量路径）→ 落地 → 继续。
+async fn rebuild_worker(st: Arc<AppState>) {
+    loop {
+        let next_due = {
+            let mut q = st.rebuild_q.lock().unwrap_or_else(|e| e.into_inner());
+            let mut next: Option<Instant> = q.full_due;
+            for d in q.paths.values() {
+                next = Some(match next {
+                    Some(n) => n.min(*d),
+                    None => *d,
+                });
+            }
+            match next {
+                None => {
+                    q.worker_running = false;
+                    return;
+                }
+                Some(t) => t,
+            }
+        };
+        let now_i = Instant::now();
+        if next_due > now_i {
+            tokio::time::sleep(next_due - now_i).await;
+        }
+        let (full, paths) = {
+            let mut q = st.rebuild_q.lock().unwrap_or_else(|e| e.into_inner());
+            let t = Instant::now();
+            let full_due = matches!(q.full_due, Some(d) if d <= t);
+            if full_due {
+                q.full_due = None;
+                // 全量覆盖所有增量路径，一并清掉
+                q.paths.clear();
+                (true, Vec::new())
+            } else {
+                let due_keys: Vec<String> =
+                    q.paths.iter().filter(|(_, d)| **d <= t).map(|(k, _)| k.clone()).collect();
+                for k in &due_keys {
+                    q.paths.remove(k);
+                }
+                (false, due_keys)
+            }
+        };
+        if full {
+            match rebuild_all(&st).await {
+                Ok(n) => tracing::info!("静态落盘重建完成：{n} 页"),
+                Err(e) => tracing::warn!("静态落盘重建失败：{e:#}"),
+            }
+            cleanup_old(&st);
+        } else if !paths.is_empty() {
+            match rebuild_paths(&st, &paths).await {
+                Ok((written, seen)) => {
+                    if written > 0 {
+                        tracing::info!("静态落盘局部更新：写入 {written}/{seen} 页");
+                    }
+                }
+                Err(e) => tracing::warn!("静态落盘局部更新失败：{e:#}"),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -314,6 +499,37 @@ mod tests {
         assert!(br.is_file(), "文件式页面应生成同名 .br：{}", br.display());
         assert!(!dir.join("2026/03/hello.html/index.html").exists());
         assert!(fs::metadata(&br).unwrap().len() > 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_unique_tmp_under_concurrency() {
+        // 回归（压测 P2-1）：多线程同时原子写同一目标，旧实现 tmp 名只含 pid → 撞名/rename 失败。
+        let dir = std::env::temp_dir().join(format!("pagella-atomic-test-{}", now()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("index.html");
+        let mut hs = Vec::new();
+        for t in 0..8u8 {
+            let target = target.clone();
+            hs.push(std::thread::spawn(move || {
+                for i in 0..20 {
+                    let data = format!("thread-{t}-round-{i}-{}", "x".repeat(2048));
+                    atomic_write(&target, data.as_bytes()).expect("并发原子写不应失败");
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        let got = fs::read_to_string(&target).unwrap();
+        assert!(got.starts_with("thread-"));
+        // 目录里不残留临时文件
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "残留临时文件：{leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

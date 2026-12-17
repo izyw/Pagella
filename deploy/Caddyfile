@@ -1,4 +1,4 @@
-# Pagella simple 档（Caddy 自动 HTTPS，0.6.3）
+# Pagella simple 档（Caddy 自动 HTTPS，0.6.4）
 # 已知代价（v11 23.5.6）：Caddy 标准版无 Brotli 编码器；不做 Tier 0 静态优先映射（匿名请求回源到应用内 moka，即 Tier 1）；
 # 无 Nginx 层限流（只有应用层）。上游为回环 127.0.0.1:8787（compose 里 caddy 与 app 共用宿主网络）。
 {$DOMAIN} {

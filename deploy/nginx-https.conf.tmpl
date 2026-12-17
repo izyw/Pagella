@@ -1,4 +1,4 @@
-# Pagella HTTPS 版 server 模板（0.6.3）
+# Pagella HTTPS 版 server 模板（0.6.4）
 # 由 pagella-web 镜像内置的官方入口做 envsubst 渲染；NGINX_ENVSUBST_FILTER="^(DOMAIN)$" 只替换 ${DOMAIN}。
 # 规格：v11 第 15.4 / 13.6 / 23.5.3 节。证书由 certbot（webroot 模式）签发到 /etc/letsencrypt/live/${DOMAIN}/。
 # HTTP/3 依赖 pagella-web 镜像编译的 --with-http_v3_module（Dockerfile.web），缺失时构建期断言即失败。

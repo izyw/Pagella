@@ -207,26 +207,38 @@ pub struct RenderCtx {
     pub tz: String,
     pub user: Option<User>,
     pub count_view: bool,
+    /// 模板变量 `now_ts`（评论表单 `_ts` 隐藏域，防「提交过快/表单过期」）：动态页为渲染时刻；
+    /// 静态页按天取整（见 `for_static`），使同一天内重复重建产物逐字节一致、ETag 稳定。
+    pub now_ts: i64,
 }
 
 impl RenderCtx {
     pub fn anonymous(nonce: &str, csrf_token: &str, tz: &str) -> Self {
+        // 与静态页同口径：按天取整再回退 60 秒（满足 `t - now_ts >= 3` 且在 7 天有效期内），
+        // 使匿名页同一天内重复渲染字节一致、ETag 稳定，跨 5 秒缓存桶也不抖动。
+        let t = now();
         RenderCtx {
             nonce: nonce.to_string(),
             csrf_token: csrf_token.to_string(),
             tz: tz.to_string(),
             user: None,
             count_view: true,
+            now_ts: t - t.rem_euclid(86400) - 60,
         }
     }
 
-    pub fn for_static(_url_path: &str, tz: &str) -> Self {
+    pub fn for_static(_url_path: &str, tz: &str, csrf_token: &str, nonce: &str) -> Self {
+        let t = now();
+        // 当天 00:00 UTC 再回退 60 秒：既有 now_ts 在 7 天有效期内、又满足 t - now_ts >= 3（不被判「提交过快」），
+        // 且同一天内多次重建值不变（写盘比对可跳过未变页、ETag 不随重建抖动）。
+        let now_ts = t - t.rem_euclid(86400) - 60;
         RenderCtx {
-            nonce: "static".to_string(),
-            csrf_token: String::new(),
+            nonce: nonce.to_string(),
+            csrf_token: csrf_token.to_string(),
             tz: tz.to_string(),
             user: None,
             count_view: false,
+            now_ts,
         }
     }
 }
@@ -474,7 +486,40 @@ fn flatten_comments(mut list: Vec<Comment>, content_author_id: i64) -> Vec<Value
     out
 }
 
-/// 渲染一个公开路由（命中缓存则直接返回）。
+/// 缓存键的评论变体：评论只影响部分页面，不再全站 bump epoch。
+/// - 内容页：按该内容的评论版本号失效（评论增删审后立即生效）；
+/// - 列表页（首页/分类/标签/归档）：按 5 秒时间桶失效（卡片上的评论数最多滞后 5 秒，与静态页口径一致）；
+/// - 其它（如未解析出 id 的路由）：固定值。
+fn cache_variant(st: &AppState, route: &Route) -> String {
+    match route {
+        Route::ByPath { id, .. } | Route::PostById { id, .. } if *id > 0 => {
+            format!("c{}", st.comment_ver(*id))
+        }
+        Route::Home { .. }
+        | Route::Category { .. }
+        | Route::Tag { .. }
+        | Route::Archives { .. }
+        | Route::Year { .. }
+        | Route::Month { .. } => format!("l{}", now() / 5),
+        _ => "c0".to_string(),
+    }
+}
+
+fn note_cache_stat(st: &AppState, hit: bool) -> &'static str {
+    if hit {
+        st.stats
+            .cache_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        "hit"
+    } else {
+        st.stats
+            .cache_misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        "miss"
+    }
+}
+
+/// 渲染一个公开路由（命中缓存则直接返回）。搜索走独立短期结果缓存（30s TTL + br）。
 pub async fn render_route(
     st: &Arc<AppState>,
     route: &Route,
@@ -482,45 +527,66 @@ pub async fn render_route(
     allow_cache: bool,
 ) -> Result<(CachedResponse, &'static str)> {
     let site = st.site_opts();
-    if allow_cache && route.is_cacheable() && st.cfg.cache.html_cache {
+    if allow_cache && st.cfg.cache.html_cache {
         let theme = site.theme();
-        let key = format!(
-            "p:{}:{}:{}:{}:-",
-            site.epoch(),
-            RENDERER_VERSION,
-            theme,
-            route.canonical_path()
-        );
-        let st2 = st.clone();
-        let route2 = route.clone();
         let rc2 = RenderCtx {
             nonce: rc.nonce.clone(),
             csrf_token: rc.csrf_token.clone(),
             tz: rc.tz.clone(),
             user: rc.user.clone(),
             count_view: rc.count_view,
+            now_ts: rc.now_ts,
         };
-        let (res, hit) = st
-            .cache
-            .get_or_try(&key, || async move {
-                let st3 = st2.clone();
-                render_uncached(&st3, &route2, &rc2)
-                    .await
-                    .map_err(|e| format!("{e:#}"))
-            })
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        if hit {
-            st.stats
-                .cache_hits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            st.stats
-                .cache_misses
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Route::Search { q, page } = route {
+            let qn = q.trim();
+            let key = format!(
+                "s:{}:{}:{}:{}:{}:{}",
+                site.epoch(),
+                RENDERER_VERSION,
+                theme,
+                page,
+                qn.chars().count(),
+                qn
+            );
+            let st2 = st.clone();
+            let route2 = route.clone();
+            let (res, hit) = st
+                .cache
+                .get_or_try_search(&key, || async move {
+                    let st3 = st2.clone();
+                    render_uncached(&st3, &route2, &rc2)
+                        .await
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let status = note_cache_stat(st, hit);
+            return Ok(((*res).clone(), status));
         }
-        let status = if hit { "hit" } else { "miss" };
-        return Ok(((*res).clone(), status));
+        if route.is_cacheable() {
+            let key = format!(
+                "p:{}:{}:{}:{}:-:{}",
+                site.epoch(),
+                RENDERER_VERSION,
+                theme,
+                route.canonical_path(),
+                cache_variant(st, route)
+            );
+            let st2 = st.clone();
+            let route2 = route.clone();
+            let (res, hit) = st
+                .cache
+                .get_or_try(&key, || async move {
+                    let st3 = st2.clone();
+                    render_uncached(&st3, &route2, &rc2)
+                        .await
+                        .map_err(|e| format!("{e:#}"))
+                })
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            let status = note_cache_stat(st, hit);
+            return Ok(((*res).clone(), status));
+        }
     }
     let c = render_uncached(st, route, rc).await?;
     Ok((c, "bypass"))
@@ -586,7 +652,7 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
         m.insert("csrf_token".into(), json!(rc.csrf_token));
         m.insert("theme_settings".into(), json!(rt.settings));
         m.insert("current_year".into(), json!(pagella_core::util::fmt_local(now(), tz, "%Y")));
-        m.insert("now_ts".into(), json!(now()));
+        m.insert("now_ts".into(), json!(rc.now_ts));
         m.insert("archive_groups".into(), json!([]));
         m.insert("widgets".into(), widgets.clone());
         m.insert("user".into(), user_ctx.clone());
@@ -812,8 +878,8 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            // no-store：不进 moka、不落盘
-            Ok(CachedResponse::html(200, html, "no-store", Some(&csp), false))
+            // 浏览器侧 no-store（不落盘）；服务端由 render_route 放进 30s TTL 的搜索结果缓存，并生成 br 压缩体
+            Ok(CachedResponse::html(200, html, "no-store", Some(&csp), st.cfg.cache.static_br))
         }
         Route::NotFound => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
     }

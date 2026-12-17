@@ -65,6 +65,8 @@ pub struct SecurityConfig {
     pub argon2_memory_kib: u32,
     pub argon2_iterations: u32,
     pub argon2_parallelism: u32,
+    /// 全局同时进行的 argon2 口令校验/哈希上限（防并发放大：每次校验占用数十 MB 内存与数百 ms CPU）。
+    pub argon2_max_concurrency: usize,
     pub secret_key: String,
 }
 
@@ -91,6 +93,8 @@ pub struct UpdateConfig {
 pub struct LogConfig {
     pub level: String,
     pub json: bool,
+    /// 是否输出逐请求访问日志（target=pagella::http）；高并发场景可关闭以降低日志体积。
+    pub access: bool,
 }
 
 impl Default for Config {
@@ -155,6 +159,7 @@ impl Default for SecurityConfig {
             argon2_memory_kib: 65536,
             argon2_iterations: 3,
             argon2_parallelism: 4,
+            argon2_max_concurrency: 2,
             secret_key: String::new(),
         }
     }
@@ -181,7 +186,7 @@ impl Default for UpdateConfig {
 }
 impl Default for LogConfig {
     fn default() -> Self {
-        Self { level: "info".into(), json: true }
+        Self { level: "info".into(), json: true, access: true }
     }
 }
 

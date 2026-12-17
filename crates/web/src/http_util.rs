@@ -129,13 +129,28 @@ pub fn verify_csrf(secret: &str, cookie_val: Option<&str>, token: &str, now_ts: 
 }
 
 /// 公开页（文章评论表单）的无状态 CSRF 令牌：仅绑时间戳，不绑 Cookie，
-/// 以便页面可被 moka / Tier 0 静态页全站共享；窗口 7 天（评论成功后静态页会随 epoch 重建刷新）。
-pub const PUBLIC_CSRF_TTL_SECS: i64 = 7 * 86400;
+/// 以便页面可被 moka / Tier 0 静态页全站共享。令牌本身公开且不绑定任何会话（防的是跨站自动提交的表单，
+/// 不是身份），因此有效期放宽到 365 天：静态页长期没有重建时评论表单也不会因令牌过期而失效。
+pub const PUBLIC_CSRF_TTL_SECS: i64 = 365 * 86400;
 
 pub fn make_csrf_stateless(secret: &str, now_ts: i64) -> String {
     let ts = format!("{now_ts:x}");
     let mac = hmac_sha256_hex(secret.as_bytes(), format!("csrf:pub:{ts}").as_bytes());
     format!("{ts}.{mac}")
+}
+
+/// 静态页用无状态令牌：时间戳按天取整，使同一天内的重复重建产物逐字节一致（内容未变可跳过重写与重压缩）。
+pub fn make_csrf_stateless_day(secret: &str, now_ts: i64) -> String {
+    make_csrf_stateless(secret, now_ts - now_ts.rem_euclid(86400))
+}
+
+/// 公开页（匿名渲染与静态落盘共用）的 CSP nonce：按天由密钥派生（16 字节 hex）。
+/// 同一天内所有公开页渲染与静态页产物使用同一个值，HTML 逐字节可复现，ETag / 304 与写盘比对不随缓存桶/重建抖动；
+/// 对攻击者仍不可预测（依赖 secret_key），跨天自动轮换。
+pub fn page_nonce_day(secret: &str, now_ts: i64) -> String {
+    let day = now_ts - now_ts.rem_euclid(86400);
+    let mac = hmac_sha256_hex(secret.as_bytes(), format!("nonce:pub:{day}").as_bytes());
+    mac[..32].to_string()
 }
 
 pub fn verify_csrf_stateless(secret: &str, token: &str, now_ts: i64) -> bool {
