@@ -5,7 +5,7 @@ Pagella 的反向代理镜像：基于官方 `nginx:1.28.0-bookworm`，内置编
 它不是完整的博客程序，要和 `izyw/pagella` 配套使用；单独启动没有任何可看的内容。
 
 - 源码与完整文档：<https://github.com/izyw/pagella>
-- 配套应用镜像：`izyw/pagella:0.6.5`
+- 配套应用镜像：`izyw/pagella:0.6.6`
 
 ## 镜像里有什么
 
@@ -20,8 +20,8 @@ Pagella 的反向代理镜像：基于官方 `nginx:1.28.0-bookworm`，内置编
 **1. 拉取镜像**
 
 ```bash
-docker pull izyw/pagella:0.6.5
-docker pull izyw/pagella-web:0.6.5
+docker pull izyw/pagella:0.6.6
+docker pull izyw/pagella-web:0.6.6
 ```
 
 **2. 准备要挂载的配置与资源**
@@ -30,7 +30,7 @@ docker pull izyw/pagella-web:0.6.5
 
 ```bash
 mkdir -p ~/pagella/deploy ~/pagella/share ~/pagella/certbot/conf ~/pagella/certbot/www
-docker create --name pagella-src izyw/pagella:0.6.5
+docker create --name pagella-src izyw/pagella:0.6.6
 docker cp pagella-src:/opt/pagella/share/. ~/pagella/share/
 docker cp pagella-src:/usr/local/share/pagella/nginx-main.conf ~/pagella/deploy/
 docker cp pagella-src:/usr/local/share/pagella/nginx.conf.tmpl ~/pagella/deploy/
@@ -47,7 +47,7 @@ docker run -d --name pagella --restart unless-stopped --network host \
   -e PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com \
   -e PAGELLA__SERVER__TRUST_PROXY=true \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.6.5
+  izyw/pagella:0.6.6
 docker exec pagella pagella health   # 期望 {"status":"ok",...}
 ```
 
@@ -64,7 +64,7 @@ docker run -d --name pagella-web --restart unless-stopped --network host \
   -v ~/pagella/certbot/conf:/etc/letsencrypt:ro \
   -v ~/pagella/certbot/www:/var/www/certbot:ro \
   --tmpfs /var/cache/nginx:size=64m \
-  izyw/pagella-web:0.6.5
+  izyw/pagella-web:0.6.6
 curl -I http://blog.example.com/   # 期望 200
 ```
 
@@ -100,7 +100,7 @@ docker run --rm --network host \
 
 ## 标签
 
-仓库只推送带版本号的标签，当前为 `0.6.5`（另有 `0.6.1`、`0.6.2`、`0.6.3` 三个旧版本），不提供 `latest`，请固定版本号使用。
+仓库只推送带版本号的标签，当前为 `0.6.6`（另有 `0.6.1`、`0.6.2`、`0.6.3`、`0.6.4`、`0.6.5` 五个旧版本），不提供 `latest`，请固定版本号使用。
 
 ## 许可
 

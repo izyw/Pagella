@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 一键部署脚本（版本 0.6.5，规格见设计方案 v11 第 23.7 / 23.8 节）
+# Pagella 一键部署脚本（版本 0.6.6，规格见设计方案 v11 第 23.7 / 23.8 节）
 #
 # 在全新 Ubuntu 24.04（Debian 12 次要支持）上把「装 Docker → 生成配置 → 取镜像 → 起应用 →
 # 起反代与证书 → 安全加固 → cron → 收尾」压成一条命令。
@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-VERSION="0.6.5"
+VERSION="0.6.6"
 PROG="$(basename "$0")"
 
 # ---------------------------------------------------------------------------
@@ -461,12 +461,18 @@ step 4 "获取镜像（profile=${PROFILE}）"
 
 if [ "$PROFILE" = "nginx" ]; then
     SERVICES=(app web)
+    log "本次拉取 2 个镜像，均由 docker compose 调度，不需要分别 docker run："
+    log "  - pagella       应用镜像：博客主程序"
+    log "  - pagella-web   反代镜像：Nginx + ngx_brotli + HTTP/3（HTTPS、压缩、静态资源直出）"
 else
     SERVICES=(app caddy)
+    log "本次拉取 2 个镜像，均由 docker compose 调度，不需要分别 docker run："
+    log "  - pagella       应用镜像：博客主程序"
+    log "  - caddy:2       反代镜像：Caddy（自动申请并续期 HTTPS 证书）"
 fi
 
 if docker compose --profile "$PROFILE" pull "${SERVICES[@]}"; then
-    log "镜像拉取完成"
+    log "镜像拉取完成（app + $([ "$PROFILE" = "nginx" ] && echo web || echo caddy)）"
 else
     warn "从镜像仓库拉取失败，尝试本地构建（需要 Dockerfile 与网络/缓存）"
     if docker compose --profile "$PROFILE" build "${SERVICES[@]}"; then

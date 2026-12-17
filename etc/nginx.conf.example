@@ -1,4 +1,4 @@
-# Pagella 裸机 Nginx 站点配置示例（0.6.5，规格见设计方案 v11 第 15.4 / 23.3 节）
+# Pagella 裸机 Nginx 站点配置示例（0.6.6，规格见设计方案 v11 第 15.4 / 23.3 节）
 # 放置位置：/etc/nginx/conf.d/pagella.conf（Ubuntu/Debian 的 nginx 在 http{} 内 include conf.d/*.conf，
 # 因此本文件顶部的 upstream / map / limit_req_zone 都在 http 作用域内，可以直接生效）。
 #

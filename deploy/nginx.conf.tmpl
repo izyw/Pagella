@@ -1,4 +1,4 @@
-# Pagella HTTP 版 server 模板（0.6.5）
+# Pagella HTTP 版 server 模板（0.6.6）
 # 由 pagella-web 镜像内置的官方入口做 envsubst 渲染到 /etc/nginx/conf.d/default.conf；
 # compose 里 NGINX_ENVSUBST_FILTER="^(DOMAIN)$" 限定只替换 ${DOMAIN}，$host 等 nginx 变量不受影响。
 # 规格：v11 第 15.4 / 13.6 / 23.5.3 节。本模板只监听 80，用于 ACME 签发与 HTTP 阶段验证；
