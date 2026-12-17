@@ -1,4 +1,4 @@
-# Pagella Docker Compose（0.6.2，规格见设计方案 v11 第 23.5.3 节）
+# Pagella Docker Compose（0.6.3，规格见设计方案 v11 第 23.5.3 节）
 #
 # 只允许四个服务：app / web（默认档 nginx）/ certbot（独立 profile，仅 run 调用）/ caddy（simple 档）。
 # 禁止 DB / Redis 容器。app、web、caddy 均为 network_mode: host：反代经回环 127.0.0.1:8787 访问 app，
@@ -10,7 +10,7 @@
 
 services:
   app:
-    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.6.2}
+    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.6.3}
     build:
       context: .
       dockerfile: Dockerfile
@@ -43,7 +43,7 @@ services:
         max-file: "3"
 
   web:
-    image: ${PAGELLA_WEB_IMAGE:-docker.io/izyw/pagella-web:0.6.2}
+    image: ${PAGELLA_WEB_IMAGE:-docker.io/izyw/pagella-web:0.6.3}
     build:
       context: .
       dockerfile: Dockerfile.web

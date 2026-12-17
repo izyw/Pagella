@@ -2,6 +2,26 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.3] - 2026-12-17
+
+永久链接可自定义：自由模板、日期式与 `.html` 后缀、单篇自定义链接。数据 schema 由 2 升到 3（新增 `contents.url_path` 列与部分唯一索引，旧库打开时自动迁移）；主题接口 1、插件接口 1 不变。
+
+### Added
+
+- **自由链接模板**：站点设置「文章永久链接规则」由固定三选一下拉改为可自由填写的文本输入（带预设候选），支持变量 `{slug}`、`{id}`、`{year}`、`{month}`、`{day}`、`{category}`（首个分类别名，无分类取 `uncategorized`，日期按站点时区）。模板须以 `/` 结尾（目录式，如 `/{year}/{month}/{slug}/`、`/{year}/{month}/{day}/{slug}/`）或 `.html` 结尾（文件式，如 `/{category}/{slug}.html`），至少含 `{slug}` 或 `{id}`，首段不得占用保留前缀（`admin`、`assets`、`media`、`static`、`category`、`tag`、`archives`、`page`、`search`、`feed`、`atom`、`comment`、`healthz`、`__404`、`well-known`、`sitemap.xml`、`robots.txt`）；旧内置模板 `/archives/{id}/`、`/archives/{id}/{slug}/` 仍合法。
+- **单篇自定义链接**：每篇文章 / 页面编辑页新增「自定义链接」输入框（留空按模板自动生成），保存时校验格式（≤200 字符，仅 ASCII 字母数字与 `- _ . ~ /`，目录式自动补尾 `/`，文件式只允许 `.html` / `.htm`）并与其它内容的有效链接查重，冲突时提示占用者；编辑页同时显示「当前访问地址」与「文章链接规则」。
+- **新路由形态**：`Route::ByPath` 统一承载日期式、`.html` 后缀、自定义与任意多段路径，由按 `content_epoch` 缓存的内存索引（`AppState::path_index`）解析为内容 id；旧单段地址 `/{slug}/` 若已不是规范链接，301 到新地址。
+- **文件式静态落盘**：末段含 `.` 的链接写到 `static/<路径>` 文件本身（如 `/tech/hello.html` → `static/tech/hello.html`），压缩文件同名追加 `.br`；三处 Nginx 配置模板新增 `if (-f $document_root/static$uri) { rewrite ^ /static$uri last; }` 守卫，`brotli_static` 自动选 `.html.br`。
+- **数据库迁移 `migrations/0003_url_path.sql`**（schema 3）：`contents` 增加 `url_path` 列（默认空串）与部分唯一索引 `uq_contents_url_path`。
+
+### Changed
+
+- 默认模板仍为 `/{slug}/`，升级后既有链接不变。
+- 列表页、文章页、上 / 下一篇、评论回跳、Feed、Sitemap 与搜索结果的链接统一由模板引擎计算（分类取首个分类别名）；页面（page）固定 `/<别名>/`，不受文章模板影响。
+- 有效链接或发布状态变化、删除已发布内容时轮换 `static/`（同全站级流程），旧链接的静态文件（含 `.br`）随之退休，不再被 Nginx 直出。
+- 导入 JSON 支持 `url_path` 字段；导出天然包含该字段。
+- 版本号 `0.6.3` 同步至 `Cargo.toml`、`Cargo.lock`、`Dockerfile`、`Dockerfile.web`、`docker-compose.yml`、`deploy/*`、`etc/*`、`install.sh`、`uninstall.sh`、`share/admin-assets/admin.js`、`README.md` 与健康检查断言。
+
 ## [0.6.2] - 2026-12-17
 
 文档与安装说明修订，无新增功能；数据 schema 2、主题接口 1、插件接口 1 均不变。

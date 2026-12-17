@@ -43,6 +43,8 @@ pub struct Content {
     pub template: String,
     pub sort_order: i64,
     pub cover_media_id: Option<i64>,
+    /// 单篇自定义链接（空串表示按站点永久链接模板自动生成）。
+    pub url_path: String,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]

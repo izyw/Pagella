@@ -133,6 +133,40 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
             // 首页第 n 页也支持 ?page= 风格？不支持，保持路径式
         }
     }
+    // 链接解析：任意路径按 url_path/模板生成的索引反查；单段 slug 路径兼容旧链接并 301 到规范链接
+    let route = match route {
+        Route::ByPath { path, .. } => {
+            let idx = st.path_index().await;
+            match idx.get(&path) {
+                Some(cid) => Route::ByPath { path, id: *cid },
+                None => Route::NotFound,
+            }
+        }
+        Route::BySlug { slug } => {
+            let p = format!("/{slug}/");
+            let idx = st.path_index().await;
+            if let Some(cid) = idx.get(&p) {
+                Route::ByPath { path: p, id: *cid }
+            } else {
+                let found = match repo::content_by_slug(&st.db, "post", &slug).await {
+                    Ok(Some(c)) if c.status == "publish" => Some(c),
+                    _ => match repo::content_by_slug(&st.db, "page", &slug).await {
+                        Ok(Some(c)) if c.status == "publish" => Some(c),
+                        _ => None,
+                    },
+                };
+                if let Some(c) = found {
+                    let metas = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+                    let target = render_public::permalink(&c, &site, render_public::first_category_slug(&metas));
+                    if target != p {
+                        return redirect_301(&target);
+                    }
+                }
+                Route::BySlug { slug }
+            }
+        }
+        r => r,
+    };
 
     let (nonce, csrf_token, set_cookie) = request_tokens(&st, req.headers(), false);
     let rc = RenderCtx::anonymous(&nonce, &csrf_token, &site.tz_name());
@@ -577,9 +611,8 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     }
     let site = st.site_opts();
     let back = {
-        let rt = st.themes.runtime();
-        let _ = rt;
-        render_public::permalink(&content, &site)
+        let metas = repo::rels_for_content(&st.db, content.id).await.unwrap_or_default();
+        render_public::permalink(&content, &site, render_public::first_category_slug(&metas))
     };
 
     // 3) 蜜罐与时间戳

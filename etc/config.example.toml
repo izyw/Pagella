@@ -1,4 +1,4 @@
-# Pagella 配置文件示例（版本 0.6.2，字段定义见设计方案 v11 第 19 节）
+# Pagella 配置文件示例（版本 0.6.3，字段定义见设计方案 v11 第 19 节）
 # 正式位置：/etc/pagella/config.toml（权限 0640，属主 pagella:pagella）
 # 加载规则：文件不存在 → 报错并提示执行 `pagella install`；未知字段 → 警告不报错；
 #           secret_key 缺失 → 拒绝启动。
@@ -17,7 +17,7 @@ public_url = "https://example.com"
 trust_proxy = true
 # 请求体上限（MB），与 Nginx client_max_body_size 12m 对齐
 max_body_mb = 12
-# 是否输出 X-Powered-By: Pagella/0.6.2 响应头
+# 是否输出 X-Powered-By: Pagella/0.6.3 响应头
 x_powered_by = true
 
 [database]
@@ -33,7 +33,9 @@ cache_max_bytes = 67108864
 html_cache = true
 # 是否对动态响应做 Brotli 预压缩（q=4）并缓存
 static_br = true
-# Tier 0：发布时静态页落盘到 static/<路径>/index.html（含 .html.br，q=11）；
+# Tier 0：发布时静态页落盘——目录式链接写到 static/<路径>/index.html；
+# 文件式链接（末段带 .html，如 /2026/03/hello.html）写到 static/2026/03/hello.html；
+# 每个页面同时预压缩一份同名 .br（index.html.br / hello.html.br，q=11）。
 # 默认开，false 时只回退到 Tier 1（moka）
 static_pages = true
 # 静态页落盘目录（Nginx 以 /var/lib/pagella/static/ 直出）

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 裸机卸载脚本（版本 0.6.2）
+# Pagella 裸机卸载脚本（版本 0.6.3）
 #
 # 用法：sudo bash uninstall.sh [--purge] [--yes]
 #   --purge  同时删除数据目录 /var/lib/pagella 与配置目录 /etc/pagella（不可恢复！默认保留）

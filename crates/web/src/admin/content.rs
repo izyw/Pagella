@@ -26,9 +26,11 @@ async fn render_editor_list(a: &Actx, kind: &str) -> Response {
     let site = a.st.site_opts();
     let tz = a.tz();
     let base = if kind == "post" { "/admin/posts" } else { "/admin/pages" };
+    let row_ids: Vec<i64> = rows.iter().map(|c| c.id).collect();
+    let row_cats = repo::first_category_slugs(&a.st.db, &row_ids).await.unwrap_or_default();
     let mut trs = String::new();
     for c in &rows {
-        let url = render_public::permalink(c, &site);
+        let url = render_public::permalink(c, &site, row_cats.get(&c.id).map(String::as_str).unwrap_or(""));
         let view = if c.status == "publish" {
             format!("<a class=\"btn btn--ghost btn--sm\" href=\"{}\" target=\"_blank\" rel=\"noopener\">查看</a>", esc(&url))
         } else {
@@ -195,11 +197,15 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
             return a.forbidden("作者只能编辑自己的文章");
         }
     }
-    let (title, slug, status, text, allow_comment, password, template, sort_order, cover, created, cats, tags) = match &existing {
+    let rels_existing = match &existing {
+        Some(c) => repo::rels_for_content(&a.st.db, c.id).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let cat_slug_existing = render_public::first_category_slug(&rels_existing).to_string();
+    let (title, slug, status, text, allow_comment, password, template, sort_order, cover, created, cats, tags, url_path) = match &existing {
         Some(c) => {
-            let rels = repo::rels_for_content(&a.st.db, c.id).await.unwrap_or_default();
-            let cats: Vec<String> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
-            let tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
+            let cats: Vec<String> = rels_existing.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
+            let tags: Vec<String> = rels_existing.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
             (
                 if c.title_raw.is_empty() { c.title.clone() } else { c.title_raw.clone() },
                 c.slug.clone(),
@@ -213,6 +219,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
                 c.created_at,
                 cats.join(", "),
                 tags.join(", "),
+                c.url_path.clone(),
             )
         }
         None => (
@@ -228,7 +235,13 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
             now(),
             String::new(),
             String::new(),
+            String::new(),
         ),
+    };
+    let permalink_rule = site.get_or("permalink_pattern", "/{slug}/");
+    let effective_url = match &existing {
+        Some(c) => render_public::permalink(c, &site, &cat_slug_existing),
+        None => "保存后按站点规则生成".to_string(),
     };
     let created_str = fmt_dt(created, &tz, "%Y-%m-%dT%H:%M");
     let id_val = existing.as_ref().map(|c| c.id).unwrap_or(0);
@@ -261,7 +274,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     .collect::<String>();
     let view_link = match &existing {
         Some(c) if c.status == "publish" => {
-            let url = render_public::permalink(c, &site);
+            let url = render_public::permalink(c, &site, &cat_slug_existing);
             format!("<a class=\"btn\" href=\"{}\" target=\"_blank\" rel=\"noopener\">查看</a>", esc(&url))
         }
         _ => String::new(),
@@ -289,7 +302,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         format!("新建{}", if kind == "post" { "文章" } else { "页面" })
     };
     let body = format!(
-        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
         csrf = a.form_hidden(),
         id = id_val,
         kind = kind,
@@ -301,6 +314,9 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         tz = esc(&tz),
         created = esc(&created_str),
         slug = esc(&slug),
+        upath = esc(&url_path),
+        eff = esc(&effective_url),
+        rule = esc(&permalink_rule),
         ac = if allow_comment { " checked" } else { "" },
         pwd = esc(&password),
         tpl = esc(&template),
@@ -391,6 +407,11 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
     let template = a.f(&form, "template").trim().to_string();
     let sort_order: i64 = a.f(&form, "sort_order").trim().parse().unwrap_or(0);
     let cover_media_id: Option<i64> = a.f(&form, "cover_media_id").trim().parse::<i64>().ok();
+    // 自定义链接：留空 = 按站点永久链接模板自动生成；非空则校验并归一化（补前导/尾斜杠等）。
+    let url_path = match pagella_core::permalink::validate_custom_url_path(&a.f(&form, "url_path")) {
+        Ok(v) => v,
+        Err(e) => return a.message_page("保存失败", &format!("自定义链接不合法：{e}")),
+    };
     let text = a.f(&form, "text");
     let status_in = a.f(&form, "status");
     let status = if ["publish", "draft", "hidden", "waiting"].contains(&status_in.as_str()) {
@@ -411,6 +432,81 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
     let plugin_ids = a.st.plugins.content_filter_ids();
     let hh = html_hash(&text, &plugin_ids);
     let t = now();
+    let site = a.st.site_opts();
+    let tz_perm = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let pattern_cur = site.get_or("permalink_pattern", "/{slug}/");
+    // 分类与标签先落元数据：链接冲突校验要先知道本篇首个分类（按 sort_order, id 最小）的 slug。
+    let mut meta_ids: Vec<i64> = Vec::new();
+    let mut cat_metas: Vec<pagella_core::models::Meta> = Vec::new();
+    for name in split_names(&a.f(&form, "categories")) {
+        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "category", &name).await {
+            if let Ok(Some(m)) = repo::meta_by_id(&a.st.db, mid).await {
+                if !cat_metas.iter().any(|x| x.id == m.id) {
+                    cat_metas.push(m);
+                }
+            }
+            if !meta_ids.contains(&mid) {
+                meta_ids.push(mid);
+            }
+        }
+    }
+    for name in split_names(&a.f(&form, "tags")) {
+        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "tag", &name).await {
+            if !meta_ids.contains(&mid) {
+                meta_ids.push(mid);
+            }
+        }
+    }
+    let first_cat_slug = cat_metas
+        .iter()
+        .min_by_key(|m| (m.sort_order, m.id))
+        .map(|m| m.slug.clone())
+        .unwrap_or_default();
+    // 链接冲突校验：本篇的有效链接（自定义优先，否则按模板生成）不能与其他任何内容的有效链接相同。
+    let cand_url = {
+        let spec = pagella_core::permalink::LinkSpec {
+            id,
+            r#type: kind,
+            slug: &slug,
+            url_path: &url_path,
+            created_at,
+        };
+        pagella_core::permalink::permalink(&spec, &pattern_cur, tz_perm, &first_cat_slug)
+    };
+    let old_url: Option<String> = match &existing {
+        Some(c) => {
+            let old_cat = repo::first_category_slugs(&a.st.db, &[c.id])
+                .await
+                .ok()
+                .and_then(|m| m.get(&c.id).cloned())
+                .unwrap_or_default();
+            Some(render_public::permalink(c, &site, &old_cat))
+        }
+        None => None,
+    };
+    {
+        let links = repo::content_links_all(&a.st.db).await.unwrap_or_default();
+        let other_ids: Vec<i64> = links.iter().filter(|r| r.id != id).map(|r| r.id).collect();
+        if !other_ids.is_empty() {
+            let ocats = repo::first_category_slugs(&a.st.db, &other_ids).await.unwrap_or_default();
+            for r in links.iter().filter(|r| r.id != id) {
+                let oc = ocats.get(&r.id).map(String::as_str).unwrap_or("");
+                let ospec = pagella_core::permalink::LinkSpec {
+                    id: r.id,
+                    r#type: &r.r#type,
+                    slug: &r.slug,
+                    url_path: &r.url_path,
+                    created_at: r.created_at,
+                };
+                if pagella_core::permalink::permalink(&ospec, &pattern_cur, tz_perm, oc) == cand_url {
+                    return a.message_page(
+                        "保存失败",
+                        &format!("链接 {cand_url} 已被《{}》占用，请修改自定义链接、slug 或分类。", r.title),
+                    );
+                }
+            }
+        }
+    }
     let cid = if let Some(c) = &existing {
         let upd = repo::ContentUpdate {
             title: title.clone(),
@@ -426,6 +522,7 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
             template: template.clone(),
             sort_order,
             cover_media_id,
+            url_path: url_path.clone(),
             modified_at: t,
         };
         if let Err(e) = repo::content_update(&a.st.db, c.id, &upd).await {
@@ -451,41 +548,29 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
             template: template.clone(),
             sort_order,
             cover_media_id,
+            url_path: url_path.clone(),
         };
         match repo::content_create(&a.st.db, &input).await {
             Ok(c) => c,
             Err(e) => return a.message_page("保存失败", &format!("创建失败：{e:#}")),
         }
     };
-    // 分类与标签
-    let mut meta_ids: Vec<i64> = Vec::new();
-    for name in split_names(&a.f(&form, "categories")) {
-        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "category", &name).await {
-            if !meta_ids.contains(&mid) {
-                meta_ids.push(mid);
-            }
-        }
-    }
-    for name in split_names(&a.f(&form, "tags")) {
-        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "tag", &name).await {
-            if !meta_ids.contains(&mid) {
-                meta_ids.push(mid);
-            }
-        }
-    }
     let _ = repo::set_rels(&a.st.db, cid, &meta_ids).await;
     let _ = repo::meta_recount_all(&a.st.db).await;
     let _ = a.st.bump_epoch().await;
-    let site = a.st.site_opts();
     let rels = repo::rels_for_content(&a.st.db, cid).await.unwrap_or_default();
     let cats: Vec<&str> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
     let tags: Vec<&str> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
-    let payload = match repo::content_by_id(&a.st.db, cid).await.ok().flatten() {
-        Some(c) => json!({
-            "id": cid, "title": title, "slug": slug, "url": render_public::permalink(&c, &site),
-            "status": status, "author_id": c.author_id, "created_at": c.created_at,
-            "categories": cats, "tags": tags,
-        }),
+    let saved = repo::content_by_id(&a.st.db, cid).await.ok().flatten();
+    let payload = match &saved {
+        Some(c) => {
+            let url_now = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
+            json!({
+                "id": cid, "title": title, "slug": slug, "url": url_now,
+                "status": status, "author_id": c.author_id, "created_at": c.created_at,
+                "categories": cats, "tags": tags,
+            })
+        }
         None => json!({"id": cid, "title": title, "slug": slug, "status": status, "categories": cats, "tags": tags}),
     };
     if existing.is_some() {
@@ -495,6 +580,15 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
         a.audit("content.create", &slug, &format!("id={cid} status={status}")).await;
         if status == "publish" {
             a.st.plugins.run_action("action.post.published", &a.st.db, &payload.to_string()).await;
+        }
+    }
+    // 有效链接或发布状态变化时整体轮换静态目录：旧链接的静态页（含 .br）随旧目录一起退休，不会继续被 Nginx 直出。
+    if let Some(c) = &saved {
+        let new_url = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
+        let link_changed = old_url.as_deref() != Some(new_url.as_str());
+        let visible_changed = existing.as_ref().map(|e| (e.status == "publish") != (c.status == "publish")).unwrap_or(c.status == "publish");
+        if link_changed || visible_changed {
+            let _ = crate::static_pages::rotate_to_old(&a.st);
         }
     }
     a.st.spawn_static_rebuild();
@@ -518,6 +612,10 @@ pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
     let _ = repo::content_delete(&a.st.db, id).await;
     let _ = repo::meta_recount_all(&a.st.db).await;
     let _ = a.st.bump_epoch().await;
+    if c.status == "publish" {
+        // 已发布内容被删除：轮换静态目录，避免已删页面继续由静态文件直出。
+        let _ = crate::static_pages::rotate_to_old(&a.st);
+    }
     a.audit("content.delete", &c.slug, &format!("id={id} title={}", c.title)).await;
     a.st
         .plugins
@@ -1789,14 +1887,11 @@ pub(super) async fn options_page(a: &Actx) -> Response {
         return a.forbidden("当前角色无权修改站点设置");
     }
     let s = a.st.site_opts();
-    let opt_sel = |name: &str, value: &str, options: &[(&str, &str)]| -> String {
-        options
-            .iter()
-            .map(|(v, l)| format!("<option value=\"{v}\"{}>{l}</option>", sel(*v == value)))
-            .collect::<String>()
-            .replace("{name}", name)
-    };
-    let perma = opt_sel("permalink_pattern", &s.get_or("permalink_pattern", "/{slug}/"), &[("/{slug}/", "/{slug}/"), ("/archives/{id}/", "/archives/{id}/"), ("/archives/{id}/{slug}/", "/archives/{id}/{slug}/")]);
+    let perma_val = s.get_or("permalink_pattern", "/{slug}/");
+    let perma_presets: String = pagella_core::permalink::PATTERN_PRESETS
+        .iter()
+        .map(|p| format!("<option value=\"{p}\"></option>"))
+        .collect();
     let yn = |name: &str, val: bool| -> String {
         format!(
             "<select name=\"{name}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select>",
@@ -1805,7 +1900,7 @@ pub(super) async fn options_page(a: &Actx) -> Response {
         )
     };
     let body = format!(
-        "<div class=\"card\"><form method=\"post\" action=\"/admin/options/save\" class=\"form grid2\">{csrf}<label>站点名称<input name=\"site_name\" value=\"{sn}\" required></label><label>站点 URL（用于 Feed/Sitemap/绝对链接）<input name=\"site_url\" value=\"{su}\" placeholder=\"https://example.com\"></label><label class=\"span2\">站点描述<input name=\"site_description\" value=\"{sd}\"></label><label class=\"span2\">关键词（逗号分隔）<input name=\"site_keywords\" value=\"{sk}\"></label><label>站点时区（IANA）<input name=\"site_timezone\" value=\"{tz}\" required></label><label>语言 locale<input name=\"locale\" value=\"{loc}\"></label><label>文章永久链接规则<select name=\"permalink_pattern\">{perma}</select></label><label>每页文章数<input type=\"number\" name=\"posts_per_page\" min=\"1\" max=\"100\" value=\"{ppp}\"></label><label>每页评论数<input type=\"number\" name=\"comments_per_page\" min=\"1\" max=\"200\" value=\"{cpp}\"></label><label>评论需要审核{ynr}</label><label>评论间隔（秒）<input type=\"number\" name=\"comment_interval_sec\" min=\"0\" max=\"3600\" value=\"{ci}\"></label><label>单条评论最多链接数<input type=\"number\" name=\"comment_link_limit\" min=\"0\" max=\"100\" value=\"{cll}\"></label><label>搜索最小长度<input type=\"number\" name=\"search_min_len\" min=\"1\" max=\"10\" value=\"{sml}\"></label><label>Feed 条数<input type=\"number\" name=\"rss_items\" min=\"1\" max=\"100\" value=\"{rss}\"></label><label>Sitemap{yns}</label><label>维护模式{ynm}</label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存设置</button></div></form><p class=\"muted small\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p></div>",
+        "<div class=\"card\"><form method=\"post\" action=\"/admin/options/save\" class=\"form grid2\">{csrf}<label>站点名称<input name=\"site_name\" value=\"{sn}\" required></label><label>站点 URL（用于 Feed/Sitemap/绝对链接）<input name=\"site_url\" value=\"{su}\" placeholder=\"https://example.com\"></label><label class=\"span2\">站点描述<input name=\"site_description\" value=\"{sd}\"></label><label class=\"span2\">关键词（逗号分隔）<input name=\"site_keywords\" value=\"{sk}\"></label><label>站点时区（IANA）<input name=\"site_timezone\" value=\"{tz}\" required></label><label>语言 locale<input name=\"locale\" value=\"{loc}\"></label><label>文章永久链接规则（可自由填写模板）<input name=\"permalink_pattern\" value=\"{perma}\" list=\"perma-presets\" required autocomplete=\"off\"><datalist id=\"perma-presets\">{perma_presets}</datalist></label><label>每页文章数<input type=\"number\" name=\"posts_per_page\" min=\"1\" max=\"100\" value=\"{ppp}\"></label><label>每页评论数<input type=\"number\" name=\"comments_per_page\" min=\"1\" max=\"200\" value=\"{cpp}\"></label><label>评论需要审核{ynr}</label><label>评论间隔（秒）<input type=\"number\" name=\"comment_interval_sec\" min=\"0\" max=\"3600\" value=\"{ci}\"></label><label>单条评论最多链接数<input type=\"number\" name=\"comment_link_limit\" min=\"0\" max=\"100\" value=\"{cll}\"></label><label>搜索最小长度<input type=\"number\" name=\"search_min_len\" min=\"1\" max=\"10\" value=\"{sml}\"></label><label>Feed 条数<input type=\"number\" name=\"rss_items\" min=\"1\" max=\"100\" value=\"{rss}\"></label><label>Sitemap{yns}</label><label>维护模式{ynm}</label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存设置</button></div></form><p class=\"muted small\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p><p class=\"muted small\">永久链接模板：可用变量 <code>{{slug}}</code>（别名）、<code>{{id}}</code>（内容 ID）、<code>{{year}}</code> / <code>{{month}}</code> / <code>{{day}}</code>（按站点时区）、<code>{{category}}</code>（首个分类别名，无分类时取 <code>uncategorized</code>）。模板须以 <code>/</code> 结尾（目录式，如 <code>/2026/03/hello/</code>）或以 <code>.html</code> 结尾（文件式，如 <code>/tech/hello.html</code>），且至少包含 <code>{{slug}}</code> 或 <code>{{id}}</code>；首段不能占用保留前缀（<code>admin</code>、<code>assets</code>、<code>category</code>、<code>tag</code>、<code>page</code>、<code>archives</code> 等）。页面（page）不受模板影响，固定为 <code>/别名/</code>；单篇内容可在编辑页填「自定义链接」覆盖模板与规则。</p></div>",
         csrf = a.form_hidden(),
         sn = esc(&s.get_or("site_name", "Pagella")),
         su = esc(&s.get_or("site_url", &a.st.cfg.server.public_url)),
@@ -1813,7 +1908,8 @@ pub(super) async fn options_page(a: &Actx) -> Response {
         sk = esc(&s.get_or("site_keywords", "")),
         tz = esc(&s.tz_name()),
         loc = esc(&s.get_or("locale", "zh-CN")),
-        perma = perma,
+        perma = esc(&perma_val),
+        perma_presets = perma_presets,
         ppp = s.int("posts_per_page", 10),
         cpp = s.int("comments_per_page", 20),
         ynr = yn("comment_need_review", s.bool("comment_need_review", false)).replace("{name}", "comment_need_review"),
@@ -1841,8 +1937,15 @@ pub(super) async fn options_save(a: &mut Actx) -> Response {
     if !url.is_empty() && !(url.starts_with("http://") || url.starts_with("https://")) {
         return a.message_page("保存失败", "站点 URL 需以 http:// 或 https:// 开头。");
     }
-    let perma = a.f(&form, "permalink_pattern");
-    let perma = if ["/{slug}/", "/archives/{id}/", "/archives/{id}/{slug}/"].contains(&perma.as_str()) { perma } else { "/{slug}/".to_string() };
+    let perma_in = a.f(&form, "permalink_pattern");
+    let perma = if perma_in.trim().is_empty() {
+        "/{slug}/".to_string()
+    } else {
+        match pagella_core::permalink::validate_permalink_pattern(&perma_in) {
+            Ok(v) => v,
+            Err(e) => return a.message_page("保存失败", &format!("永久链接模板不合法：{e}")),
+        }
+    };
     let int_in = |key: &str, def: i64, min: i64, max: i64| -> i64 {
         form.get(key).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(def).clamp(min, max)
     };
@@ -1970,7 +2073,7 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
         names.join("、")
     };
     let body = format!(
-        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入 JSON</h2><p class=\"muted small\">把「导出 JSON」得到的内容粘贴到这里并导入：文章按 (type, slug) 去重跳过，正文会用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章 slug 映射。</p><form method=\"post\" action=\"/admin/tools/import\" class=\"stack\">{csrf}<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"{{\"version\":\"0.6.2\", ...}}\" required></textarea><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
+        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入 JSON</h2><p class=\"muted small\">把「导出 JSON」得到的内容粘贴到这里并导入：文章按 (type, slug) 去重跳过，正文会用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章 slug 映射。</p><form method=\"post\" action=\"/admin/tools/import\" class=\"stack\">{csrf}<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"{{\"version\":\"0.6.3\", ...}}\" required></textarea><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
         csrf = a.form_hidden(),
         rows = rows,
         si = esc(&static_info),
@@ -2215,6 +2318,7 @@ pub(super) async fn tools_import(a: &mut Actx) -> Response {
             template: c.get("template").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             sort_order: c.get("sort_order").and_then(|x| x.as_i64()).unwrap_or(0),
             cover_media_id: None,
+            url_path: pagella_core::permalink::validate_custom_url_path(c.get("url_path").and_then(|x| x.as_str()).unwrap_or("")).unwrap_or_default(),
         };
         if let Ok(new_id) = repo::content_create(&a.st.db, &input).await {
             cid_map.insert(old_id, new_id);

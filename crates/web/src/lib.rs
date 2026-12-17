@@ -122,6 +122,8 @@ pub struct AppState {
     pub plugins_user_dir: PathBuf,
     pub backups_dir: PathBuf,
     pub site: RwLock<SiteOptions>,
+    /// 有效访问路径 → 内容 id 的内存索引（按 content_epoch 缓存；写路径变更后下次访问自动重建）。
+    pub permalink_index: RwLock<Option<(i64, Arc<HashMap<String, i64>>)>>,
     pub started_at: i64,
     pub req_counter: AtomicU64,
     pub stats: Metrics,
@@ -195,6 +197,7 @@ impl AppState {
             plugins_user_dir,
             backups_dir,
             site: RwLock::new(site),
+            permalink_index: RwLock::new(None),
             started_at: now(),
             req_counter: AtomicU64::new(0),
             stats: Metrics::default(),
@@ -204,6 +207,29 @@ impl AppState {
 
     pub fn site_opts(&self) -> SiteOptions {
         self.site.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 有效访问路径 → 内容 id 索引（自定义链接、日期式、`.html` 后缀统一在此解析）。
+    pub async fn path_index(&self) -> Arc<HashMap<String, i64>> {
+        let site = self.site_opts();
+        let epoch = site.epoch();
+        if let Some((e, idx)) = self.permalink_index.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *e == epoch {
+                return idx.clone();
+            }
+        }
+        let built = Arc::new(render_public::build_path_index(self).await);
+        {
+            let mut g = self.permalink_index.write().unwrap_or_else(|e| e.into_inner());
+            let newer = match g.as_ref() {
+                Some((e, _)) => *e <= epoch,
+                None => true,
+            };
+            if newer {
+                *g = Some((epoch, built.clone()));
+            }
+        }
+        built
     }
 
     /// 重新读取 options 并刷新主题运行时（站点 URL/时区可能变化）。

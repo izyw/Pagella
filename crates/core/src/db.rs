@@ -96,6 +96,17 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         }
+        if cur < 3 {
+            let _g = self.write().await;
+            const M3: &str = include_str!("../../../migrations/0003_url_path.sql");
+            let mut tx = self.pool.begin().await?;
+            sqlx::raw_sql(M3).execute(&mut *tx).await.context("执行 0003_url_path.sql 失败")?;
+            tx.commit().await?;
+            sqlx::query("INSERT INTO options(name, value) VALUES('db_schema', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value")
+                .bind("3")
+                .execute(&self.pool)
+                .await?;
+        }
         // 虚表可查（§7.2 启动断言）
         sqlx::query("SELECT rowid FROM post_fts LIMIT 1").fetch_optional(&self.pool).await.context("FTS5 虚表不可用")?;
         Ok(self.schema_version().await?)

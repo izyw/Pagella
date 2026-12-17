@@ -24,6 +24,8 @@ pub enum Route {
     Home { page: u32 },
     PostById { id: i64, slug: Option<String> },
     BySlug { slug: String },
+    /// 任意内容路径（日期式 / `.html` 后缀 / 自定义链接 / 单段自定义路径）：按 path→id 索引反查。
+    ByPath { path: String, id: i64 },
     Category { slug: String, page: u32 },
     Tag { slug: String, page: u32 },
     Archives { page: u32 },
@@ -121,14 +123,20 @@ impl Route {
             }
             [slug] => {
                 if slug.contains('.') {
-                    Route::NotFound
+                    Route::ByPath {
+                        path: path.to_string(),
+                        id: 0,
+                    }
                 } else {
                     Route::BySlug {
                         slug: (*slug).to_string(),
                     }
                 }
             }
-            _ => Route::NotFound,
+            _ => Route::ByPath {
+                path: path.to_string(),
+                id: 0,
+            },
         };
         Some(r)
     }
@@ -142,6 +150,7 @@ impl Route {
                 None => format!("/archives/{id}/"),
             },
             Route::BySlug { slug } => format!("/{slug}/"),
+            Route::ByPath { path, .. } => path.clone(),
             Route::Category { slug, page } => page_url(&format!("/category/{slug}/"), *page),
             Route::Tag { slug, page } => page_url(&format!("/tag/{slug}/"), *page),
             Route::Archives { page } => page_url("/archives/", *page),
@@ -158,7 +167,7 @@ impl Route {
     pub fn is_static_eligible(&self) -> bool {
         match self {
             Route::Home { page } => *page <= 1,
-            Route::PostById { .. } | Route::BySlug { .. } => true,
+            Route::PostById { .. } | Route::BySlug { .. } | Route::ByPath { .. } => true,
             Route::Category { page, .. } | Route::Tag { page, .. } => *page <= 1,
             Route::Archives { page } | Route::Year { page, .. } | Route::Month { page, .. } => {
                 *page <= 1
@@ -222,16 +231,46 @@ impl RenderCtx {
     }
 }
 
-/// 文章/页面永久链接。
-pub fn permalink(c: &Content, site: &crate::SiteOptions) -> String {
-    if c.r#type == "page" {
-        return format!("/{}/", c.slug.trim_matches('/'));
+/// 取内容的首个分类 slug（用于 `{category}` 变量；无分类时为空串，模板渲染成 `uncategorized`）。
+pub fn first_category_slug(metas: &[Meta]) -> &str {
+    metas
+        .iter()
+        .find(|m| m.r#type == "category")
+        .map(|m| m.slug.as_str())
+        .unwrap_or("")
+}
+
+/// 文章/页面永久链接：自定义链接（`url_path`）优先；页面固定 `/{slug}/`；文章按 `permalink_pattern` 模板渲染。
+pub fn permalink(c: &Content, site: &crate::SiteOptions, category_slug: &str) -> String {
+    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let spec = pagella_core::permalink::LinkSpec {
+        id: c.id,
+        r#type: &c.r#type,
+        slug: &c.slug,
+        url_path: &c.url_path,
+        created_at: c.created_at,
+    };
+    pagella_core::permalink::permalink(&spec, &site.get_or("permalink_pattern", "/{slug}/"), tz, category_slug)
+}
+
+/// 构建「有效访问路径 → 内容 id」索引（仅已发布内容；同路径先到先得，列表按时间倒序）。
+pub async fn build_path_index(st: &AppState) -> HashMap<String, i64> {
+    let site = st.site_opts();
+    let contents = match repo::all_published_for_static(&st.db).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("构建链接索引失败：{e:#}");
+            return HashMap::new();
+        }
+    };
+    let ids: Vec<i64> = contents.iter().map(|c| c.id).collect();
+    let cats = repo::first_category_slugs(&st.db, &ids).await.unwrap_or_default();
+    let mut map = HashMap::with_capacity(contents.len());
+    for c in &contents {
+        let cat = cats.get(&c.id).map(String::as_str).unwrap_or("");
+        map.entry(permalink(c, &site, cat)).or_insert(c.id);
     }
-    match site.get_or("permalink_pattern", "/{slug}/").as_str() {
-        "/archives/{id}/" => format!("/archives/{}/", c.id),
-        "/archives/{id}/{slug}/" => format!("/archives/{}/{}/", c.id, c.slug),
-        _ => format!("/{}/", c.slug.trim_matches('/')),
-    }
+    map
 }
 
 fn meta_url(m: &Meta) -> String {
@@ -257,7 +296,7 @@ fn meta_json(m: &Meta) -> Value {
 /// （`ID`/`cid`/`post_title`/`post_name`/`permalink`/`post_date`/`comment_count`/`commentsNum`/`categories`/`tags`），
 /// 便于移植主题时少改字段名。
 fn card(c: &Content, metas: &[Meta], site: &crate::SiteOptions) -> Value {
-    let url = permalink(c, site);
+    let url = permalink(c, site, first_category_slug(metas));
     let cats: Vec<Value> = metas
         .iter()
         .filter(|m| m.r#type == "category")
@@ -501,7 +540,7 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
     // 插件注入点：filter.head / filter.footer（每次未命中渲染求值一次）。
     let route_kind = match route {
         Route::Home { .. } => "home",
-        Route::PostById { .. } | Route::BySlug { .. } => "post",
+        Route::PostById { .. } | Route::BySlug { .. } | Route::ByPath { .. } => "post",
         Route::Category { .. } => "category",
         Route::Tag { .. } => "tag",
         Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
@@ -517,9 +556,12 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
 
     // 主题小工具数据（侧栏可直接遍历，避免移植主题时另查库）。
     let recent = repo::list_published(&st.db, "post", 5, 0).await.unwrap_or_default();
+    let recent_ids: Vec<i64> = recent.iter().map(|p| p.id).collect();
+    let recent_cats = repo::first_category_slugs(&st.db, &recent_ids).await.unwrap_or_default();
     let widgets = json!({
         "recent_posts": recent.iter().map(|p| json!({
-            "id": p.id, "title": p.title, "url": permalink(p, &site),
+            "id": p.id, "title": p.title,
+            "url": permalink(p, &site, recent_cats.get(&p.id).map(String::as_str).unwrap_or("")),
             "created_at": p.created_at, "excerpt": p.excerpt,
         })).collect::<Vec<_>>(),
         "categories": repo::meta_list(&st.db, "category").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
@@ -596,6 +638,23 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
             match found {
                 Some(c) => render_content(st, &c, route, rc, &site, &rt, tz, &csp, &base_ctx).await,
                 None => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
+            }
+        }
+        Route::ByPath { path, id } => {
+            let found = if *id > 0 {
+                repo::content_by_id(&st.db, *id).await?
+            } else {
+                let idx = st.path_index().await;
+                match idx.get(path) {
+                    Some(cid) => repo::content_by_id(&st.db, *cid).await?,
+                    None => None,
+                }
+            };
+            match found {
+                Some(c) if c.status == "publish" => {
+                    render_content(st, &c, route, rc, &site, &rt, tz, &csp, &base_ctx).await
+                }
+                _ => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
             }
         }
         Route::PostById { id, slug } => {
@@ -726,8 +785,10 @@ async fn render_uncached(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> R
                     let offset = (page_no as i64 - 1) * per_page;
                     let (hits, cnt) = repo::search(&st.db, &q_trim, per_page, offset).await?;
                     total = cnt;
+                    let hit_ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+                    let hit_cats = repo::first_category_slugs(&st.db, &hit_ids).await.unwrap_or_default();
                     for h in &hits {
-                        posts.push(search_card(h, &site));
+                        posts.push(search_card(h, &site, hit_cats.get(&h.id).map(String::as_str).unwrap_or("")));
                     }
                 }
             }
@@ -782,7 +843,7 @@ fn pagination_search(page: u32, per_page: i64, total: i64, q: &str) -> Value {
     })
 }
 
-fn search_card(h: &SearchHit, site: &crate::SiteOptions) -> Value {
+fn search_card(h: &SearchHit, site: &crate::SiteOptions, category_slug: &str) -> Value {
     // FTS snippet 里的 <mark> 是唯一允许的标签：先整体转义再还原 mark
     let snippet = pagella_render::escape_html(&h.snippet)
         .replace("&lt;mark&gt;", "<mark>")
@@ -808,9 +869,13 @@ fn search_card(h: &SearchHit, site: &crate::SiteOptions) -> Value {
         template: String::new(),
         sort_order: 0,
         cover_media_id: None,
+        url_path: String::new(),
     };
     let mut v = card(&c, &[], site);
+    let u = permalink(&c, site, category_slug);
     if let Some(obj) = v.as_object_mut() {
+        obj.insert("url".into(), json!(u));
+        obj.insert("permalink".into(), json!(u));
         obj.insert("snippet_html".into(), json!(snippet));
     }
     v
@@ -918,7 +983,7 @@ async fn render_content(
         .ok()
         .flatten()
         .unwrap_or_else(|| "站长".to_string());
-    let url = permalink(c, site);
+    let url = permalink(c, site, first_category_slug(&metas));
     let mut toc: Vec<Value> = Vec::new();
     // toc 从已入库 html 的锚点重建（避免重复渲染）
     for item in extract_toc(&c.html) {
@@ -929,6 +994,11 @@ async fn render_content(
         repo::prev_next(&st.db, c.created_at, c.id).await?
     } else {
         (None, None)
+    };
+    let pn_ids: Vec<i64> = prev.iter().chain(next.iter()).map(|p| p.id).collect();
+    let pn_cats = repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default();
+    let pn_url = |p: &Content| {
+        permalink(p, site, pn_cats.get(&p.id).map(String::as_str).unwrap_or(""))
     };
     let comments_limit = 200i64;
     let comments_raw = repo::comments_approved(&st.db, c.id, comments_limit, 0).await?;
@@ -977,8 +1047,8 @@ async fn render_content(
         json!({
             "post": post_json,
             "page_content": post_json,
-            "prev": prev.as_ref().map(|p| json!({"title": p.title, "url": permalink(p, site)})),
-            "next": next.as_ref().map(|p| json!({"title": p.title, "url": permalink(p, site)})),
+            "prev": prev.as_ref().map(|p| json!({"title": p.title, "url": pn_url(p)})),
+            "next": next.as_ref().map(|p| json!({"title": p.title, "url": pn_url(p)})),
             "comments": comments,
             "comment_open": comment_open,
             "comment_cid": c.id,
@@ -1092,12 +1162,14 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
     let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
     let n = site.int("rss_items", 20).clamp(1, 100);
     let posts = repo::list_published(&st.db, "post", n, 0).await?;
+    let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+    let post_cats = repo::first_category_slugs(&st.db, &post_ids).await.unwrap_or_default();
     let items: Vec<Value> = posts
         .iter()
         .map(|p| {
             json!({
                 "title": p.title,
-                "url": format!("{}{}", site.get("site_url").trim_end_matches('/'), permalink(p, &site)),
+                "url": format!("{}{}", site.get("site_url").trim_end_matches('/'), permalink(p, &site, post_cats.get(&p.id).map(String::as_str).unwrap_or(""))),
                 "pub_rfc2822": fmt_rss(p.created_at, tz),
                 "updated_rfc3339": fmt_rfc3339(p.modified_at.max(p.created_at), tz),
                 "excerpt": p.excerpt,
@@ -1200,10 +1272,12 @@ pub async fn render_sitemap(st: &Arc<AppState>, nonce: &str) -> Result<CachedRes
     }
     let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
     let contents = repo::all_published_for_static(&st.db).await?;
+    let cids: Vec<i64> = contents.iter().map(|c| c.id).collect();
+    let ccats = repo::first_category_slugs(&st.db, &cids).await.unwrap_or_default();
     let mut urls: Vec<Value> = vec![json!({"loc": format!("{site_url}/"), "lastmod": fmt_rfc3339(now(), tz)})];
     for c in &contents {
         urls.push(json!({
-            "loc": format!("{site_url}{}", permalink(c, &site)),
+            "loc": format!("{site_url}{}", permalink(c, &site, ccats.get(&c.id).map(String::as_str).unwrap_or(""))),
             "lastmod": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
         }));
     }
@@ -1329,6 +1403,23 @@ mod tests {
             Some(Route::Category { slug: "tech".into(), page: 2 })
         );
         assert_eq!(Route::parse_path("/hello/"), Some(Route::BySlug { slug: "hello".into() }));
+        // 日期式 / 文件式 / 自定义多段路径统一落到 ByPath，由 path_index 解析为内容 id
+        assert_eq!(
+            Route::parse_path("/2026/03/hello/"),
+            Some(Route::ByPath { path: "/2026/03/hello/".into(), id: 0 })
+        );
+        assert_eq!(
+            Route::parse_path("/hello.html"),
+            Some(Route::ByPath { path: "/hello.html".into(), id: 0 })
+        );
+        assert_eq!(
+            Route::parse_path("/tech/hello.html"),
+            Some(Route::ByPath { path: "/tech/hello.html".into(), id: 0 })
+        );
+        let bp = Route::parse_path("/2026/03/hello.html").unwrap();
+        assert_eq!(bp.canonical_path(), "/2026/03/hello.html");
+        assert!(bp.is_static_eligible() && bp.is_cacheable());
+        let _ = &bp;
         assert_eq!(Route::parse_path("/robots.txt"), None);
         let r = Route::parse_path("/category/tech/page/2/").unwrap();
         assert_eq!(r.canonical_path(), "/category/tech/page/2/");
@@ -1357,7 +1448,7 @@ mod tests {
             snippet: "<mark>x</mark><script>alert(1)</script>".into(),
             comments_num: 0,
         };
-        let c = search_card(&hit, &site);
+        let c = search_card(&hit, &site, "");
         let s = c["snippet_html"].as_str().unwrap();
         assert!(s.contains("<mark>x</mark>"));
         assert!(!s.contains("<script>"));

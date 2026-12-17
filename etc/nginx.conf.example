@@ -1,4 +1,4 @@
-# Pagella 裸机 Nginx 站点配置示例（0.6.2，规格见设计方案 v11 第 15.4 / 23.3 节）
+# Pagella 裸机 Nginx 站点配置示例（0.6.3，规格见设计方案 v11 第 15.4 / 23.3 节）
 # 放置位置：/etc/nginx/conf.d/pagella.conf（Ubuntu/Debian 的 nginx 在 http{} 内 include conf.d/*.conf，
 # 因此本文件顶部的 upstream / map / limit_req_zone 都在 http 作用域内，可以直接生效）。
 #
@@ -168,6 +168,10 @@ server {
         }
         if (-f $document_root/static$uri/index.html) {
             rewrite ^ /static$uri/index.html last;
+        }
+        # 文件式链接（末段带 .html，如 /2026/03/hello.html）：静态产物就是 static$uri 本身
+        if (-f $document_root/static$uri) {
+            rewrite ^ /static$uri last;
         }
         proxy_pass http://pagella;
         proxy_http_version 1.1;

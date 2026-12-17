@@ -76,7 +76,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").contains("no-store"));
     let txt = body_text(resp).await;
-    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":2", "\"version\":\"0.6.2\"", "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
+    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":3", "\"version\":\"0.6.3\"", "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
         assert!(txt.contains(key), "healthz 缺字段 {key}：{txt}");
     }
 
@@ -130,6 +130,98 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert!(static_br.is_file(), "Tier 0 未落盘 .br：{}", static_br.display());
     let saved = std::fs::read(&static_index).unwrap();
     assert!(saved.len() > 500 && String::from_utf8_lossy(&saved).contains("<html"), "static/index.html 内容异常");
+}
+
+#[tokio::test]
+async fn permalink_templates_custom_urls_and_file_style_static() {
+    use pagella_core::repo;
+    let tmp = TempDir::new("perma");
+    let cfg = test_config(&tmp.0);
+    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let app = build_router(st.clone());
+
+    let opt = |k: &str, v: &str| (k.to_string(), v.to_string());
+    repo::opt_set_many(&st.db, &[opt("site_timezone", "UTC")]).await.unwrap();
+    st.bump_epoch().await.unwrap();
+
+    let cat = repo::meta_find_or_create(&st.db, "category", "Tech").await.unwrap();
+    let author = repo::user_create(&st.db, "Tester", "tester", "tester@example.com", "x", "admin", "UTC")
+        .await
+        .unwrap();
+    let created_at = 1767225600i64; // 2026-01-01T00:00:00Z
+    let mk_input = |slug: &str, title: &str, url_path: &str| pagella_core::repo::ContentInput {
+        title: title.to_string(),
+        title_raw: title.to_string(),
+        slug: slug.to_string(),
+        r#type: "post".to_string(),
+        status: "publish".to_string(),
+        author_id: author,
+        created_at,
+        modified_at: created_at,
+        text: "# hi".to_string(),
+        html: "<h1>hi</h1>".to_string(),
+        html_hash: "hh".to_string(),
+        excerpt: "hi".to_string(),
+        allow_comment: 1,
+        password: String::new(),
+        template: String::new(),
+        sort_order: 0,
+        cover_media_id: None,
+        url_path: url_path.to_string(),
+    };
+    let cid1 = repo::content_create(&st.db, &mk_input("hello", "Hello Permalink", "")).await.unwrap();
+    repo::set_rels(&st.db, cid1, &[cat]).await.unwrap();
+
+    // 1) 日期式模板 /{year}/{month}/{slug}/
+    repo::opt_set_many(&st.db, &[opt("permalink_pattern", "/{year}/{month}/{slug}/")]).await.unwrap();
+    st.bump_epoch().await.unwrap();
+    let resp = send(&app, Request::builder().uri("/2026/01/hello/").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_text(resp).await.contains("Hello Permalink"));
+    // 旧单段链接 301 到新的规范链接
+    let resp = send(&app, Request::builder().uri("/hello/").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/2026/01/hello/"));
+
+    // 2) 分类 + .html 后缀模板 /{category}/{slug}.html
+    repo::opt_set_many(&st.db, &[opt("permalink_pattern", "/{category}/{slug}.html")]).await.unwrap();
+    st.bump_epoch().await.unwrap();
+    let resp = send(&app, Request::builder().uri("/tech/hello.html").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_text(resp).await.contains("Hello Permalink"));
+    // 模板切换后旧地址不再解析
+    let resp = send(&app, Request::builder().uri("/2026/01/hello/").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 3) 单篇自定义链接优先于模板
+    sqlx::query("UPDATE contents SET url_path = ? WHERE id = ?")
+        .bind("/notes/go.html")
+        .bind(cid1)
+        .execute(&st.db.pool)
+        .await
+        .unwrap();
+    st.bump_epoch().await.unwrap();
+    let resp = send(&app, Request::builder().uri("/notes/go.html").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_text(resp).await.contains("Hello Permalink"));
+    let resp = send(&app, Request::builder().uri("/tech/hello.html").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = send(&app, Request::builder().uri("/hello/").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()), Some("/notes/go.html"));
+
+    // 4) 文件式静态落盘：/tech/post-two.html → static/tech/post-two.html(.br)；自定义 /notes/go.html 同理
+    let cid2 = repo::content_create(&st.db, &mk_input("post-two", "Post Two", "")).await.unwrap();
+    repo::set_rels(&st.db, cid2, &[cat]).await.unwrap();
+    st.bump_epoch().await.unwrap();
+    let built = pagella_web::static_pages::rebuild_all(&st).await.expect("静态重建");
+    assert!(built >= 3, "静态页数量异常：{built}");
+    let sd = tmp.0.join("data").join("static");
+    assert!(sd.join("tech").join("post-two.html").is_file(), "未落盘文件式静态页");
+    assert!(sd.join("tech").join("post-two.html.br").is_file(), "未落盘文件式 .br");
+    assert!(sd.join("notes").join("go.html").is_file(), "未落盘自定义链接静态页");
+    assert!(sd.join("notes").join("go.html.br").is_file(), "未落盘自定义链接 .br");
+    assert!(!sd.join("tech").join("post-two.html").join("index.html").exists(), "文件式链接不应再拼 index.html");
 }
 
 #[tokio::test]

@@ -256,6 +256,8 @@ pub struct ContentInput {
     pub template: String,
     pub sort_order: i64,
     pub cover_media_id: Option<i64>,
+    /// 单篇自定义链接（空串表示按站点模板自动生成）。
+    pub url_path: String,
 }
 
 pub struct ContentUpdate {
@@ -272,14 +274,15 @@ pub struct ContentUpdate {
     pub template: String,
     pub sort_order: i64,
     pub cover_media_id: Option<i64>,
+    pub url_path: String,
     pub modified_at: i64,
 }
 
 pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
     let _g = db.write().await;
     let res = sqlx::query(
-        "INSERT INTO contents(title, title_raw, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt, comments_num, views, allow_comment, password, template, sort_order, cover_media_id) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?)",
+        "INSERT INTO contents(title, title_raw, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt, comments_num, views, allow_comment, password, template, sort_order, cover_media_id, url_path) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?)",
     )
     .bind(&c.title)
     .bind(&c.title_raw)
@@ -298,6 +301,7 @@ pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
     .bind(&c.template)
     .bind(c.sort_order)
     .bind(c.cover_media_id)
+    .bind(&c.url_path)
     .execute(&db.pool)
     .await?;
     Ok(res.last_insert_rowid())
@@ -306,7 +310,7 @@ pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
 pub async fn content_update(db: &Db, id: i64, c: &ContentUpdate) -> Result<()> {
     let _g = db.write().await;
     sqlx::query(
-        "UPDATE contents SET title=?, title_raw=?, slug=?, status=?, text=?, html=?, html_hash=?, excerpt=?, allow_comment=?, password=?, template=?, sort_order=?, cover_media_id=?, modified_at=? WHERE id=?",
+        "UPDATE contents SET title=?, title_raw=?, slug=?, status=?, text=?, html=?, html_hash=?, excerpt=?, allow_comment=?, password=?, template=?, sort_order=?, cover_media_id=?, url_path=?, modified_at=? WHERE id=?",
     )
     .bind(&c.title)
     .bind(&c.title_raw)
@@ -321,6 +325,7 @@ pub async fn content_update(db: &Db, id: i64, c: &ContentUpdate) -> Result<()> {
     .bind(&c.template)
     .bind(c.sort_order)
     .bind(c.cover_media_id)
+    .bind(&c.url_path)
     .bind(c.modified_at)
     .bind(id)
     .execute(&db.pool)
@@ -416,6 +421,51 @@ pub async fn content_by_id_and_slug(db: &Db, r#type: &str, id: i64, slug: &str) 
             .fetch_optional(&db.pool)
             .await?,
     )
+}
+
+/// 链接校验用的轻量行（全部内容，含草稿/隐藏：草稿也会占住自定义链接）。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ContentLinkRow {
+    pub id: i64,
+    pub title: String,
+    pub r#type: String,
+    pub status: String,
+    pub slug: String,
+    pub url_path: String,
+    pub created_at: i64,
+}
+
+pub async fn content_links_all(db: &Db) -> Result<Vec<ContentLinkRow>> {
+    Ok(sqlx::query_as::<_, ContentLinkRow>(
+        "SELECT id, title, type, slug, status, url_path, created_at FROM contents ORDER BY id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// 批量取每篇内容的第一个分类 slug（按分类 sort_order、id 取首个；无分类则不在结果里）。
+pub async fn first_category_slugs(db: &Db, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut map: HashMap<i64, String> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(map);
+    }
+    let placeholders = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT r.cid AS cid, m.slug AS slug FROM relationships r JOIN metas m ON m.id = r.mid \
+         WHERE m.type = 'category' AND r.cid IN ({}) ORDER BY m.sort_order ASC, m.id ASC",
+        placeholders
+    );
+    let mut q = sqlx::query(&sql);
+    for id in ids {
+        q = q.bind(id);
+    }
+    let rows = q.fetch_all(&db.pool).await?;
+    for r in rows {
+        let cid: i64 = r.try_get("cid")?;
+        let slug: String = r.try_get("slug")?;
+        map.entry(cid).or_insert(slug);
+    }
+    Ok(map)
 }
 
 pub async fn slug_exists(db: &Db, r#type: &str, slug: &str, except_id: Option<i64>) -> Result<bool> {
@@ -1351,6 +1401,7 @@ mod tests {
             template: String::new(),
             sort_order: 0,
             cover_media_id: None,
+            url_path: String::new(),
         };
         let id = content_create(&db, &input).await.expect("创建内容");
         let c = content_by_id(&db, id).await.expect("读取").expect("存在");
@@ -1391,6 +1442,7 @@ mod tests {
             template: String::new(),
             sort_order: 0,
             cover_media_id: None,
+            url_path: "/custom/p1.html".into(),
             modified_at: 300,
         };
         content_update(&db, id, &upd).await.expect("更新内容");
@@ -1398,6 +1450,10 @@ mod tests {
         assert_eq!(c.title, "新标题");
         assert_eq!(c.title_raw, "新原始标题");
         assert_eq!(c.modified_at, 300);
+        assert_eq!(c.url_path, "/custom/p1.html", "自定义链接应能落库并读回");
+        let links = content_links_all(&db).await.expect("链接行");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url_path, "/custom/p1.html");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1425,16 +1481,17 @@ mod tests {
             .await
             .expect("插入旧内容");
 
-        assert_eq!(db.migrate().await.expect("v1→v2 迁移"), 2);
-        assert_eq!(db.schema_version().await.expect("schema"), 2);
+        assert_eq!(db.migrate().await.expect("v1→v3 迁移"), 3);
+        assert_eq!(db.schema_version().await.expect("schema"), 3);
         let c = content_by_id(&db, 1).await.expect("读取").expect("存在");
         assert_eq!(c.title, "旧标题");
         assert_eq!(c.title_raw, "旧标题", "迁移应把旧标题回填为 title_raw");
         assert_eq!(c.text, "t");
         assert_eq!(c.html, "<p>x</p>");
+        assert_eq!(c.url_path, "", "旧内容 url_path 应默认空串");
 
         // 幂等：重复迁移不再改动数据
-        assert_eq!(db.migrate().await.expect("再次迁移"), 2);
+        assert_eq!(db.migrate().await.expect("再次迁移"), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

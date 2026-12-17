@@ -692,6 +692,7 @@ async fn cmd_seed(cfg: &Config, args: SeedArgs) -> Result<()> {
             template: String::new(),
             sort_order: 0,
             cover_media_id: None,
+            url_path: String::new(),
         };
         let cid = repo::content_create(&db, &input).await?;
         let n_tags = 1 + rng.below(4);
