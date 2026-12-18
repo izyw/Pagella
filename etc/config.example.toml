@@ -1,4 +1,4 @@
-# Pagella 配置文件示例（版本 0.6.12，字段定义见设计方案 v11 第 19 节）
+# Pagella 配置文件示例（版本 0.7.0，字段定义见设计方案 v11 第 19 节）
 # 正式位置：/etc/pagella/config.toml（权限 0640，属主 pagella:pagella）
 # 加载规则：文件不存在 → 报错并提示执行 `pagella install`；未知字段 → 警告不报错；
 #           secret_key 缺失 → 拒绝启动。
@@ -17,7 +17,7 @@ public_url = "https://example.com"
 trust_proxy = true
 # 请求体上限（MB），与 Nginx client_max_body_size 12m 对齐
 max_body_mb = 12
-# 是否输出 X-Powered-By: Pagella/0.6.12 响应头
+# 是否输出 X-Powered-By: Pagella/0.7.0 响应头
 x_powered_by = true
 
 [database]

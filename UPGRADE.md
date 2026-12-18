@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.6.12 → 0.7.0：无迁移（性能优化与搜索限频）
+
+数据库结构与 0.6.12 相同（schema 5），无需迁移，按上面 PATCH 流程替换二进制或镜像后重启即可。本次为性能与防护优化，可见变化与注意事项：
+
+- **搜索限频**：`/search` 每个客户端 IP 每 60 秒最多 60 次，超出返回 429 纯文本「搜索太频繁，请稍后再试」。IP 提取规则与评论限频相同（`server.trust_proxy = true` 时取 `X-Forwarded-For` 首段）；共享出口 NAT 后的大量用户会共用一个额度，站点压测本机直连同一出口时也会触发，请按需调整 `crates/web/src/public.rs` 的 `SEARCH_RATE_MAX`。
+- **页面输出不变**：模板变量、HTML、ETag、分页总数、评论计数与 0.6.12 同口径；评论计数改为增量维护，规则与原先重算一致。
+- **可选诊断**：以 `PAGELLA_TRACE_RENDER=1` 启动后，日志里会多出 `pagella::trace_render` 的文章页冷渲染分段耗时（默认关闭，不设置无影响）。
+- `/healthz` 的 `version` 为 `0.7.0`，`schema` 仍为 `5`。
+
 ## 0.6.11 → 0.6.12：schema 5 自动迁移（自定义字段与修订版本）
 
 数据库结构从 schema 4 升到 5：新增 `content_fields`（自定义字段）与 `content_revisions`（修订历史）两张表及各自索引，不改动任何既有表与数据。按上面 PATCH 流程替换二进制或镜像后，首次启动（或手工执行 `pagella migrate`）会自动迁移到 schema 5，迁移前仍按既有流程先留一份 `blog.db.bak`；升级前建议先 `pagella backup`。主题接口 1、插件接口 1 不变，配置项无新增必填字段。可见变化与注意事项：
