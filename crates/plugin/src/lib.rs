@@ -609,6 +609,15 @@ impl PluginEngine {
             .collect()
     }
 
+    /// 是否有已启用且可执行的插件挂载了指定钩子。热路径先问这一句，无插件时直接跳过
+    /// `run_filter` / `run_action` 的调度开销（读锁 + Arc 克隆 + 遍历）。
+    pub fn has_hook(&self, hook: &str) -> bool {
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        set.entries
+            .iter()
+            .any(|e| e.enabled && e.handler.is_some() && e.manifest.hooks.iter().any(|h| h == hook))
+    }
+
     pub fn is_enabled(&self, id: &str) -> bool {
         let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
         set.entries

@@ -645,6 +645,39 @@ async fn render_uncached(
     Ok(c)
 }
 
+/// 侧栏小工具数据（recent_posts / categories / tags）快照：按 `content_epoch` 缓存 30 秒。
+/// 原先每次缓存未命中渲染都要做 4 次查询（list_published + first_category_slugs + meta_list×2）
+/// 并重新构造 JSON；内容/分类/标签/站点设置的写路径都会 bump epoch 使快照立即失效，
+/// 评论增删不改 epoch 且不影响这些数据（卡片不展示评论数），30 秒 TTL 仅作兜底。
+const WIDGETS_TTL_SECS: i64 = 30;
+
+async fn widgets_snapshot(st: &Arc<AppState>, site: &crate::SiteOptions) -> Value {
+    let epoch = site.epoch();
+    let t = now();
+    {
+        let g = st.widgets_cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((e, at, v)) = g.as_ref() {
+            if *e == epoch && t - *at < WIDGETS_TTL_SECS {
+                return v.clone();
+            }
+        }
+    }
+    let recent = repo::list_published(&st.db, "post", 5, 0).await.unwrap_or_default();
+    let recent_ids: Vec<i64> = recent.iter().map(|p| p.id).collect();
+    let recent_cats = repo::first_category_slugs(&st.db, &recent_ids).await.unwrap_or_default();
+    let widgets = json!({
+        "recent_posts": recent.iter().map(|p| json!({
+            "id": p.id, "title": p.title,
+            "url": permalink(p, site, recent_cats.get(&p.id).map(String::as_str).unwrap_or("")),
+            "created_at": p.created_at, "excerpt": p.excerpt,
+        })).collect::<Vec<_>>(),
+        "categories": repo::meta_list(&st.db, "category").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
+        "tags": repo::meta_list(&st.db, "tag").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
+    });
+    *st.widgets_cache.write().unwrap_or_else(|e| e.into_inner()) = Some((epoch, t, widgets.clone()));
+    widgets
+}
+
 async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> Result<CachedResponse> {
     let site = st.site_opts();
     let rt = st.themes.runtime();
@@ -666,26 +699,22 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         Route::Search { .. } => "search",
         Route::NotFound => "404",
     };
-    let head_in = json!({"page_type": route_kind, "url": route.canonical_path()}).to_string();
-    let head_out = st.plugins.run_filter("filter.head", &st.db, &head_in).await;
-    let plugin_head = plugin_inject(&head_out, &head_in);
-    let foot_in = "{}";
-    let foot_out = st.plugins.run_filter("filter.footer", &st.db, foot_in).await;
-    let plugin_footer = plugin_inject(&foot_out, foot_in);
+    // 无插件挂载 filter.head/footer 时直接返回空串，跳过插件调度与输入 JSON 构造。
+    let mut plugin_head = String::new();
+    let mut plugin_footer = String::new();
+    if st.plugins.has_hook("filter.head") {
+        let head_in = json!({"page_type": route_kind, "url": route.canonical_path()}).to_string();
+        let head_out = st.plugins.run_filter("filter.head", &st.db, &head_in).await;
+        plugin_head = plugin_inject(&head_out, &head_in);
+    }
+    if st.plugins.has_hook("filter.footer") {
+        let foot_in = "{}";
+        let foot_out = st.plugins.run_filter("filter.footer", &st.db, foot_in).await;
+        plugin_footer = plugin_inject(&foot_out, foot_in);
+    }
 
-    // 主题小工具数据（侧栏可直接遍历，避免移植主题时另查库）。
-    let recent = repo::list_published(&st.db, "post", 5, 0).await.unwrap_or_default();
-    let recent_ids: Vec<i64> = recent.iter().map(|p| p.id).collect();
-    let recent_cats = repo::first_category_slugs(&st.db, &recent_ids).await.unwrap_or_default();
-    let widgets = json!({
-        "recent_posts": recent.iter().map(|p| json!({
-            "id": p.id, "title": p.title,
-            "url": permalink(p, &site, recent_cats.get(&p.id).map(String::as_str).unwrap_or("")),
-            "created_at": p.created_at, "excerpt": p.excerpt,
-        })).collect::<Vec<_>>(),
-        "categories": repo::meta_list(&st.db, "category").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
-        "tags": repo::meta_list(&st.db, "tag").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
-    });
+    // 主题小工具数据（侧栏可直接遍历，避免移植主题时另查库）：按 content_epoch 缓存 30 秒。
+    let widgets = widgets_snapshot(st, &site).await;
     let user_ctx = match &rc.user {
         Some(u) => json!({
             "logged_in": true, "id": u.id, "name": u.name, "screen_name": u.screen_name,
@@ -1144,7 +1173,8 @@ async fn render_content(
         "comments_num": c.comments_num,
         "comment_count": c.comments_num,
         "commentsNum": c.comments_num,
-        "views": c.views,
+        // DB 值 + 尚未落盘的内存增量：批量落盘前页面显示也不会回退。
+        "views": c.views + st.pending_views(c.id),
         "allow_comment": allow_comment,
         "has_password": !c.password.is_empty(),
         "author": {"name": author_name, "initial": initial_of(&author_name, "作"), "url": ""},
@@ -1181,21 +1211,24 @@ async fn render_content(
     };
     let html = rt.render(template, &ctx)?;
 
-    // 命中未缓存时：正文浏览计数 + action.post.view（input 为 post-info JSON）
+    // 命中未缓存时：正文浏览计数（仅内存累加，由维护任务周期批量落盘，渲染路径不再拿数据库写锁）
+    // + action.post.view（input 为 post-info JSON；无插件挂载该钩子时跳过构造与调度）。
     if is_post && rc.count_view {
-        let _ = repo::increment_views(&st.db, c.id).await;
-        let view_info = json!({
-            "id": c.id,
-            "title": c.title,
-            "slug": c.slug,
-            "author_id": c.author_id,
-            "created_at": c.created_at,
-            "categories": cat_names,
-            "tags": tag_names,
-        });
-        st.plugins
-            .run_action("action.post.view", &st.db, &view_info.to_string())
-            .await;
+        st.record_view(c.id);
+        if st.plugins.has_hook("action.post.view") {
+            let view_info = json!({
+                "id": c.id,
+                "title": c.title,
+                "slug": c.slug,
+                "author_id": c.author_id,
+                "created_at": c.created_at,
+                "categories": cat_names,
+                "tags": tag_names,
+            });
+            st.plugins
+                .run_action("action.post.view", &st.db, &view_info.to_string())
+                .await;
+        }
     }
     let _ = tz;
     Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
@@ -1469,7 +1502,8 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         .fetch_one(&st.db.pool)
         .await
         .is_ok();
-    let schema = st.db.schema_version().await.unwrap_or(0);
+    // 启动迁移后 schema 不再变化：直接用启动快照，省一次 PRAGMA user_version 查询。
+    let schema = st.schema_version;
     let entries = st.cache.entry_count();
     let hits = st.stats.cache_hits.load(std::sync::atomic::Ordering::Relaxed);
     let misses = st.stats.cache_misses.load(std::sync::atomic::Ordering::Relaxed);

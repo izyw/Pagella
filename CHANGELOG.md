@@ -2,6 +2,34 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.9] - 2026-12-18
+
+响应速度全链路优化：读路径去掉每请求的重复分配/查询与写锁争用，评论写入改为并发组提交。数据 schema 仍为 3，主题接口 1、插件接口 1 不变；无迁移。
+
+### Changed
+
+- **站点选项共享快照**：`AppState.site` 改为 `RwLock<Arc<SiteOptions>>`，`site_opts()` 只做原子引用计数自增（原每请求深拷贝一份 HashMap）；设置变更时整体替换 `Arc`。
+- **公开页令牌按天缓存**：新增 `AppState.day_tokens` 缓存当天派生的 `(nonce, csrf_token)`（`public_day_tokens()`），`request_tokens` 改用它，每请求省两次 HMAC-SHA256 与 hex 分配；跨天自动重算。
+- **浏览数内存聚合**：`record_view` 只累加内存计数 `views_pending`，文章页渲染显示 `c.views + pending_views(c.id)`（展示值不回退）；维护任务每 5 秒与优雅停机时用 `repo::add_views_batch` 批量落盘（单写锁、单事务、每 500 项一条 `CASE` 批量 `UPDATE`），失败增量回填下次重试。渲染路径不再拿数据库写锁。
+- **评论写入组提交**：`comment_post` 改走 `comment_writer_loop`（mpsc 队列 + oneshot 回执）：并发排队时把当前队列合并为一批（单批上限 128 条）交给 `repo::comments_insert_batch` 一次写入——单写锁、单事务、逐条 `INSERT`、事务末尾对批内不同内容 id 各刷新一次 `comments_num`；低并发时队列里只有一条立刻执行，与单条写入同延迟。原 `comment_insert_with_count` 保留。
+- **插件热路径快速跳过**：新增 `PluginEngine::has_hook`；`filter.head` / `filter.footer` / `filter.comment_text` / `action.post.view` / `action.comment.created` / `action.comment.approved` 在没有插件挂载对应钩子时不构造 JSON、不调度插件引擎。
+- **侧栏小工具数据缓存**：新增 `widgets_snapshot()`，`recent_posts` / `categories` / `tags` 按 `content_epoch` 缓存 30 秒（`widgets_cache`），写路径 bump epoch 即失效；未命中渲染不再每次多做 4 次查询。
+- **缓存命中先直查**：`cache::get_or_try_in` 先 `cache.get`，命中即返回（原每命中查询两次 moka）；未命中才走单飞，仍区分 `Miss` / `Wait` 记数。`security_headers()` 改为 `&'static` 切片、新增 `CSP_BASE` 常量与 `csp_base_header()`（`OnceLock<HeaderValue>`）供中间件零分配插入；`/healthz` 用启动快照 `schema_version` 替代每次 `PRAGMA user_version`。
+
+### Fixed
+
+- 空闲串行延迟（Windows 本机回环，0.6.8 → 0.6.9，连续 keep-alive 30 次取 p50）：`/healthz` 0.29→0.13ms、`theme.js` 0.33→0.17ms、`/` 0.16→0.12ms、`/page/2/` 0.22→0.14ms、`paper.css` 0.21→0.17ms；文章页热命中 0.13–0.14ms（与 0.6.8 持平，已是缓存直出）；评论 POST p50 0.82→0.60ms（20 个不同文章各 1 次）、同篇 5 连发 0.82→0.63ms（低并发下合并掉一次写锁与提交）。真实冷路径（全新进程首次访问）：100 篇文章冷渲染 p50 1.16ms、10 个不同搜索词冷搜索 p50 1.19ms（服务端日志 miss 平均 0.31ms / 0.82ms）。错误密码登录 5 次实测 100.26–120.78ms（argon2 口令校验，设计如此，未改动）。
+- 1000 并发六阶段（0.6.8 → 0.6.9）：pages 22,227→37,011 rps（p99 78.6→48.2ms）；search 22,932→35,996 rps（p99 93.3→49.9ms）；mixed 8,931→22,324 rps（p99 1,160.9→131.7ms）；comments500（500 并发评论）671.5→5,972.8 rps（p99 773.6→136.6ms）；mixed 60 秒长跑 6,975→23,054 rps（p99 1,375.1→144.3ms）。服务端日志全程无 5xx；混合压测服务端 ≥500ms 慢请求由 33,318 条降为 0 条（0.6.9 日志最大 275ms）。
+- 进程内存峰值下降：RSS 390.6→310.8MB、Private 651.2→583.1MB（混合压测阶段，0.6.8 → 0.6.9）。
+- 新增 `comment_insert_with_count_and_views_batch`、`comments_insert_batch_groups_counts` 单元测试。
+
+### Notes
+
+- 浏览数入库最多滞后约 5 秒（页面展示实时叠加内存增量，不滞后）；进程异常退出（非优雅停机）可能丢失最后约 5 秒的浏览增量。
+- 并发评论合并写入时，若批内任一条失败则整批回滚，该批请求均返回 500「评论提交失败」；单条字段校验等前置错误仍在入队前单独返回，不进批次。
+- 侧栏小工具数据（最近文章 / 分类 / 标签）最长缓存 30 秒；文章、分类、标签、设置变更会 bump epoch 立即失效，评论提交不触发该快照刷新。
+- 升级只需替换二进制 / 拉取 `0.6.9` 镜像，配置与数据库无需改动。
+
 ## [0.6.8] - 2026-12-18
 
 高强度压测暴露的四项瓶颈收口：评论写风暴下的缓存反复失效、单飞等待被误记为命中、404 与超长搜索词占满渲染队列、静态重建占用请求渲染预算。数据 schema 仍为 3，主题接口 1、插件接口 1 不变；无迁移。

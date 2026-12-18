@@ -27,15 +27,12 @@ pub fn request_tokens(
         return (nonce, String::new(), None);
     }
     let _ = headers;
-    let t = now();
     // 公开页使用无状态令牌（不绑 Cookie），使页面可安全进入 moka / Tier 0 静态页；
     // 时间戳按天取整：同一天内重复渲染字节一致，ETag 不随 5 秒缓存桶/重建抖动（跨天由 365 天 TTL 兼容）。
     // CSP nonce 同样按天由密钥派生（与静态落盘共用），避免内联脚本的 nonce 逐次渲染变化导致 ETag 抖动。
-    (
-        page_nonce_day(&st.cfg.security.secret_key, t),
-        make_csrf_stateless_day(&st.cfg.security.secret_key, t),
-        None,
-    )
+    // 派生结果按天缓存在 AppState（见 public_day_tokens），热路径只做一次读锁 + 字符串克隆。
+    let (nonce, csrf) = st.public_day_tokens();
+    (nonce, csrf, None)
 }
 
 pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
@@ -804,10 +801,12 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     let links = count_links(&text);
     let link_limit = site.int("comment_link_limit", 5).max(0) as usize;
 
-    // 6) 插件过滤评论文本
-    let ct_arg = serde_json::json!({"post_id": cid, "comment_id": 0, "text": text}).to_string();
-    let ct_out = st.plugins.run_filter("filter.comment_text", &st.db, &ct_arg).await;
-    text = pagella_plugin::filter_field(&ct_out, "text").unwrap_or(text);
+    // 6) 插件过滤评论文本（无插件挂该钩子时直接跳过，省一次插件引擎调度）
+    if st.plugins.has_hook("filter.comment_text") {
+        let ct_arg = serde_json::json!({"post_id": cid, "comment_id": 0, "text": text}).to_string();
+        let ct_out = st.plugins.run_filter("filter.comment_text", &st.db, &ct_arg).await;
+        text = pagella_plugin::filter_field(&ct_out, "text").unwrap_or(text);
+    }
 
     // 7) 父评论
     let mut parent_id = form.get("parent").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
@@ -840,40 +839,47 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         text: text.clone(),
         status: status.to_string(),
     };
-    let new_id = match repo::comment_insert(&st.db, &input).await {
+    // 交给组提交写者入库：并发提交自动合并为一个写事务（单写锁 / 单事务 / 单次提交），
+    // 摊薄写锁与提交开销；低并发时与单条写入同延迟。comments_num 由批量函数在事务末尾刷新。
+    let new_id = match st.submit_comment(input).await {
         Ok(id) => id,
         Err(e) => {
-            tracing::error!("评论入库失败: {e:#}");
+            tracing::error!("评论入库失败: {e}");
             return text_response(StatusCode::INTERNAL_SERVER_ERROR, "评论提交失败");
         }
     };
-    let _ = repo::recompute_comments_num(&st.db, cid).await;
     // 评论写路径不再 bump 全站 epoch / 全量重建：
     // 只让该内容页的 moka 键失效（comment_ver），受影响的静态页入队攒 5 秒局部更新（去重 + 单飞 + 独立线程）。
     st.bump_comment_ver(cid);
     st.schedule_static_paths(comment_static_paths(&st, &content, &metas, &site));
-    let payload = serde_json::json!({
-        "id": new_id,
-        "post_id": cid,
-        "cid": cid,
-        "parent": parent_id,
-        "author": author,
-        "mail": mail,
-        "url": url,
-        "text": text,
-        "status": status,
-        "created_at": now(),
-        "post_title": content.title,
-        "post_url": back,
-    })
-    .to_string();
-    st.plugins
-        .run_action("action.comment.created", &st.db, &payload)
-        .await;
+    if st.plugins.has_hook("action.comment.created") || st.plugins.has_hook("action.comment.approved") {
+        let payload = serde_json::json!({
+            "id": new_id,
+            "post_id": cid,
+            "cid": cid,
+            "parent": parent_id,
+            "author": author,
+            "mail": mail,
+            "url": url,
+            "text": text,
+            "status": status,
+            "created_at": now(),
+            "post_title": content.title,
+            "post_url": back,
+        })
+        .to_string();
+        if st.plugins.has_hook("action.comment.created") {
+            st.plugins
+                .run_action("action.comment.created", &st.db, &payload)
+                .await;
+        }
+        if status == "approved" && st.plugins.has_hook("action.comment.approved") {
+            st.plugins
+                .run_action("action.comment.approved", &st.db, &payload)
+                .await;
+        }
+    }
     if status == "approved" {
-        st.plugins
-            .run_action("action.comment.approved", &st.db, &payload)
-            .await;
         let _ = &mut content;
         redirect(&format!("{back}#comment-{new_id}"))
     } else {

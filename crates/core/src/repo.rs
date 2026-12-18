@@ -584,6 +584,48 @@ pub async fn increment_views_plugin(db: &Db, id: i64) -> Result<()> {
     increment_views(db, id).await
 }
 
+/// 批量累加文章浏览数：单写锁 + 单事务（每 500 项一条 CASE 语句）。
+/// 渲染路径只做内存计数，由维护任务周期调用本函数落盘，避免每次文章页渲染都抢全局写锁。
+pub async fn add_views_batch(db: &Db, deltas: &[(i64, i64)]) -> Result<()> {
+    // 同一 id 的多条增量先在内存合并：SQL 的 CASE 只会命中第一个匹配分支。
+    let mut agg: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for &(id, n) in deltas {
+        if id > 0 && n > 0 {
+            *agg.entry(id).or_insert(0) += n;
+        }
+    }
+    let items: Vec<(i64, i64)> = agg.into_iter().collect();
+    if items.is_empty() {
+        return Ok(());
+    }
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    for chunk in items.chunks(500) {
+        let mut sql = String::from("UPDATE contents SET views = views + CASE id");
+        for _ in chunk {
+            sql.push_str(" WHEN ? THEN ?");
+        }
+        sql.push_str(" ELSE 0 END WHERE id IN (");
+        for i in 0..chunk.len() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+        let mut q = sqlx::query(&sql);
+        for (id, n) in chunk {
+            q = q.bind(id).bind(n);
+        }
+        for (id, _) in chunk {
+            q = q.bind(id);
+        }
+        q.execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn recompute_comments_num(db: &Db, cid: i64) -> Result<i64> {
     let _g = db.write().await;
     sqlx::query(
@@ -885,6 +927,98 @@ pub struct CommentInput {
 
 pub async fn comment_insert(db: &Db, c: &CommentInput) -> Result<i64> {
     comment_insert_at(db, c, now()).await
+}
+
+/// 评论入库与 `comments_num` 刷新合并为同一写锁、同一事务（一次提交）。
+/// 高并发评论写路径原先是 `comment_insert` + `recompute_comments_num` 两次拿锁、两次提交、
+/// 三条语句；合并后为一次锁 + 一个事务 + INSERT/UPDATE 两条语句（RETURNING 直接带回最新计数）。
+/// 返回 (新评论 id, 内容当前 comments_num)。
+pub async fn comment_insert_with_count(db: &Db, c: &CommentInput) -> Result<(i64, i64)> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    let res = sqlx::query(
+        "INSERT INTO comments(cid, parent_id, author_id, author, mail, url, ip_prefix, agent, text, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(c.cid)
+    .bind(c.parent_id)
+    .bind(c.author_id)
+    .bind(&c.author)
+    .bind(&c.mail)
+    .bind(&c.url)
+    .bind(&c.ip_prefix)
+    .bind(&c.agent)
+    .bind(&c.text)
+    .bind(&c.status)
+    .bind(now())
+    .execute(&mut *tx)
+    .await?;
+    let new_id = res.last_insert_rowid();
+    let cnt: i64 = if c.status == "approved" {
+        sqlx::query_scalar(
+            "UPDATE contents SET comments_num = (SELECT COUNT(*) FROM comments WHERE cid = ? AND status = 'approved') WHERE id = ? RETURNING comments_num",
+        )
+        .bind(c.cid)
+        .bind(c.cid)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar("SELECT comments_num FROM contents WHERE id = ?")
+            .bind(c.cid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0)
+    };
+    tx.commit().await?;
+    Ok((new_id, cnt))
+}
+
+/// 批量写评论（组提交）：一个写锁 + 一个事务 + 一次提交。逐条 INSERT，
+/// 事务末尾对批内出现过的内容 id 各刷新一次 `comments_num`（同批同文章只刷新一次）。
+/// 返回与 `items` 同序的新评论 id；任一条失败整批回滚并返回错误。
+pub async fn comments_insert_batch(db: &Db, items: &[CommentInput]) -> Result<Vec<i64>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    let ts = now();
+    let mut ids = Vec::with_capacity(items.len());
+    let mut approved_cids: Vec<i64> = Vec::new();
+    for c in items {
+        let res = sqlx::query(
+            "INSERT INTO comments(cid, parent_id, author_id, author, mail, url, ip_prefix, agent, text, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(c.cid)
+        .bind(c.parent_id)
+        .bind(c.author_id)
+        .bind(&c.author)
+        .bind(&c.mail)
+        .bind(&c.url)
+        .bind(&c.ip_prefix)
+        .bind(&c.agent)
+        .bind(&c.text)
+        .bind(&c.status)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+        ids.push(res.last_insert_rowid());
+        if c.status == "approved" {
+            approved_cids.push(c.cid);
+        }
+    }
+    approved_cids.sort_unstable();
+    approved_cids.dedup();
+    for cid in approved_cids {
+        sqlx::query(
+            "UPDATE contents SET comments_num = (SELECT COUNT(*) FROM comments WHERE cid = ? AND status = 'approved') WHERE id = ?",
+        )
+        .bind(cid)
+        .bind(cid)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(ids)
 }
 
 /// 带显式 `created_at` 的插入（压测种子数据用；正常业务走 `comment_insert` 取当前时间）。
@@ -1454,6 +1588,89 @@ mod tests {
         let links = content_links_all(&db).await.expect("链接行");
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].url_path, "/custom/p1.html");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn comment_insert_with_count_and_views_batch() {
+        let (dir, db) = seed_db("speed069").await;
+        sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(1,'t','p','post','publish',1,1,1,'x','<p>x</p>','h','e')")
+            .execute(&db.pool)
+            .await
+            .expect("插入内容");
+        let mk = |status: &str| CommentInput {
+            cid: 1,
+            parent_id: 0,
+            author_id: 0,
+            author: "a".into(),
+            mail: "a@b.c".into(),
+            url: String::new(),
+            ip_prefix: "1.2.3".into(),
+            agent: "ua".into(),
+            text: "hello".into(),
+            status: status.into(),
+        };
+        let (id1, n1) = comment_insert_with_count(&db, &mk("approved")).await.expect("评论1");
+        assert!(id1 > 0);
+        assert_eq!(n1, 1, "首条审核通过评论计入 comments_num");
+        let (_id2, n2) = comment_insert_with_count(&db, &mk("waiting")).await.expect("评论2");
+        assert_eq!(n2, 1, "待审核评论不改变 comments_num");
+        let (_id3, n3) = comment_insert_with_count(&db, &mk("approved")).await.expect("评论3");
+        assert_eq!(n3, 2);
+
+        // 批量浏览数：同一 id 多条增量累加，不存在的 id 忽略，空批次不报错
+        add_views_batch(&db, &[(1, 5), (999, 3), (1, 7), (0, 1)]).await.expect("批量 views");
+        let c = content_by_id(&db, 1).await.expect("读取").expect("存在");
+        assert_eq!(c.views, 12);
+        add_views_batch(&db, &[]).await.expect("空批次");
+        let c = content_by_id(&db, 1).await.expect("读取").expect("存在");
+        assert_eq!(c.views, 12);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn comments_insert_batch_groups_counts() {
+        let (dir, db) = seed_db("speed069b").await;
+        sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(1,'t','p1','post','publish',1,1,1,'x','<p>x</p>','h','e')")
+            .execute(&db.pool)
+            .await
+            .expect("插入内容1");
+        sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(2,'t2','p2','post','publish',1,1,1,'x','<p>x</p>','h','e')")
+            .execute(&db.pool)
+            .await
+            .expect("插入内容2");
+        let mk = |cid: i64, status: &str| CommentInput {
+            cid,
+            parent_id: 0,
+            author_id: 0,
+            author: "a".into(),
+            mail: "a@b.c".into(),
+            url: String::new(),
+            ip_prefix: "1.2.3".into(),
+            agent: "ua".into(),
+            text: "hello".into(),
+            status: status.into(),
+        };
+        assert!(comments_insert_batch(&db, &[]).await.expect("空批次").is_empty());
+        let batch = vec![
+            mk(1, "approved"),
+            mk(1, "approved"),
+            mk(1, "waiting"),
+            mk(2, "approved"),
+            mk(2, "waiting"),
+        ];
+        let ids = comments_insert_batch(&db, &batch).await.expect("批量写入");
+        assert_eq!(ids.len(), 5);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "id 应按提交顺序递增: {ids:?}");
+        let c1 = content_by_id(&db, 1).await.expect("读取1").expect("内容1");
+        let c2 = content_by_id(&db, 2).await.expect("读取2").expect("内容2");
+        assert_eq!(c1.comments_num, 2, "内容1：两条通过 + 一条待审");
+        assert_eq!(c2.comments_num, 1, "内容2：一条通过 + 一条待审");
+        let waiting: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM comments WHERE status = 'waiting'")
+            .fetch_one(&db.pool)
+            .await
+            .expect("统计待审");
+        assert_eq!(waiting, 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

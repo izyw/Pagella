@@ -166,7 +166,11 @@ where
     // try_get_with 会合并同 key 并发求值；用 AtomicBool 判断本次是否走了 init。
     // 旧实现把「等待他人求值」也记为 hit（hit 标志保持 true），导致大量 0.7–1.2s 的
     // 单飞等待在指标/日志里显示成慢 hit，掩盖了真实的未命中重渲染。
-    let existed = cache.get(key).await.is_some();
+    // 热路径优化：先直接查一次，命中即返回（原实现先 get 判 existed、再 try_get_with 内部又查一次，
+    // 每次命中要做两遍 moka 查找）。未命中才进入单飞合并：谁跑了 init 记 Miss，等别人求值记 Wait。
+    if let Some(v) = cache.get(key).await {
+        return Ok((v, CacheOutcome::Hit));
+    }
     let ran_init = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ran_init2 = ran_init.clone();
     let v = cache
@@ -178,8 +182,6 @@ where
         .map_err(|e| format!("{e}"))?;
     let outcome = if ran_init.load(std::sync::atomic::Ordering::SeqCst) {
         CacheOutcome::Miss
-    } else if existed {
-        CacheOutcome::Hit
     } else {
         CacheOutcome::Wait
     };

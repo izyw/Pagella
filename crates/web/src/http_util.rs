@@ -222,12 +222,22 @@ pub fn csp_with_nonce(nonce: &str) -> String {
 
 /// 无 nonce 的兜底 CSP（非 HTML 响应）。
 pub fn csp_base() -> String {
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'".to_string()
+    CSP_BASE.to_string()
 }
 
-/// 安全响应头（除 CSP/HSTS 外）。
-pub fn security_headers() -> Vec<(&'static str, &'static str)> {
-    vec![
+/// 兜底 CSP 字符串常量。
+pub const CSP_BASE: &str =
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
+/// 兜底 CSP 的静态响应头值（每响应直接克隆引用计数，避免重复解析字符串）。
+pub fn csp_base_header() -> &'static axum::http::HeaderValue {
+    static H: std::sync::OnceLock<axum::http::HeaderValue> = std::sync::OnceLock::new();
+    H.get_or_init(|| axum::http::HeaderValue::from_static(CSP_BASE))
+}
+
+/// 安全响应头（除 CSP/HSTS 外）：静态切片，避免每响应分配 Vec。
+pub fn security_headers() -> &'static [(&'static str, &'static str)] {
+    &[
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "strict-origin-when-cross-origin"),
         ("permissions-policy", "camera=(), microphone=(), geolocation=()"),

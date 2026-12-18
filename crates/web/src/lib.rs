@@ -34,7 +34,7 @@ use pagella_plugin::PluginEngine;
 use pagella_theme::ThemeEngine;
 
 use crate::cache::PageCache;
-use crate::http_util::{CacheStatus, csp_base, security_headers, SID_COOKIE};
+use crate::http_util::{CacheStatus, security_headers, SID_COOKIE};
 
 /// 站点配置项内存快照（options 表）。写路径变更后必须调用 `refresh_site`。
 #[derive(Clone, Default)]
@@ -170,7 +170,49 @@ pub struct MemState {
     pub pending_2fa: HashMap<i64, String>,
 }
 
+/// 评论写入队列任务：请求侧投递 `CommentInput` + 一次性回执通道，由 `comment_writer_loop` 组提交落库。
+pub struct CommentJob {
+    pub input: repo::CommentInput,
+    pub reply: tokio::sync::oneshot::Sender<Result<i64, String>>,
+}
+
+/// 评论组提交单批上限：并发积压时一次事务最多合并这么多条，摊薄写锁与提交开销；
+/// 低并发时队列里只有一条就立刻执行（不等待凑批），延迟与单条写入相同。
+const COMMENT_BATCH_MAX: usize = 128;
+
+/// 评论写者：串行消费队列，把当前已排队的请求合成一批走 `repo::comments_insert_batch`（单写锁 / 单事务 / 单次提交）。
+async fn comment_writer_loop(db: Db, mut rx: tokio::sync::mpsc::Receiver<CommentJob>) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = Vec::with_capacity(16);
+        batch.push(first);
+        while batch.len() < COMMENT_BATCH_MAX {
+            match rx.try_recv() {
+                Ok(j) => batch.push(j),
+                Err(_) => break,
+            }
+        }
+        let (inputs, replies): (Vec<repo::CommentInput>, Vec<tokio::sync::oneshot::Sender<Result<i64, String>>>) =
+            batch.into_iter().map(|j| (j.input, j.reply)).unzip();
+        match repo::comments_insert_batch(&db, &inputs).await {
+            Ok(ids) => {
+                for (reply, id) in replies.into_iter().zip(ids) {
+                    let _ = reply.send(Ok(id));
+                }
+            }
+            Err(e) => {
+                tracing::error!("评论批量入库失败（{} 条）: {e:#}", inputs.len());
+                let msg = "评论提交失败".to_string();
+                for reply in replies {
+                    let _ = reply.send(Err(msg.clone()));
+                }
+            }
+        }
+    }
+}
+
 pub struct AppState {
+    /// 评论写入队列（组提交：并发提交时由 `comment_writer_loop` 合并为一个事务落库）。
+    pub comment_tx: tokio::sync::mpsc::Sender<CommentJob>,
     pub cfg: Config,
     pub db: Db,
     pub cache: PageCache,
@@ -183,7 +225,17 @@ pub struct AppState {
     pub themes_user_dir: PathBuf,
     pub plugins_user_dir: PathBuf,
     pub backups_dir: PathBuf,
-    pub site: RwLock<SiteOptions>,
+    /// 站点选项快照：`Arc` 共享，`site_opts()` 只做原子引用计数自增，不再每请求深拷贝 HashMap。
+    pub site: RwLock<Arc<SiteOptions>>,
+    /// 启动时确定的 schema 版本（迁移后不再变化，`/healthz` 直接读快照，省一次 `PRAGMA user_version`）。
+    pub schema_version: u32,
+    /// 公开页按天派生的 (day, nonce, csrf_token) 缓存：同一天内所有匿名请求复用，
+    /// 避免每请求两次 HMAC-SHA256 + hex 分配。
+    pub day_tokens: RwLock<(i64, String, String)>,
+    /// 侧栏小工具数据快照：(content_epoch, 构建时间, widgets JSON)。
+    pub widgets_cache: RwLock<Option<(i64, i64, serde_json::Value)>>,
+    /// 文章浏览计数内存缓冲：内容 id → 尚未落盘的增量（由维护任务周期批量写库，渲染路径不再拿写锁）。
+    pub views_pending: Mutex<HashMap<i64, i64>>,
     /// 有效访问路径 → 内容 id 的内存索引（按 content_epoch 缓存；写路径变更后下次访问自动重建）。
     pub permalink_index: RwLock<Option<(i64, Arc<HashMap<String, i64>>)>>,
     /// 每条内容的评论版本号：评论增/删/审核后按 2 秒窗口去抖递增，仅使该内容页的 moka 键失效。
@@ -254,7 +306,10 @@ impl AppState {
         tracing::info!("插件：已启用且可执行 {enabled} 个");
         let cache = PageCache::new(cfg.cache.cache_max_bytes);
         let pw_permits = cfg.security.argon2_max_concurrency.clamp(1, 64);
+        let (comment_tx, comment_rx) = tokio::sync::mpsc::channel::<CommentJob>(1024);
+        tokio::spawn(comment_writer_loop(db.clone(), comment_rx));
         Ok(Arc::new(AppState {
+            comment_tx,
             cfg,
             db,
             cache,
@@ -267,7 +322,11 @@ impl AppState {
             themes_user_dir,
             plugins_user_dir,
             backups_dir,
-            site: RwLock::new(site),
+            site: RwLock::new(Arc::new(site)),
+            schema_version: schema,
+            day_tokens: RwLock::new((0, String::new(), String::new())),
+            widgets_cache: RwLock::new(None),
+            views_pending: Mutex::new(HashMap::new()),
             permalink_index: RwLock::new(None),
             comment_vers: RwLock::new(CommentVers::default()),
             rebuild_q: Mutex::new(static_pages::RebuildQueue::default()),
@@ -280,8 +339,68 @@ impl AppState {
         }))
     }
 
-    pub fn site_opts(&self) -> SiteOptions {
+    pub fn site_opts(&self) -> Arc<SiteOptions> {
         self.site.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 公开页按天派生的 nonce 与 CSRF 令牌（同一天内缓存于内存，每请求零 HMAC 计算）。
+    pub fn public_day_tokens(&self) -> (String, String) {
+        let day = now() - now().rem_euclid(86400);
+        {
+            let g = self.day_tokens.read().unwrap_or_else(|e| e.into_inner());
+            if g.0 == day {
+                return (g.1.clone(), g.2.clone());
+            }
+        }
+        let nonce = crate::http_util::page_nonce_day(&self.cfg.security.secret_key, day);
+        let csrf = crate::http_util::make_csrf_stateless_day(&self.cfg.security.secret_key, day);
+        *self.day_tokens.write().unwrap_or_else(|e| e.into_inner()) = (day, nonce.clone(), csrf.clone());
+        (nonce, csrf)
+    }
+
+    /// 记录一次文章浏览（仅内存计数，不拿数据库写锁；由 `flush_views` 周期批量落盘）。
+    pub fn record_view(&self, id: i64) {
+        let mut g = self.views_pending.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(id).or_insert(0) += 1;
+    }
+
+    /// 该内容尚未落盘的浏览增量（渲染页面时叠加到 DB 值上，保证展示值不因批量落盘而回退）。
+    pub fn pending_views(&self, id: i64) -> i64 {
+        self.views_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 把内存里累计的浏览增量批量落盘（单写锁 + 单事务）。失败时把增量放回缓冲，下次重试。
+    pub async fn flush_views(&self) {
+        let batch: Vec<(i64, i64)> = {
+            let mut g = self.views_pending.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_empty() {
+                return;
+            }
+            g.drain().collect()
+        };
+        if let Err(e) = repo::add_views_batch(&self.db, &batch).await {
+            let mut g = self.views_pending.lock().unwrap_or_else(|e| e.into_inner());
+            for (id, n) in batch {
+                *g.entry(id).or_insert(0) += n;
+            }
+            tracing::warn!("views 批量落盘失败（下次重试）: {e:#}");
+        }
+    }
+
+    /// 把一条评论交给组提交写者并等待落库结果（返回新评论 id）。
+    /// 高并发时多条评论自动合并为一个事务；低并发时等价于单条写入。
+    pub async fn submit_comment(&self, input: repo::CommentInput) -> Result<i64, String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        self.comment_tx
+            .send(CommentJob { input, reply })
+            .await
+            .map_err(|_| "评论写入队列不可用".to_string())?;
+        rx.await.map_err(|_| "评论写入任务已退出".to_string())?
     }
 
     /// 有效访问路径 → 内容 id 索引（自定义链接、日期式、`.html` 后缀统一在此解析）。
@@ -315,7 +434,7 @@ impl AppState {
         if s.epoch() != old_epoch {
             self.cache.clear();
         }
-        *self.site.write().unwrap_or_else(|e| e.into_inner()) = s.clone();
+        *self.site.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(s.clone());
         let _ = self.reload_theme();
         Ok(s)
     }
@@ -415,6 +534,7 @@ impl AppState {
 
     /// 缓存与内存状态维护：推进 moka 异步淘汰/TTL 回收 + 清理限频表。由 `serve` 后台周期调用。
     pub async fn maintenance(&self) {
+        self.flush_views().await;
         self.cache.run_pending_tasks().await;
         public::maintain_share_cache().await;
         self.prune_mem_state();
@@ -581,15 +701,16 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
         .unwrap_or("bypass");
 
     let h = resp.headers_mut();
-    for (k, v) in security_headers() {
+    for &(k, v) in security_headers() {
         if !h.contains_key(k) {
             h.insert(header::HeaderName::from_static(k), HeaderValue::from_static(v));
         }
     }
     if !h.contains_key("content-security-policy") {
-        if let Ok(v) = HeaderValue::from_str(&csp_base()) {
-            h.insert(header::HeaderName::from_static("content-security-policy"), v);
-        }
+        h.insert(
+            header::HeaderName::from_static("content-security-policy"),
+            crate::http_util::csp_base_header().clone(),
+        );
     }
     if let Ok(v) = HeaderValue::from_str(&req_id) {
         h.insert(header::HeaderName::from_static("x-request-id"), v);
@@ -645,6 +766,8 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("HTTP 服务异常退出")?;
+    // 优雅停机前把内存里的浏览计数增量落盘，避免最后几秒计数丢失。
+    state.flush_views().await;
     Ok(())
 }
 
