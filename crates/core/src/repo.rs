@@ -396,6 +396,9 @@ pub async fn content_all_for_rebuild(db: &Db) -> Result<Vec<ContentRebuildRow>> 
 pub async fn content_delete(db: &Db, id: i64) -> Result<()> {
     let _g = db.write().await;
     sqlx::query("UPDATE contents SET cover_media_id = NULL WHERE cover_media_id = ?").bind(id).execute(&db.pool).await.ok();
+    // 外键已设 ON DELETE CASCADE；这里仍显式清理，避免外键未生效的库残留孤儿行。
+    let _ = sqlx::query("DELETE FROM content_fields WHERE cid = ?").bind(id).execute(&db.pool).await;
+    let _ = sqlx::query("DELETE FROM content_revisions WHERE cid = ?").bind(id).execute(&db.pool).await;
     sqlx::query("DELETE FROM contents WHERE id = ?").bind(id).execute(&db.pool).await?;
     Ok(())
 }
@@ -1609,6 +1612,258 @@ pub async fn api_list_contents(
     Ok((rows, total))
 }
 
+// ================= 自定义字段（schema 5） =================
+
+pub const FIELD_MAX_COUNT: usize = 30;
+pub const FIELD_NAME_MAX_CHARS: usize = 64;
+pub const FIELD_VALUE_MAX_CHARS: usize = 10_000;
+
+/// 归一化自定义字段：去首尾空白、丢弃空名、同名后者覆盖前者、校验名称与长度、按名称排序。
+pub fn normalize_fields(input: &[(String, String)]) -> std::result::Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for (raw_name, raw_value) in input {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name.chars().count() > FIELD_NAME_MAX_CHARS {
+            return Err(format!("自定义字段名过长（最多 {FIELD_NAME_MAX_CHARS} 字）"));
+        }
+        if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(format!("自定义字段名「{name}」不能包含空白或控制字符"));
+        }
+        let value = raw_value.trim();
+        if value.chars().count() > FIELD_VALUE_MAX_CHARS {
+            return Err(format!("自定义字段「{name}」的值过长（最多 {FIELD_VALUE_MAX_CHARS} 字）"));
+        }
+        if let Some(slot) = out.iter_mut().find(|(n, _)| n == name) {
+            slot.1 = value.to_string();
+        } else {
+            out.push((name.to_string(), value.to_string()));
+        }
+    }
+    if out.len() > FIELD_MAX_COUNT {
+        return Err(format!("自定义字段最多 {FIELD_MAX_COUNT} 个"));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+pub async fn fields_for_content(db: &Db, cid: i64) -> Result<Vec<ContentField>> {
+    Ok(sqlx::query_as::<_, ContentField>(
+        "SELECT cid, name, value FROM content_fields WHERE cid = ? ORDER BY name COLLATE BINARY",
+    )
+    .bind(cid)
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+pub async fn fields_for_contents(db: &Db, ids: &[i64]) -> Result<HashMap<i64, Vec<ContentField>>> {
+    let mut out: HashMap<i64, Vec<ContentField>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let ph = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "SELECT cid, name, value FROM content_fields WHERE cid IN ({ph}) ORDER BY cid, name COLLATE BINARY"
+    );
+    let mut q = sqlx::query_as::<_, ContentField>(&sql);
+    for id in ids {
+        q = q.bind(id);
+    }
+    for f in q.fetch_all(&db.pool).await? {
+        out.entry(f.cid).or_default().push(f);
+    }
+    Ok(out)
+}
+
+/// 整体替换一篇内容的自定义字段（调用方先经 `normalize_fields`）。
+pub async fn fields_set(db: &Db, cid: i64, fields: &[(String, String)]) -> Result<()> {
+    let _g = db.write().await;
+    let mut conn = db.pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let r = async {
+        sqlx::query("DELETE FROM content_fields WHERE cid = ?").bind(cid).execute(&mut *conn).await?;
+        for (name, value) in fields {
+            sqlx::query("INSERT INTO content_fields(cid, name, value) VALUES(?,?,?)")
+                .bind(cid)
+                .bind(name)
+                .bind(value)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok::<(), sqlx::Error>(())
+    }
+    .await;
+    match r {
+        Ok(()) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e.into())
+        }
+    }
+}
+
+// ================= 修订版本（schema 5） =================
+
+/// 每篇内容保留的修订上限：超出时删除最旧的。
+pub const REVISION_KEEP: i64 = 50;
+
+/// 自定义字段 → 修订快照 JSON 对象字符串。
+pub fn fields_json(fields: &[(String, String)]) -> String {
+    let mut m = serde_json::Map::new();
+    for (k, v) in fields {
+        m.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    serde_json::Value::Object(m).to_string()
+}
+
+/// 修订快照 JSON → 自定义字段列表（解析失败返回空）。
+pub fn fields_from_json(s: &str) -> Vec<(String, String)> {
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(serde_json::Value::Object(m)) => m
+            .into_iter()
+            .map(|(k, v)| match v {
+                serde_json::Value::String(s) => (k, s),
+                other => (k, other.to_string()),
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 某篇内容的最新一条修订（没有则 None）。
+pub async fn revision_latest(db: &Db, cid: i64) -> Result<Option<ContentRevision>> {
+    Ok(sqlx::query_as::<_, ContentRevision>(
+        "SELECT * FROM content_revisions WHERE cid = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(&db.pool)
+    .await?)
+}
+
+/// 修订列表（新的在前）。
+pub async fn revisions_for_content(db: &Db, cid: i64, limit: i64) -> Result<Vec<ContentRevision>> {
+    Ok(sqlx::query_as::<_, ContentRevision>(
+        "SELECT * FROM content_revisions WHERE cid = ? ORDER BY id DESC LIMIT ?",
+    )
+    .bind(cid)
+    .bind(limit.max(1))
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+pub async fn revisions_count(db: &Db, cid: i64) -> Result<i64> {
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM content_revisions WHERE cid = ?")
+        .bind(cid)
+        .fetch_one(&db.pool)
+        .await?;
+    Ok(n)
+}
+
+pub async fn revision_by_id(db: &Db, cid: i64, rid: i64) -> Result<Option<ContentRevision>> {
+    Ok(sqlx::query_as::<_, ContentRevision>(
+        "SELECT * FROM content_revisions WHERE cid = ? AND id = ?",
+    )
+    .bind(cid)
+    .bind(rid)
+    .fetch_optional(&db.pool)
+    .await?)
+}
+
+pub async fn revision_delete(db: &Db, cid: i64, rid: i64) -> Result<bool> {
+    let _g = db.write().await;
+    let res = sqlx::query("DELETE FROM content_revisions WHERE cid = ? AND id = ?")
+        .bind(cid)
+        .bind(rid)
+        .execute(&db.pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+/// 把一份旧内容快照写入修订历史（保存更新前、回滚前调用）。
+/// 与最新一条修订核心字段完全相同（去重）时不重复写入；超出 `REVISION_KEEP` 时删除最旧的。
+/// 返回修订 id（去重时返回已有最新修订 id）。
+pub async fn revision_snapshot(
+    db: &Db,
+    c: &Content,
+    fields: &[(String, String)],
+    editor_id: i64,
+    note: &str,
+) -> Result<i64> {
+    let _g = db.write().await;
+    let mut conn = db.pool.acquire().await?;
+    let fj = fields_json(fields);
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let r: Result<i64, sqlx::Error> = async {
+        let latest = sqlx::query_as::<_, ContentRevision>(
+            "SELECT * FROM content_revisions WHERE cid = ? ORDER BY id DESC LIMIT 1",
+        )
+        .bind(c.id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(l) = &latest {
+            let same = l.title == c.title
+                && l.title_raw == c.title_raw
+                && l.slug == c.slug
+                && l.status == c.status
+                && l.text == c.text
+                && l.excerpt == c.excerpt
+                && l.template == c.template
+                && l.url_path == c.url_path
+                && l.fields_json == fj;
+            if same {
+                return Ok(l.id);
+            }
+        }
+        let sql = format!(
+            r#"INSERT INTO content_revisions(cid, title, title_raw, slug, status, text, excerpt, template, url_path, fields_json, note, editor_id, created_at) VALUES({})"#,
+            vec!["?"; 13].join(",")
+        );
+        let res = sqlx::query(&sql)
+            .bind(c.id)
+            .bind(&c.title)
+            .bind(&c.title_raw)
+            .bind(&c.slug)
+            .bind(&c.status)
+            .bind(&c.text)
+            .bind(&c.excerpt)
+            .bind(&c.template)
+            .bind(&c.url_path)
+            .bind(&fj)
+            .bind(note)
+            .bind(editor_id)
+            .bind(now())
+            .execute(&mut *conn)
+            .await?;
+        let rid = res.last_insert_rowid();
+        // 只保留最新 REVISION_KEEP 条
+        sqlx::query(
+            r#"DELETE FROM content_revisions WHERE cid = ? AND id NOT IN (SELECT id FROM content_revisions WHERE cid = ? ORDER BY id DESC LIMIT ?)"#,
+        )
+        .bind(c.id)
+        .bind(c.id)
+        .bind(REVISION_KEEP)
+        .execute(&mut *conn)
+        .await?;
+        Ok(rid)
+    }
+    .await;
+    match r {
+        Ok(rid) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            Ok(rid)
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e.into())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1835,6 +2090,99 @@ mod tests {
 
         // 幂等：重复迁移不再改动数据
         assert_eq!(db.migrate().await.expect("再次迁移"), crate::version::SCHEMA_VERSION);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fields_normalize_and_revisions_snapshot() {
+        let (dir, db) = seed_db("fieldsrev").await;
+        // 归一化：去空白、丢空名、同名后者覆盖、排序
+        let norm = normalize_fields(&[
+            (" zeta ".into(), " 1 ".into()),
+            ("alpha".into(), "a".into()),
+            ("".into(), "ignored".into()),
+            ("alpha".into(), "b".into()),
+        ])
+        .expect("normalize");
+        assert_eq!(norm, vec![("alpha".to_string(), "b".to_string()), ("zeta".to_string(), "1".to_string())]);
+        assert!(normalize_fields(&[("bad name".into(), "v".into())]).is_err());
+        assert!(normalize_fields(&[("n".into(), "x".repeat(FIELD_VALUE_MAX_CHARS + 1))]).is_err());
+
+        let input = ContentInput {
+            title: "标题".into(),
+            title_raw: "标题".into(),
+            slug: "p1".into(),
+            r#type: "post".into(),
+            status: "publish".into(),
+            author_id: 1,
+            created_at: 100,
+            modified_at: 200,
+            text: "原文".into(),
+            html: "<p>原文</p>".into(),
+            html_hash: "h1".into(),
+            excerpt: "摘要".into(),
+            allow_comment: 1,
+            password: String::new(),
+            template: String::new(),
+            sort_order: 0,
+            cover_media_id: None,
+            url_path: String::new(),
+        };
+        let id = content_create(&db, &input).await.expect("创建内容");
+        fields_set(&db, id, &norm).await.expect("写字段");
+        let got = fields_for_content(&db, id).await.expect("读字段");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].name, "alpha");
+        assert_eq!(got[0].value, "b");
+        let map = fields_for_contents(&db, &[id, 999]).await.expect("批量读字段");
+        assert_eq!(map.get(&id).map(|v| v.len()), Some(2));
+        assert!(map.get(&999).is_none());
+        // 整体替换：少一个字段
+        fields_set(&db, id, &[("only".to_string(), "v".to_string())]).await.expect("替换字段");
+        let got = fields_for_content(&db, id).await.expect("读字段");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].name, "only");
+
+        // 修订：快照旧版本、去重、上限裁剪、按 cid+rid 精确读取
+        let c = content_by_id(&db, id).await.expect("读取").expect("存在");
+        let rid1 = revision_snapshot(&db, &c, &got.iter().map(|f| (f.name.clone(), f.value.clone())).collect::<Vec<_>>(), 1, "第一次")
+            .await
+            .expect("快照1");
+        assert!(rid1 > 0);
+        let rid_dup = revision_snapshot(&db, &c, &[("only".to_string(), "v".to_string())], 1, "重复")
+            .await
+            .expect("去重快照");
+        assert_eq!(rid_dup, rid1, "内容相同应去重");
+        assert_eq!(revisions_count(&db, id).await.expect("计数"), 1);
+
+        let mut c2 = c.clone();
+        c2.title = "标题2".into();
+        c2.text = "第二版".into();
+        let rid2 = revision_snapshot(&db, &c2, &[], 1, "第二次").await.expect("快照2");
+        assert!(rid2 > rid1);
+        let list = revisions_for_content(&db, id, 10).await.expect("列表");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, rid2, "新的在前");
+        assert_eq!(list[1].title, "标题");
+        let one = revision_by_id(&db, id, rid1).await.expect("读取").expect("存在");
+        assert_eq!(one.title_raw, "标题");
+        assert_eq!(fields_from_json(&one.fields_json)[0], ("only".to_string(), "v".to_string()));
+        assert!(revision_by_id(&db, id + 1, rid1).await.expect("错 cid").is_none());
+        assert!(revision_delete(&db, id, rid1).await.expect("删除修订"));
+        assert!(!revision_delete(&db, id, rid1).await.expect("重复删除"));
+
+        // 超过 REVISION_KEEP 时只保留最新的
+        for i in 0..(REVISION_KEEP + 5) {
+            let mut cx = c.clone();
+            cx.text = format!("v{i}");
+            revision_snapshot(&db, &cx, &[], 1, "").await.expect("批量快照");
+        }
+        assert_eq!(revisions_count(&db, id).await.expect("裁剪后计数"), REVISION_KEEP);
+
+        // 删除内容级联清理字段与修订
+        content_delete(&db, id).await.expect("删除内容");
+        assert_eq!(fields_for_content(&db, id).await.expect("字段").len(), 0);
+        assert_eq!(revisions_count(&db, id).await.expect("修订"), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

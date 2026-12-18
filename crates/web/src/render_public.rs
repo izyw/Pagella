@@ -1152,6 +1152,14 @@ async fn render_content(
     let comment_open = allow_comment && c.password.is_empty();
     let cat_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
     let tag_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
+    // 自定义字段：单篇/页面模板里通过 `post.fields.<name>`（或 `fields.<name>` / `fields["带-连字符"]`）读取。
+    let fields_val = {
+        let mut m = serde_json::Map::new();
+        for f in repo::fields_for_content(&st.db, c.id).await.unwrap_or_default() {
+            m.insert(f.name, Value::String(f.value));
+        }
+        Value::Object(m)
+    };
     let post_json = json!({
         "id": c.id,
         "ID": c.id,
@@ -1181,6 +1189,7 @@ async fn render_content(
         "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
         "categories": metas.iter().filter(|m| m.r#type == "category").map(meta_json).collect::<Vec<_>>(),
         "tags": metas.iter().filter(|m| m.r#type == "tag").map(meta_json).collect::<Vec<_>>(),
+        "fields": fields_val.clone(),
         "toc": toc,
     });
     let ctx = base_ctx(
@@ -1193,6 +1202,7 @@ async fn render_content(
         json!({
             "post": post_json,
             "page_content": post_json,
+            "fields": fields_val,
             "prev": prev.as_ref().map(|p| json!({"title": p.title, "url": pn_url(p)})),
             "next": next.as_ref().map(|p| json!({"title": p.title, "url": pn_url(p)})),
             "comments": comments,

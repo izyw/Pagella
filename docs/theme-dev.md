@@ -87,7 +87,8 @@ description = "说明（可选）"
 
 内容页（`post.html` / `page.html`）：
 
-- `post`（别名 `page_content`）：`id/ID/cid`、`title/post_title`、`slug/post_name`、`url/permalink`、`created_at/post_date`、`modified_at`、`html`、`content`（同 `html`）、`excerpt/post_excerpt`、`comments_num/comment_count/commentsNum`、`views`、`allow_comment`、`has_password`、`author{name,initial,url}`、`metas[]`、`categories[]`、`tags[]`、`toc[]`。
+- `post`（别名 `page_content`）：`id/ID/cid`、`title/post_title`、`slug/post_name`、`url/permalink`、`created_at/post_date`、`modified_at`、`html`、`content`（同 `html`）、`excerpt/post_excerpt`、`comments_num/comment_count/commentsNum`、`views`、`allow_comment`、`has_password`、`author{name,initial,url}`、`metas[]`、`categories[]`、`tags[]`、`toc[]`、`fields`（自定义字段，名称到字符串值的对象；也作为顶层变量 `fields` 暴露）。
+- 自定义字段在后台上是「名称 → 值」的键值对，每篇最多 30 个，名称不能含空白或控制字符（最多 64 字），值最多 10000 字。模板里纯字母名称写 `{{ post.fields.subtitle }}`；中文、带连字符或其它非标识符字符的名称用方括号：`{{ post.fields["副标题"] }}`、`{{ post.fields["x-y"] }}`。未设置的字段取到的是空值，可用 `{% if post.fields.subtitle %}` 判断。列表页的 `posts[]` 不包含 `fields`，需要时在内容页读取。
 - `prev` / `next`：`{title, url}` 或空。
 - `comments[]`：`id`、`parent`、`depth`、`author`、`initial`、`url`、`text`、`created_at`、`is_author`。
 - `comment_open`、`comment_cid`（评论区表单需要）。
@@ -109,6 +110,7 @@ description = "说明（可选）"
 | `comments_number()` / `$this->commentsNum` | `post.comment_count` / `post.commentsNum` | |
 | `get_the_category()` / `$this->categories` | `post.categories[]` | 每项 `{id,name,slug,type,description,url}` |
 | `get_the_tags()` | `post.tags[]` | |
+| `get_post_meta($post->ID, 'subtitle', true)`（WordPress） / `$this->fields->subtitle`（Typecho） | `post.fields.subtitle` / `post.fields["subtitle"]` | 自定义字段；名称含中文、连字符等非标识符字符时用方括号写法 |
 | `bloginfo('name')` | `site.title` / `site.name` | |
 | `bloginfo('description')` | `site.tagline` / `site.description` | |
 | `home_url('/')` | `site.home_url` / `site_url('/')` | |

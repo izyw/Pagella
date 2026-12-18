@@ -124,6 +124,34 @@ pub struct ApiToken {
     pub expires_at: i64,
 }
 
+/// 内容的自定义字段（键值对，名称唯一）。
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContentField {
+    pub cid: i64,
+    pub name: String,
+    pub value: String,
+}
+
+/// 内容的历史修订快照（当前版本在 contents 表，历史版本在此表）。
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct ContentRevision {
+    pub id: i64,
+    pub cid: i64,
+    pub title: String,
+    pub title_raw: String,
+    pub slug: String,
+    pub status: String,
+    pub text: String,
+    pub excerpt: String,
+    pub template: String,
+    pub url_path: String,
+    /// 当时的自定义字段快照（JSON 对象字符串）。
+    pub fields_json: String,
+    pub note: String,
+    pub editor_id: i64,
+    pub created_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: i64,

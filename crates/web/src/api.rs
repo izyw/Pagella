@@ -15,12 +15,12 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
 use serde_json::{json, Value};
 
-use pagella_core::models::{ApiToken, Content, Meta, User};
+use pagella_core::models::{ApiToken, Content, ContentField, ContentRevision, Meta, User};
 use pagella_core::repo;
 use pagella_core::util::{now, sha256_hex};
 use pagella_core::version::APP_VERSION;
 
-use crate::content_write::{content_write, ContentDraft, WriteError};
+use crate::content_write::{content_write, restore_revision, ContentDraft, WriteError};
 use crate::http_util::*;
 use crate::render_public;
 use crate::{client_ip_prefix, AppState};
@@ -193,6 +193,26 @@ async fn route(method: &Method, rest: &[&str], c: &Ctx) -> Response {
                 _ => method_not_allowed(),
             }
         }
+        ["v1", "posts", id, "revisions"] => {
+            let Ok(id) = id.parse::<i64>() else { return not_found() };
+            if id <= 0 {
+                return not_found();
+            }
+            match method.as_str() {
+                "GET" => post_revisions_get(c, id).await,
+                _ => method_not_allowed(),
+            }
+        }
+        ["v1", "posts", id, "revisions", rid, "restore"] => {
+            let (Ok(id), Ok(rid)) = (id.parse::<i64>(), rid.parse::<i64>()) else { return not_found() };
+            if id <= 0 || rid <= 0 {
+                return not_found();
+            }
+            match method.as_str() {
+                "POST" => post_revision_restore(c, id, rid).await,
+                _ => method_not_allowed(),
+            }
+        }
         ["v1", "metas"] => match method.as_str() {
             "GET" => metas_list(c).await,
             "POST" => metas_create(c).await,
@@ -226,7 +246,16 @@ fn me(c: &Ctx) -> Response {
     )
 }
 
-fn content_json(st: &AppState, c: &Content, rels: &[Meta]) -> Value {
+/// 自定义字段列表 → JSON 对象（名称→值）。
+fn fields_value(fields: &[ContentField]) -> Value {
+    let mut m = serde_json::Map::new();
+    for f in fields {
+        m.insert(f.name.clone(), Value::String(f.value.clone()));
+    }
+    Value::Object(m)
+}
+
+fn content_json(st: &AppState, c: &Content, rels: &[Meta], fields: &[ContentField]) -> Value {
     let site = st.site_opts();
     let url = render_public::permalink(c, &site, render_public::first_category_slug(rels));
     let cats: Vec<&str> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
@@ -250,6 +279,7 @@ fn content_json(st: &AppState, c: &Content, rels: &[Meta]) -> Value {
         "cover_media_id": c.cover_media_id,
         "categories": cats,
         "tags": tags,
+        "fields": fields_value(fields),
         "comments_num": c.comments_num,
         "views": c.views,
         "password_protected": !c.password.is_empty(),
@@ -261,7 +291,8 @@ async fn item_response(st: &Arc<AppState>, id: i64, status: StatusCode) -> Respo
         return api_err(StatusCode::NOT_FOUND, "not_found", "内容不存在");
     };
     let rels = repo::rels_for_content(&st.db, id).await.unwrap_or_default();
-    json_response(status, &json!({"item": content_json(st, &row, &rels)}))
+    let fields = repo::fields_for_content(&st.db, id).await.unwrap_or_default();
+    json_response(status, &json!({"item": content_json(st, &row, &rels, &fields)}))
 }
 
 fn json_body(c: &Ctx) -> Result<Value, Response> {
@@ -288,6 +319,56 @@ fn get_i64(v: &Value, k: &str) -> Option<i64> {
 
 fn get_bool(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
+}
+
+/// 解析请求体里的 `fields`（自定义字段）：对象 `{"name":"value"}`；数字/布尔转成字符串，null 跳过。
+/// 未提供该键返回 `Ok(None)`；提供 null 视为清空；其它类型报错。
+fn parse_fields(v: &Value) -> Result<Option<Vec<(String, String)>>, String> {
+    match v.get("fields") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(Vec::new())),
+        Some(Value::Object(map)) => {
+            let mut out: Vec<(String, String)> = Vec::new();
+            for (k, val) in map {
+                let s = match val {
+                    Value::String(s) => s.clone(),
+                    Value::Null => continue,
+                    other => other.to_string(),
+                };
+                out.push((k.clone(), s));
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err("字段 fields 必须是对象（自定义字段名 → 字符串值）".to_string()),
+    }
+}
+
+fn fields_from_pairs(pairs: Vec<(String, String)>) -> Value {
+    let mut m = serde_json::Map::new();
+    for (k, v) in pairs {
+        m.insert(k, Value::String(v));
+    }
+    Value::Object(m)
+}
+
+/// 修订快照 → API JSON（含正文与自定义字段，便于外部自行恢复）。
+fn revision_json(r: &ContentRevision) -> Value {
+    json!({
+        "id": r.id,
+        "cid": r.cid,
+        "title": r.title,
+        "title_raw": r.title_raw,
+        "slug": r.slug,
+        "status": r.status,
+        "text": r.text,
+        "excerpt": r.excerpt,
+        "template": r.template,
+        "url_path": r.url_path,
+        "fields": fields_from_pairs(repo::fields_from_json(&r.fields_json)),
+        "note": r.note,
+        "editor_id": r.editor_id,
+        "created_at": r.created_at,
+    })
 }
 
 /// 字符串数组；也接受逗号/分号分隔的字符串（与后台表单一致）。
@@ -347,9 +428,17 @@ async fn posts_list(c: &Ctx) -> Response {
     };
     let ids: Vec<i64> = rows.iter().map(|x| x.id).collect();
     let rels = repo::rels_for_contents(&c.st.db, &ids).await.unwrap_or_default();
+    let fields_map = repo::fields_for_contents(&c.st.db, &ids).await.unwrap_or_default();
     let items: Vec<Value> = rows
         .iter()
-        .map(|r| content_json(&c.st, r, rels.get(&r.id).map(|v| v.as_slice()).unwrap_or(&[])))
+        .map(|r| {
+            content_json(
+                &c.st,
+                r,
+                rels.get(&r.id).map(|v| v.as_slice()).unwrap_or(&[]),
+                fields_map.get(&r.id).map(|v| v.as_slice()).unwrap_or(&[]),
+            )
+        })
         .collect();
     json_response(StatusCode::OK, &json!({"items": items, "total": total, "limit": limit, "offset": offset}))
 }
@@ -386,6 +475,10 @@ async fn posts_create(c: &Ctx) -> Response {
         Ok(x) => x.unwrap_or_default(),
         Err(m) => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &m),
     };
+    let fields = match parse_fields(&v) {
+        Ok(x) => x.unwrap_or_default(),
+        Err(m) => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &m),
+    };
     let draft = ContentDraft {
         id: 0,
         kind: kind.to_string(),
@@ -402,6 +495,7 @@ async fn posts_create(c: &Ctx) -> Response {
         url_path: get_str(&v, "url_path").unwrap_or_default(),
         categories,
         tags,
+        fields,
         author_id: c.actor.user.id,
         modified_at: now(),
     };
@@ -431,7 +525,8 @@ async fn post_get(c: &Ctx, id: i64) -> Response {
         return api_err(StatusCode::FORBIDDEN, "forbidden", "无权访问该作者的内容");
     }
     let rels = repo::rels_for_content(&c.st.db, id).await.unwrap_or_default();
-    json_response(StatusCode::OK, &json!({"item": content_json(&c.st, &row, &rels)}))
+    let fields = repo::fields_for_content(&c.st.db, id).await.unwrap_or_default();
+    json_response(StatusCode::OK, &json!({"item": content_json(&c.st, &row, &rels, &fields)}))
 }
 
 async fn post_update(c: &Ctx, id: i64) -> Response {
@@ -474,6 +569,16 @@ async fn post_update(c: &Ctx, id: i64) -> Response {
         Ok(None) => ex_rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect(),
         Err(m) => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &m),
     };
+    let fields = match parse_fields(&v) {
+        Ok(Some(x)) => x,
+        Ok(None) => repo::fields_for_content(&c.st.db, id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| (f.name, f.value))
+            .collect(),
+        Err(m) => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &m),
+    };
     let draft = ContentDraft {
         id,
         kind: ex.r#type.clone(),
@@ -496,6 +601,7 @@ async fn post_update(c: &Ctx, id: i64) -> Response {
         url_path: get_str(&v, "url_path").unwrap_or_else(|| ex.url_path.clone()),
         categories,
         tags,
+        fields,
         author_id: ex.author_id,
         modified_at: now(),
     };
@@ -556,6 +662,57 @@ async fn post_delete(c: &Ctx, id: i64) -> Response {
     .await;
     c.st.spawn_static_rebuild();
     json_response(StatusCode::OK, &json!({"deleted": true, "id": id}))
+}
+
+/// GET /api/v1/posts/{id}/revisions：修订历史（新的在前，最多 100 条）。
+async fn post_revisions_get(c: &Ctx, id: i64) -> Response {
+    let Some(row) = repo::content_by_id(&c.st.db, id).await.ok().flatten() else {
+        return api_err(StatusCode::NOT_FOUND, "not_found", "内容不存在");
+    };
+    if !can_view(c, &row) {
+        return api_err(StatusCode::FORBIDDEN, "forbidden", "无权访问该作者的内容");
+    }
+    let limit = c.query.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(50).clamp(1, 100);
+    let rows = match repo::revisions_for_content(&c.st.db, id, limit).await {
+        Ok(v) => v,
+        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("查询修订失败：{e}")),
+    };
+    let total = repo::revisions_count(&c.st.db, id).await.unwrap_or(rows.len() as i64);
+    let items: Vec<Value> = rows.iter().map(revision_json).collect();
+    json_response(StatusCode::OK, &json!({"items": items, "total": total, "limit": limit}))
+}
+
+/// POST /api/v1/posts/{id}/revisions/{rid}/restore：回滚到指定修订（回滚前的当前版本自动进入修订历史）。
+async fn post_revision_restore(c: &Ctx, id: i64, rid: i64) -> Response {
+    let role = c.actor.user.role.as_str();
+    if !can_write(role) {
+        return api_err(StatusCode::FORBIDDEN, "forbidden", "当前角色无写入权限");
+    }
+    let Some(ex) = repo::content_by_id(&c.st.db, id).await.ok().flatten() else {
+        return api_err(StatusCode::NOT_FOUND, "not_found", "内容不存在");
+    };
+    if role == "author" && ex.author_id != c.actor.user.id {
+        return api_err(StatusCode::FORBIDDEN, "forbidden", "作者只能编辑自己的文章");
+    }
+    if repo::revision_by_id(&c.st.db, id, rid).await.ok().flatten().is_none() {
+        return api_err(StatusCode::NOT_FOUND, "not_found", "修订版本不存在");
+    }
+    match restore_revision(&c.st, role, c.actor.user.id, id, rid).await {
+        Ok(ok) => {
+            let verb = if ok.kind == "page" { "page" } else { "post" };
+            let _ = repo::audit(
+                &c.st.db,
+                c.actor.user.id,
+                &format!("api.{verb}.revision.restore"),
+                &ok.slug,
+                &c.ip,
+                &format!("id={} revision={rid} status={}", ok.id, ok.status),
+            )
+            .await;
+            item_response(&c.st, ok.id, StatusCode::OK).await
+        }
+        Err(e) => write_err_to_api(e),
+    }
 }
 
 async fn metas_list(c: &Ctx) -> Response {

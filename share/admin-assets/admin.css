@@ -946,6 +946,18 @@ label.row {
   flex: 1 1 220px;
 }
 
+.field-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2, 8px);
+  margin-bottom: var(--s-2, 8px);
+}
+
+.field-row input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .form-actions {
   display: flex;
   align-items: center;

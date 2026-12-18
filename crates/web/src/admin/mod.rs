@@ -109,6 +109,8 @@ impl Actx {
             "loggedout" => "已退出登录",
             "disabled" => "已停用",
             "enabled" => "已启用",
+            "revision_restored" => "已回滚到所选修订版本（回滚前的版本已存入修订历史）",
+            "revision_deleted" => "修订版本已删除",
             "token_revoked" => "令牌已撤销，使用它的请求会立即被拒绝",
             "token_expired" => "令牌已过期",
             _ => "",
@@ -437,6 +439,31 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         ("POST", ["pages", id, "delete"]) => match id.parse::<i64>() {
             Ok(n) => content::post_delete(&mut a, n).await,
             Err(_) => not_found(&a),
+        },
+        // ---- 修订历史 ----
+        ("GET", ["posts", id, "revisions"]) => match id.parse::<i64>() {
+            Ok(n) => content::post_revisions(&a, "post", n).await,
+            Err(_) => not_found(&a),
+        },
+        ("GET", ["pages", id, "revisions"]) => match id.parse::<i64>() {
+            Ok(n) => content::post_revisions(&a, "page", n).await,
+            Err(_) => not_found(&a),
+        },
+        ("POST", ["posts", id, "revisions", rid, "restore"]) => match (id.parse::<i64>(), rid.parse::<i64>()) {
+            (Ok(n), Ok(r)) => content::revision_restore(&mut a, "post", n, r).await,
+            _ => not_found(&a),
+        },
+        ("POST", ["pages", id, "revisions", rid, "restore"]) => match (id.parse::<i64>(), rid.parse::<i64>()) {
+            (Ok(n), Ok(r)) => content::revision_restore(&mut a, "page", n, r).await,
+            _ => not_found(&a),
+        },
+        ("POST", ["posts", id, "revisions", rid, "delete"]) => match (id.parse::<i64>(), rid.parse::<i64>()) {
+            (Ok(n), Ok(r)) => content::revision_delete(&mut a, "post", n, r).await,
+            _ => not_found(&a),
+        },
+        ("POST", ["pages", id, "revisions", rid, "delete"]) => match (id.parse::<i64>(), rid.parse::<i64>()) {
+            (Ok(n), Ok(r)) => content::revision_delete(&mut a, "page", n, r).await,
+            _ => not_found(&a),
         },
         // ---- 分类与标签 ----
         ("GET", ["metas"]) => content::metas_page(&a).await,

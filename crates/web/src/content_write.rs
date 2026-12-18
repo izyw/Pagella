@@ -32,6 +32,8 @@ pub struct ContentDraft {
     pub url_path: String,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
+    /// 自定义字段（名称→值）；保存时整体替换。
+    pub fields: Vec<(String, String)>,
     /// 新建时的作者 id。
     pub author_id: i64,
     pub modified_at: i64,
@@ -64,6 +66,9 @@ pub struct WriteOk {
     pub payload: serde_json::Value,
 }
 
+/// 保存内容时写进修订历史的备注（普通保存与回滚都为固定备注，回滚本身由修订链体现）。
+const NOTE_SAVE: &str = "";
+
 /// 保存内容（新建或更新）。不写审计日志——由调用方按自己的动作名（content.create / api.post.create 等）补记。
 pub async fn content_write(
     st: &Arc<AppState>,
@@ -90,6 +95,11 @@ pub async fn content_write(
     if title_in.is_empty() {
         return Err(WriteError::Invalid("标题不能为空".into()));
     }
+    // 自定义字段：去空白、同名后者覆盖、校验名称/长度/数量（错误消息可直接展示）。
+    let fields = match repo::normalize_fields(&d.fields) {
+        Ok(f) => f,
+        Err(m) => return Err(WriteError::Invalid(m)),
+    };
     // 过滤器协议（§11.4）：input = {"post_id", "<field>"}；返回 {"<field>": "…"}（裸字符串也兼容）。
     let title_arg = json!({"post_id": id, "title": title_in}).to_string();
     let title_out = st.plugins.run_filter("filter.title", &st.db, &title_arg).await;
@@ -236,6 +246,18 @@ pub async fn content_write(
             }
         }
     }
+    // 更新前把旧版本存入修订历史（与最新一条修订内容相同则去重）。
+    if let Some(c) = &existing {
+        let old_fields: Vec<(String, String)> = repo::fields_for_content(&st.db, c.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| (f.name, f.value))
+            .collect();
+        if let Err(e) = repo::revision_snapshot(&st.db, c, &old_fields, actor_uid, NOTE_SAVE).await {
+            return Err(WriteError::Db(format!("保存修订历史失败：{e:#}")));
+        }
+    }
     let cid = if let Some(c) = &existing {
         let upd = repo::ContentUpdate {
             title: title.clone(),
@@ -285,6 +307,9 @@ pub async fn content_write(
         }
     };
     let _ = repo::set_rels(&st.db, cid, &meta_ids).await;
+    if let Err(e) = repo::fields_set(&st.db, cid, &fields).await {
+        return Err(WriteError::Db(format!("保存自定义字段失败：{e:#}")));
+    }
     let _ = repo::meta_recount_all(&st.db).await;
     let _ = st.bump_epoch().await;
     let rels = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
@@ -343,4 +368,46 @@ pub async fn content_write(
         tags,
         payload,
     })
+}
+
+/// 把内容回滚到指定修订：以当前内容为底（分类/标签/评论开关/密码/排序/封面保持不变），
+/// 用修订里的标题/正文/状态/链接/模板/自定义字段覆盖；回滚前的当前版本会自动进入修订历史。
+/// 权限检查由调用方完成（后台按作者归属，API 按 `can_view`）。
+pub async fn restore_revision(
+    st: &Arc<AppState>,
+    actor_role: &str,
+    actor_uid: i64,
+    id: i64,
+    rid: i64,
+) -> Result<WriteOk, WriteError> {
+    let Some(ex) = repo::content_by_id(&st.db, id).await.ok().flatten() else {
+        return Err(WriteError::NotFound);
+    };
+    let Some(rev) = repo::revision_by_id(&st.db, id, rid).await.ok().flatten() else {
+        return Err(WriteError::NotFound);
+    };
+    let rels = repo::rels_for_content(&st.db, id).await.unwrap_or_default();
+    let categories: Vec<String> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
+    let tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
+    let draft = ContentDraft {
+        id,
+        kind: ex.r#type.clone(),
+        title: if rev.title_raw.is_empty() { rev.title.clone() } else { rev.title_raw.clone() },
+        slug: rev.slug.clone(),
+        text: rev.text.clone(),
+        status: rev.status.clone(),
+        created_at: None,
+        allow_comment: ex.allow_comment,
+        password: ex.password.clone(),
+        template: rev.template.clone(),
+        sort_order: ex.sort_order,
+        cover_media_id: ex.cover_media_id,
+        url_path: rev.url_path.clone(),
+        categories,
+        tags,
+        fields: repo::fields_from_json(&rev.fields_json),
+        author_id: ex.author_id,
+        modified_at: now(),
+    };
+    content_write(st, actor_role, actor_uid, draft).await
 }

@@ -296,13 +296,50 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     } else {
         String::new()
     };
+    // 自定义字段行：已保存的字段各占一行（fkey_N / fval_N），没有字段时给一行空白；admin.js 的「添加字段」按钮追加新行。
+    let mut field_src: Vec<(String, String)> = match &existing {
+        Some(c) => repo::fields_for_content(&a.st.db, c.id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| (f.name, f.value))
+            .collect(),
+        None => Vec::new(),
+    };
+    if field_src.is_empty() {
+        field_src.push((String::new(), String::new()));
+    }
+    let field_rows: String = field_src
+        .iter()
+        .enumerate()
+        .map(|(i, (name, value))| {
+            format!(
+                "<div class=\"field-row\"><input name=\"fkey_{i}\" value=\"{}\" placeholder=\"名称\" maxlength=\"64\" aria-label=\"字段名\"><input name=\"fval_{i}\" value=\"{}\" placeholder=\"值\" aria-label=\"字段值\"><button type=\"button\" class=\"btn ghost btn--sm\" data-del-field title=\"删除此字段\" aria-label=\"删除此字段\">×</button></div>",
+                esc(name),
+                esc(value)
+            )
+        })
+        .collect();
+    let rev_count = match &existing {
+        Some(c) => repo::revisions_count(&a.st.db, c.id).await.unwrap_or(0),
+        None => 0,
+    };
+    let rev_link = if id_val > 0 {
+        format!(
+            "<a class=\"btn ghost\" href=\"/admin/{base}/{id}/revisions\">历史版本（{rev_count}）</a>",
+            base = if kind == "post" { "posts" } else { "pages" },
+            id = id_val,
+        )
+    } else {
+        String::new()
+    };
     let heading = if id_val > 0 {
         format!("编辑{}：{}", if kind == "post" { "文章" } else { "页面" }, esc(&title))
     } else {
         format!("新建{}", if kind == "post" { "文章" } else { "页面" })
     };
     let body = format!(
-        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
         csrf = a.form_hidden(),
         id = id_val,
         kind = kind,
@@ -328,6 +365,8 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         delete_btn = delete_btn,
         base = if kind == "post" { "posts" } else { "pages" },
         dkey = esc(&draft_key),
+        field_rows = field_rows,
+        rev_link = rev_link,
         del_form = del_form,
     );
     a.admin_page(&heading, section, &body)
@@ -338,6 +377,28 @@ fn split_names(s: &str) -> Vec<String> {
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty())
         .take(50)
+        .collect()
+}
+
+/// 从编辑表单收集自定义字段行：`fkey_N` 为名称、`fval_N` 为值，按 N 排序；空名称行丢弃，校验交给 `content_write`。
+fn parse_field_rows(form: &std::collections::HashMap<String, String>) -> Vec<(String, String)> {
+    let mut idxs: Vec<usize> = Vec::new();
+    for k in form.keys() {
+        if let Some(suf) = k.strip_prefix("fkey_") {
+            if let Ok(n) = suf.parse::<usize>() {
+                if !idxs.contains(&n) {
+                    idxs.push(n);
+                }
+            }
+        }
+    }
+    idxs.sort_unstable();
+    idxs.into_iter()
+        .map(|n| {
+            let name = form.get(&format!("fkey_{n}")).cloned().unwrap_or_default();
+            let value = form.get(&format!("fval_{n}")).cloned().unwrap_or_default();
+            (name, value)
+        })
         .collect()
 }
 
@@ -369,6 +430,7 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
         url_path: a.f(&form, "url_path"),
         categories: split_names(&a.f(&form, "categories")),
         tags: split_names(&a.f(&form, "tags")),
+        fields: parse_field_rows(&form),
         author_id: a.uid(),
         modified_at: now(),
     };
@@ -421,6 +483,113 @@ pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
         .await;
     a.st.spawn_static_rebuild();
     a.redirect(&format!("/admin/{}?m=deleted", if section == "posts" { "posts" } else { "pages" }))
+}
+
+// ---------------------------------------------------------------------------
+// 修订历史
+// ---------------------------------------------------------------------------
+
+/// 内容存在 + 类型匹配 + 当前角色可操作（作者只能动自己的）。
+async fn revision_guard(a: &Actx, kind: &str, id: i64) -> Result<(pagella_core::models::Content, String), Response> {
+    let base = if kind == "post" { "posts" } else { "pages" };
+    if !a.can(base) {
+        return Err(a.forbidden("当前角色无权操作该内容"));
+    }
+    let Some(c) = repo::content_by_id(&a.st.db, id).await.ok().flatten() else {
+        return Err(not_found(a));
+    };
+    if c.r#type != kind {
+        return Err(not_found(a));
+    }
+    if a.role() == "author" && c.author_id != a.uid() {
+        return Err(a.forbidden("作者只能操作自己的文章"));
+    }
+    Ok((c, base.to_string()))
+}
+
+pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
+    let (c, base) = match revision_guard(a, kind, id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let section = if kind == "post" { "posts" } else { "pages" };
+    let tz = a.tz();
+    let revs = repo::revisions_for_content(&a.st.db, id, 100).await.unwrap_or_default();
+    let uname: std::collections::HashMap<i64, String> = repo::user_list(&a.st.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|u| (u.id, if u.screen_name.trim().is_empty() { u.name } else { u.screen_name }))
+        .collect();
+    let mut rows = String::new();
+    for (i, r) in revs.iter().enumerate() {
+        let when = fmt_dt(r.created_at, &tz, "%Y-%m-%d %H:%M:%S");
+        let editor = uname.get(&r.editor_id).cloned().unwrap_or_else(|| "—".to_string());
+        let fields: Vec<String> = repo::fields_from_json(&r.fields_json)
+            .into_iter()
+            .map(|(k, v)| format!("{}={}", esc(&k), esc(&v)))
+            .collect();
+        let preview: String = r.excerpt.chars().take(60).collect();
+        let rev_title = if r.title_raw.is_empty() { &r.title } else { &r.title_raw };
+        rows.push_str(&format!(
+            "<tr><td><code>#{rid}</code>{cur}</td><td class=\"col-date\">{when}</td><td>{editor}</td><td>{status}</td><td>{title}</td><td class=\"small\">{preview}</td><td class=\"small\">{fields}</td><td class=\"col-ops\"><div class=\"actions\"><form method=\"post\" action=\"/admin/{base}/{id}/revisions/{rid}/restore\" data-confirm=\"确认把内容回滚到这个版本？当前版本会先存入历史。\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">回滚到此版本</button></form><form method=\"post\" action=\"/admin/{base}/{id}/revisions/{rid}/delete\" data-confirm=\"确认删除这条历史版本？\">{csrf}<button class=\"btn ghost btn--sm\" type=\"submit\">删除</button></form></div></td></tr>",
+            rid = r.id,
+            cur = if i == 0 { " <span class=\"muted small\">最近</span>" } else { "" },
+            when = esc(&when),
+            editor = esc(&editor),
+            status = esc(status_label(&r.status)),
+            title = esc(rev_title),
+            preview = esc(&preview),
+            fields = fields.join(" · "),
+            base = base,
+            id = id,
+            csrf = a.form_hidden(),
+        ));
+    }
+    if revs.is_empty() {
+        rows.push_str("<tr><td colspan=\"8\" class=\"muted\">还没有历史版本：内容第一次被修改前，旧版本会自动保存到这里。</td></tr>");
+    }
+    let title_now = if c.title_raw.is_empty() { c.title.clone() } else { c.title_raw.clone() };
+    let body = format!(
+        "<div class=\"card\"><div class=\"actions\"><a class=\"btn ghost\" href=\"/admin/{base}/{id}\">返回编辑</a></div><p class=\"muted small\">当前版本：{title_now}（{status}，{modified}）。每次保存前旧版本自动存入这里，最多保留 50 条；回滚前也会先把当前版本存进来。</p><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>版本</th><th>时间</th><th>修改人</th><th>状态</th><th>标题</th><th>摘要</th><th>自定义字段</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
+        base = base,
+        id = id,
+        title_now = esc(&title_now),
+        status = esc(status_label(&c.status)),
+        modified = esc(&fmt_dt(c.modified_at, &tz, "%Y-%m-%d %H:%M:%S")),
+        rows = rows,
+    );
+    a.admin_page(&format!("修订历史 · {}", title_now), section, &body)
+}
+
+pub(super) async fn revision_restore(a: &mut Actx, kind: &str, id: i64, rid: i64) -> Response {
+    let (_c, base) = match revision_guard(a, kind, id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if repo::revision_by_id(&a.st.db, id, rid).await.ok().flatten().is_none() {
+        return a.message_page("回滚失败", "修订版本不存在或已删除。");
+    }
+    let ok = match crate::content_write::restore_revision(&a.st, a.role(), a.uid(), id, rid).await {
+        Ok(ok) => ok,
+        Err(crate::content_write::WriteError::NotFound) => return not_found(a),
+        Err(crate::content_write::WriteError::Forbidden(m)) => return a.forbidden(&m),
+        Err(crate::content_write::WriteError::Invalid(m)) | Err(crate::content_write::WriteError::Db(m)) => {
+            return a.message_page("回滚失败", &m)
+        }
+    };
+    a.audit("content.revision.restore", &ok.slug, &format!("id={} revision={rid} status={}", ok.id, ok.status)).await;
+    a.redirect(&format!("/admin/{base}/{id}?m=revision_restored"))
+}
+
+pub(super) async fn revision_delete(a: &mut Actx, kind: &str, id: i64, rid: i64) -> Response {
+    let (c, base) = match revision_guard(a, kind, id).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let _ = repo::revision_delete(&a.st.db, id, rid).await;
+    a.audit("content.revision.delete", &c.slug, &format!("id={id} revision={rid}")).await;
+    a.redirect(&format!("/admin/{base}/{id}/revisions?m=revision_deleted"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1918,9 +2087,24 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
         .execute(&mut *conn)
         .await
         .map_err(|e| format!("附加备份库失败：{e}"))?;
-    // 旧版备份（schema ≤ 3）没有 api_tokens 表：恢复后清空现有令牌，不尝试从备份拷贝。
+    // 旧版备份缺新表时跳过对应表的拷贝（现有表已随下面 DELETE 清空）：
+    // schema ≤ 3 无 api_tokens；schema ≤ 4 无 content_fields / content_revisions。
     let bak_has_tokens = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM bak.sqlite_master WHERE type = 'table' AND name = 'api_tokens'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| format!("检查备份表结构失败：{e}"))?
+        > 0;
+    let bak_has_fields = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM bak.sqlite_master WHERE type = 'table' AND name = 'content_fields'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| format!("检查备份表结构失败：{e}"))?
+        > 0;
+    let bak_has_revisions = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM bak.sqlite_master WHERE type = 'table' AND name = 'content_revisions'",
     )
     .fetch_one(&mut *conn)
     .await
@@ -1932,6 +2116,8 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
         .map_err(|e| format!("开启事务失败：{e}"))?;
     let mut res: Result<(), String> = Ok(());
     for t in [
+        "content_fields",
+        "content_revisions",
         "comments",
         "relationships",
         "contents",
@@ -1972,6 +2158,16 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
     if res.is_ok() && bak_has_tokens {
         if let Err(e) = sqlx::query("INSERT INTO api_tokens SELECT * FROM bak.api_tokens").execute(&mut *conn).await {
             res = Err(format!("恢复 api_tokens 失败：{e}"));
+        }
+    }
+    if res.is_ok() && bak_has_fields {
+        if let Err(e) = sqlx::query("INSERT INTO content_fields SELECT * FROM bak.content_fields").execute(&mut *conn).await {
+            res = Err(format!("恢复 content_fields 失败：{e}"));
+        }
+    }
+    if res.is_ok() && bak_has_revisions {
+        if let Err(e) = sqlx::query("INSERT INTO content_revisions SELECT * FROM bak.content_revisions").execute(&mut *conn).await {
+            res = Err(format!("恢复 content_revisions 失败：{e}"));
         }
     }
     match res {
@@ -2041,6 +2237,16 @@ pub(super) async fn tools_export(a: &Actx) -> Response {
         .unwrap_or_default();
     let comments: Vec<pagella_core::models::Comment> =
         sqlx::query_as("SELECT * FROM comments ORDER BY id").fetch_all(&a.st.db.pool).await.unwrap_or_default();
+    // 自定义字段随导出带走；修订历史只随数据库备份（工具页「立即备份」）保存，不进入 JSON 导出。
+    let fields_rows: Vec<(i64, String, String)> =
+        sqlx::query_as("SELECT cid, name, value FROM content_fields ORDER BY cid, name")
+            .fetch_all(&a.st.db.pool)
+            .await
+            .unwrap_or_default();
+    let fields: Vec<serde_json::Value> = fields_rows
+        .into_iter()
+        .map(|(cid, name, value)| json!({"cid": cid, "name": name, "value": value}))
+        .collect();
     let out = json!({
         "version": APP_VERSION,
         "exported_at": now(),
@@ -2048,6 +2254,7 @@ pub(super) async fn tools_export(a: &Actx) -> Response {
         "metas": metas,
         "relationships": rels,
         "comments": comments,
+        "fields": fields,
     });
     a.audit("export.run", "json", &format!("contents={} comments={}", out["contents"].as_array().map(|v| v.len()).unwrap_or(0), out["comments"].as_array().map(|v| v.len()).unwrap_or(0))).await;
     let body = serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".to_string());

@@ -30,6 +30,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.6.11 → 0.6.12：schema 5 自动迁移（自定义字段与修订版本）
+
+数据库结构从 schema 4 升到 5：新增 `content_fields`（自定义字段）与 `content_revisions`（修订历史）两张表及各自索引，不改动任何既有表与数据。按上面 PATCH 流程替换二进制或镜像后，首次启动（或手工执行 `pagella migrate`）会自动迁移到 schema 5，迁移前仍按既有流程先留一份 `blog.db.bak`；升级前建议先 `pagella backup`。主题接口 1、插件接口 1 不变，配置项无新增必填字段。可见变化与注意事项：
+
+- **后台编辑页新增「自定义字段」与「历史版本」**：文章 / 独立页面编辑页侧栏多出「自定义字段」面板（名称 → 值，每篇最多 30 个）；已保存过的内容底部多出「历史版本（N）」入口，可查看每次保存前的旧版本并回滚或删除。老文章第一次修改后开始累积历史，不会凭空多出一版。
+- **主题模板可用 `post.fields`**：内容页模板上下文新增 `post.fields`（名称到字符串值的对象），写法见 `docs/theme-dev.md`。默认主题不显示自定义字段，旧主题不受影响。
+- **JSON 接口新增字段与修订端点**：条目的 JSON 多出 `fields` 对象；创建 / 修改同样接受 `fields`（整体替换，`null` 清空）；新增 `GET /api/v1/posts/{id}/revisions` 与 `POST /api/v1/posts/{id}/revisions/{rid}/restore`。
+- **恢复备份行为**：从 schema ≤ 4 的旧备份恢复后，`content_fields` 与 `content_revisions` 为空（旧备份里没有这两张表），其余内容照常恢复。
+- **导出 / 导入**：后台导出的 JSON 多出顶层 `fields` 数组；不带 `fields` 的旧版导出仍可导入，字段为空。修订历史不进 JSON 导出，只随数据库备份保存。
+- `/healthz` 的 `schema` 字段由 4 变为 5；`version` 为 `0.6.12`。
+
 ## 0.6.10 → 0.6.11：无迁移（Typecho 导入正文归一）
 
 数据库结构与 0.6.10 相同（schema 4），无需迁移，替换二进制或镜像重启即可。本次仅修正 Typecho `.dat` 导入的正文处理：

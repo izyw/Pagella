@@ -9,6 +9,7 @@ description = "Pagella 领域模型、仓储、迁移、配置、错误、版本
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 toml.workspace = true
 tokio.workspace = true
 sqlx.workspace = true

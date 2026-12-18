@@ -1,4 +1,4 @@
-/* Pagella 后台脚本 · 0.6.11
+/* Pagella 后台脚本 · 0.6.12
    零依赖、零外部请求；所有交互都由页面上的 data-* 钩子触发，缺元素即自动跳过。 */
 (function () {
   "use strict";
@@ -433,6 +433,59 @@
       if (!dirty) return;
       e.preventDefault();
       e.returnValue = "";
+    });
+  }
+
+  /* ---------- 3.5 自定义字段行：添加 / 删除（无需服务端往返） ---------- */
+
+  var fieldRows = $("#field-rows");
+  if (fieldRows) {
+    var nextFieldIdx = 0;
+    Array.prototype.forEach.call(fieldRows.querySelectorAll("input[name^='fkey_']"), function (el) {
+      var m = /^fkey_(\d+)$/.exec(el.name || "");
+      if (m) nextFieldIdx = Math.max(nextFieldIdx, parseInt(m[1], 10) + 1);
+    });
+    var addFieldBtn = $("[data-add-field]");
+    if (addFieldBtn) {
+      addFieldBtn.addEventListener("click", function () {
+        var i = nextFieldIdx++;
+        var row = document.createElement("div");
+        row.className = "field-row";
+        var k = document.createElement("input");
+        k.name = "fkey_" + i;
+        k.placeholder = "名称";
+        k.maxLength = 64;
+        k.setAttribute("aria-label", "字段名");
+        var v = document.createElement("input");
+        v.name = "fval_" + i;
+        v.placeholder = "值";
+        v.setAttribute("aria-label", "字段值");
+        var del = document.createElement("button");
+        del.type = "button";
+        del.className = "btn ghost btn--sm";
+        del.setAttribute("data-del-field", "");
+        del.title = "删除此字段";
+        del.textContent = "×";
+        row.appendChild(k);
+        row.appendChild(v);
+        row.appendChild(del);
+        fieldRows.appendChild(row);
+        k.focus();
+      });
+    }
+    fieldRows.addEventListener("click", function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest("[data-del-field]") : null;
+      if (!btn || !fieldRows.contains(btn)) return;
+      var row = btn.closest(".field-row");
+      if (!row) return;
+      // 至少留一行空白行，方便继续填写
+      if (fieldRows.querySelectorAll(".field-row").length <= 1) {
+        Array.prototype.forEach.call(row.querySelectorAll("input"), function (inp) {
+          inp.value = "";
+        });
+        return;
+      }
+      row.parentNode.removeChild(row);
     });
   }
 

@@ -2,6 +2,29 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.12] - 2026-12-18
+
+自定义字段与修订版本：每篇内容可附加「名称 → 值」的自定义字段，主题模板里直接读取；每次保存更新前自动把旧版本存入修订历史（每篇最多保留 50 条），可在后台或 JSON 接口里查看并回滚。数据库 schema 4 → 5（新增 `content_fields`、`content_revisions` 两张表，启动时自动迁移）；主题接口 1、插件接口 1 不变。
+
+### Added
+
+- **自定义字段（`content_fields` 表，schema 5）**：`migrations/0005_fields_revisions.sql` 新建 `content_fields(cid, name, value)`（主键 `(cid, name)`）与 `idx_fields_name` 索引，随内容删除一并清理。每篇内容最多 30 个字段；名称去首尾空白后不能为空、不能含空白或控制字符、最多 64 字；值去首尾空白、最多 10000 字；同名后者覆盖前者；保存时整体替换。后台文章 / 页面编辑页新增「自定义字段」面板（增删行、回显已存字段）；JSON 接口的条目返回 `fields` 对象，创建 / 修改接受 `fields` 对象（整体替换，传 `null` 清空，不传保持原值，数字与布尔转成字符串）。
+- **主题模板读取 `post.fields`**：内容页（`post.html` / `page.html`）模板上下文新增 `post.fields`（同时作为顶层 `fields` 暴露），纯字母名称写 `{{ post.fields.subtitle }}`，中文或带连字符的名称写 `{{ post.fields["副标题"] }}`；说明见 `docs/theme-dev.md`。
+- **修订历史（`content_revisions` 表，schema 5）**：每次保存更新前把旧版本（标题、正文、状态、别名、链接、模板、摘要与当时的自定义字段快照）写入修订历史，与最新一条修订相同则去重，每篇最多保留 50 条、超出删最旧；删除内容时一并清理。后台编辑页新增「历史版本（N）」入口：列表显示时间、修改人、状态、标题、摘要与当时的字段，可一键回滚或删除（审计 `content.revision.restore` / `content.revision.delete`）；回滚以当前内容为底，只覆盖修订里的标题 / 正文 / 状态 / 别名 / 链接 / 模板 / 自定义字段，分类、标签、评论开关、密码、排序、封面保持不变，回滚前的当前版本自动进入历史。
+- **JSON 接口修订端点**：`GET /api/v1/posts/{id}/revisions`（新的在前，`limit` 默认 50、上限 100，含正文与字段快照）、`POST /api/v1/posts/{id}/revisions/{rid}/restore`（回滚，审计 `api.post.revision.restore` / `api.page.revision.restore`）；权限与文章写接口一致（admin / editor 可操作全部，author 仅自己的内容）。
+- **导出 / 导入带自定义字段**：后台「导出 JSON」顶层新增 `fields` 数组（`{cid, name, value}`，也兼容 `[cid, name, value]` 三元组），`pagella import` 与后台工具页导入 Pagella JSON 时一并还原。修订历史不进 JSON 导出，只随数据库备份保存。
+
+### Changed
+
+- **`SCHEMA_VERSION` 4 → 5**：启动或 `pagella migrate` 时自动执行 `migrations/0005_fields_revisions.sql`（只新增两张表与索引，不改动既有表与数据），迁移前自动留 `blog.db.bak` 的既有流程不变；`/healthz` 的 `schema` 字段输出 `5`。
+- **后台「恢复备份」兼容旧结构**：schema ≤ 4 的备份没有 `content_fields` / `content_revisions` 表，恢复后这两张表为空、不尝试从备份拷贝；schema 5 的备份连同字段与修订一起恢复。
+
+### Notes
+
+- 升级到 0.6.12 首次启动会自动迁移到 schema 5（仅新增两张表，不改动既有数据）；升级前建议先 `pagella backup`。
+- 修订历史随内容保存在 `blog.db` 里（每篇最多 50 条，含正文全文），数据库体积会随编辑次数增长；`blog.db` 备份已包含全部修订。
+- 已删除的修订无法恢复；从 schema ≤ 4 的旧备份恢复后，该备份里没有的自定义字段与修订历史不可找回。
+
 ## [0.6.11] - 2026-12-18
 
 修复 Typecho `.dat` 导入的正文处理：此前正文原样入库，`<!--markdown-->` 标记残留、HTML 正文也没有转成 Markdown；现在按 Typecho 规则区分 Markdown 与 HTML 分别处理。数据库 schema 不变（仍为 4），主题接口 1、插件接口 1 不变。

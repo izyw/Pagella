@@ -50,6 +50,8 @@ pub struct ImportContent {
     pub url_path: String,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
+    /// 自定义字段（仅 Pagella JSON 导出带；其它来源为空）。
+    pub fields: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -178,10 +180,33 @@ pub fn parse_pagella_json(v: &Value, _tz: Tz) -> Result<ImportBundle> {
             }
         }
     }
+    // 自定义字段：顶层 `fields` 数组，元素为 {"cid","name","value"}（也兼容 [cid, name, value] 三元组）。
+    let mut fields_by_cid: HashMap<i64, Vec<(String, String)>> = HashMap::new();
+    if let Some(arr) = v.get("fields").and_then(|x| x.as_array()) {
+        for f in arr {
+            let (cid, name, value) = if let Some(t) = f.as_array() {
+                (
+                    t.first().and_then(|x| x.as_i64()).unwrap_or(0),
+                    t.get(1).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                    t.get(2).and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                )
+            } else {
+                (
+                    f.get("cid").and_then(|x| x.as_i64()).unwrap_or(0),
+                    jstr(f, "name"),
+                    jstr(f, "value"),
+                )
+            };
+            if cid > 0 && !name.trim().is_empty() {
+                fields_by_cid.entry(cid).or_default().push((name, value));
+            }
+        }
+    }
     let mut out = ImportBundle { source: "pagella-json".into(), ..Default::default() };
     for c in contents {
         let old_id = c.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
         let (categories, tags) = rels.remove(&old_id).unwrap_or_default();
+        let fields = fields_by_cid.remove(&old_id).unwrap_or_default();
         let created = c.get("created_at").and_then(|x| x.as_i64()).unwrap_or(0);
         let modified = c.get("modified_at").and_then(|x| x.as_i64()).unwrap_or(created);
         out.contents.push(ImportContent {
@@ -199,6 +224,7 @@ pub fn parse_pagella_json(v: &Value, _tz: Tz) -> Result<ImportBundle> {
             url_path: jstr(c, "url_path"),
             categories,
             tags,
+            fields,
         });
     }
     if let Some(comments) = v.get("comments").and_then(|x| x.as_array()) {
@@ -368,6 +394,7 @@ pub fn parse_typecho_dat(data: &[u8]) -> Result<ImportBundle> {
             url_path: String::new(),
             categories,
             tags,
+            fields: Vec::new(),
         });
     }
     for cm in &comments_rows {
@@ -593,6 +620,7 @@ pub fn parse_wxr_str(text: &str, tz: Tz) -> Result<ImportBundle> {
             url_path: String::new(),
             categories,
             tags,
+            fields: Vec::new(),
         });
         for cm in item.find_all("wp:comment") {
             let ctype = cm.child_text("wp:comment_type").trim().to_string();
@@ -762,6 +790,7 @@ fn push_markdown_article(
         url_path,
         categories,
         tags,
+        fields: Vec::new(),
     });
     Ok(())
 }
@@ -1663,6 +1692,13 @@ pub async fn run_import(
                 rep.contents_imported += 1;
                 if c.source_id != 0 {
                     cid_map.insert(c.source_id, new_id);
+                }
+                if !c.fields.is_empty() {
+                    if let Ok(norm) = repo::normalize_fields(&c.fields) {
+                        if !norm.is_empty() {
+                            let _ = repo::fields_set(db, new_id, &norm).await;
+                        }
+                    }
                 }
                 let mut mids: Vec<i64> = Vec::new();
                 for name in &c.categories {

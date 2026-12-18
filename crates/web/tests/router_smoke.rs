@@ -77,7 +77,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").contains("no-store"));
     let txt = body_text(resp).await;
     let ver_key = format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"));
-    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":4", ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
+    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":5", ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
         assert!(txt.contains(key), "healthz 缺字段 {key}：{txt}");
     }
 
@@ -560,4 +560,185 @@ async fn import_wxr_dry_run_dedupe_and_comment_threads() {
     assert_eq!(rep.comments_skipped, 2);
     let (_, total) = repo::comments_admin(&st.db, None, Some(post.id), None, 10, 0).await.unwrap();
     assert_eq!(total, 2, "重复导入不应增加评论");
+}
+
+// ---------------------------------------------------------------------------
+// schema 5：自定义字段 + 修订版本（API 读写、历史、回滚、导出导入）
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn api_fields_revisions_restore_and_json_import_roundtrip() {
+    use pagella_core::repo;
+    let tmp = TempDir::new("fields");
+    let cfg = test_config(&tmp.0);
+    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let app = build_router(st.clone());
+    let admin = repo::user_create(&st.db, "Admin", "admin", "a@example.com", "x", "admin", "UTC").await.unwrap();
+    let (tok, _) = issue_token(&st.db, admin, "字段测试", 0).await;
+
+    // 1) 创建带自定义字段的文章
+    let resp = api_send(
+        &app,
+        "POST",
+        "/api/v1/posts",
+        Some(&tok),
+        Some(r##"{"title":"字段第一版","text":"正文一","status":"publish","slug":"field-post","fields":{"subtitle":"副标题","rating":5}}"##),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let txt = body_text(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    let id = v["item"]["id"].as_i64().unwrap();
+    assert_eq!(v["item"]["fields"]["subtitle"], "副标题", "{txt}");
+    assert_eq!(v["item"]["fields"]["rating"], "5", "数字应转成字符串：{txt}");
+
+    // 列表也带 fields
+    let resp = api_send(&app, "GET", "/api/v1/posts", Some(&tok), None).await;
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"subtitle\":\"副标题\""), "列表缺 fields：{txt}");
+
+    // 2) PATCH 更新正文与字段 → 旧版本自动进入修订历史
+    let resp = api_send(
+        &app,
+        "PATCH",
+        &format!("/api/v1/posts/{id}"),
+        Some(&tok),
+        Some(r#"{"title":"字段第二版","text":"正文二","fields":{"subtitle":"新副标题","mood":"平静"}}"#),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(v["item"]["fields"]["subtitle"], "新副标题", "{txt}");
+    assert_eq!(v["item"]["fields"]["mood"], "平静", "{txt}");
+    assert!(v["item"]["fields"].get("rating").is_none(), "fields 应整体替换：{txt}");
+
+    let resp = api_send(&app, "GET", &format!("/api/v1/posts/{id}/revisions"), Some(&tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    let rv: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(rv["total"], 1, "第一次更新后应有 1 条历史：{txt}");
+    let rev1_id = rv["items"][0]["id"].as_i64().unwrap();
+    assert_eq!(rv["items"][0]["title_raw"], "字段第一版");
+    assert_eq!(rv["items"][0]["fields"]["subtitle"], "副标题");
+    assert_eq!(rv["items"][0]["fields"]["rating"], "5");
+
+    // 无效字段（类型错 / 名称含空白）→ 400
+    let resp = api_send(&app, "PATCH", &format!("/api/v1/posts/{id}"), Some(&tok), Some(r#"{"fields":["x"]}"#)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let resp = api_send(&app, "PATCH", &format!("/api/v1/posts/{id}"), Some(&tok), Some(r#"{"fields":{"bad name":"x"}}"#)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"invalid\""), "{txt}");
+
+    // 3) 再改一次（不带 fields：保留现有字段）→ 历史 2 条
+    let resp = api_send(&app, "PATCH", &format!("/api/v1/posts/{id}"), Some(&tok), Some(r#"{"title":"字段第三版","text":"正文三"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(v["item"]["fields"]["subtitle"], "新副标题", "未给 fields 应保留：{txt}");
+    let resp = api_send(&app, "GET", &format!("/api/v1/posts/{id}/revisions"), Some(&tok), None).await;
+    let txt = body_text(resp).await;
+    let rv: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(rv["total"], 2, "{txt}");
+
+    // 4) 回滚到第一版：标题/正文/字段回到第一版，回滚前的第三版进入历史
+    let resp = api_send(&app, "POST", &format!("/api/v1/posts/{id}/revisions/{rev1_id}/restore"), Some(&tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(v["item"]["title"], "字段第一版", "{txt}");
+    assert_eq!(v["item"]["text"], "正文一", "{txt}");
+    assert_eq!(v["item"]["fields"]["subtitle"], "副标题", "{txt}");
+    assert_eq!(v["item"]["fields"]["rating"], "5", "{txt}");
+    let resp = api_send(&app, "GET", &format!("/api/v1/posts/{id}/revisions"), Some(&tok), None).await;
+    let txt = body_text(resp).await;
+    let rv: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    assert_eq!(rv["total"], 3, "回滚前应把当前版本存入历史：{txt}");
+    assert_eq!(rv["items"][0]["title_raw"], "字段第三版", "{txt}");
+
+    // 不存在的修订 → 404
+    let resp = api_send(&app, "POST", &format!("/api/v1/posts/{id}/revisions/999999/restore"), Some(&tok), None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 5) 导出 → 导入（JSON 往返）：自定义字段随导出带走
+    let fields = repo::fields_for_content(&st.db, id).await.unwrap();
+    let out = serde_json::json!({
+        "version": "test",
+        "contents": [{
+            "id": 1, "type": "post", "title": "字段第一版", "slug": "field-copy",
+            "status": "publish", "text": "正文一", "created_at": 100, "modified_at": 200,
+            "allow_comment": 1, "template": "", "sort_order": 0, "url_path": ""
+        }],
+        "metas": [], "relationships": [], "comments": [],
+        "fields": fields.iter().map(|f| serde_json::json!({"cid": 1, "name": f.name, "value": f.value})).collect::<Vec<_>>(),
+    });
+    let tz = pagella_core::util::tz_parse("UTC").unwrap();
+    let bundle = pagella_web::import::parse_pagella_json(&out, tz).expect("解析导出 JSON");
+    assert_eq!(bundle.contents.len(), 1);
+    let rep = pagella_web::import::run_import(&st, &bundle, admin, "test", false).await.unwrap();
+    assert_eq!(rep.contents_imported, 1);
+    let copied = repo::content_by_slug(&st.db, "post", "field-copy").await.unwrap().expect("应导入副本");
+    let cf = repo::fields_for_content(&st.db, copied.id).await.unwrap();
+    assert_eq!(cf.len(), 2, "导入应带上自定义字段：{cf:?}");
+    assert!(cf.iter().any(|f| f.name == "subtitle" && f.value == "副标题"));
+    assert!(cf.iter().any(|f| f.name == "rating" && f.value == "5"));
+
+    // 6) 删除内容：字段与修订一并清理
+    let resp = api_send(&app, "DELETE", &format!("/api/v1/posts/{id}"), Some(&tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(repo::fields_for_content(&st.db, id).await.unwrap().is_empty());
+    assert_eq!(repo::revisions_count(&st.db, id).await.unwrap(), 0);
+}
+
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
+    std::fs::create_dir_all(dst).expect("创建目录");
+    for entry in std::fs::read_dir(src).expect("读目录") {
+        let entry = entry.expect("目录项");
+        let ty = entry.file_type().expect("文件类型");
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).expect("复制文件");
+        }
+    }
+}
+
+#[tokio::test]
+async fn template_reads_post_fields() {
+    use pagella_core::repo;
+    let tmp = TempDir::new("fields-tpl");
+    // share 拷到临时目录并改一份 post.html，验证前台模板能读到 post.fields（含中文键、连字符键与顶层 fields）
+    let share = tmp.0.join("share");
+    copy_dir_all(&share_dir(), &share);
+    let post_tpl = share.join("themes").join("default").join("post.html");
+    let src = std::fs::read_to_string(&post_tpl).expect("读 post.html");
+    let marker = "<p id=\"f-tpl\">{{ post.fields.subtitle }}|{{ post.fields[\"中文键\"] }}|{{ post.fields[\"x-y\"] }}|{{ fields.mood }}</p>\n{% endblock %}\n{% block scripts %}";
+    let patched = src.replacen("{% endblock %}\n{% block scripts %}", marker, 1);
+    assert_ne!(src, patched, "post.html 未找到插入点（模板结构变了？）");
+    std::fs::write(&post_tpl, &patched).expect("写 post.html");
+
+    let cfg = test_config(&tmp.0);
+    let st = AppState::bootstrap(cfg, share).await.expect("bootstrap");
+    let app = build_router(st.clone());
+    let admin = repo::user_create(&st.db, "Admin", "admin", "admin@example.com", "x", "admin", "UTC").await.unwrap();
+    let (tok, _) = issue_token(&st.db, admin, "模板字段", 0).await;
+    let resp = api_send(
+        &app,
+        "POST",
+        "/api/v1/posts",
+        Some(&tok),
+        Some(r##"{"title":"模板读字段","text":"正文","status":"publish","slug":"field-tpl","fields":{"subtitle":"副标题值","中文键":"中文字段值","x-y":"连字符值","mood":"平静"}}"##),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = send(&app, Request::builder().uri("/field-tpl/").body(Body::empty()).unwrap()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(
+        txt.contains("副标题值|中文字段值|连字符值|平静"),
+        "模板未读到自定义字段：{}",
+        &txt[..txt.len().min(400)]
+    );
 }

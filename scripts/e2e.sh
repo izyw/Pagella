@@ -458,6 +458,71 @@ need "后台工具页导入 → 303" "$C" "303"
 need "后台导入跳转工具页" "$(hdr location)" "/admin/tools?m=imported"
 C=$(api GET "/admin/tools?m=imported" -b "$JAR"); need "工具页显示导入完成" "$C" "200"; need "工具页导入卡片含四种来源" "$(body)" "Typecho .dat"
 
+# ---------- 0.6.12：自定义字段 + 修订版本 ----------
+echo "[3/3++] 自定义字段与修订版本"
+# 1) 后台表单新建文章，带两个自定义字段
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+  --data-urlencode "title=字段测试文章" --data-urlencode "slug=fields-e2e" \
+  --data-urlencode "text=第一版正文" --data-urlencode "status=publish" --data-urlencode "allow_comment=1" \
+  --data-urlencode "fkey_0=subtitle" --data-urlencode "fval_0=副标题" \
+  --data-urlencode "fkey_1=rating" --data-urlencode "fval_1=5")
+need "带字段新建文章 → 303" "$C" "303"
+need "新建跳转编辑页（字段）" "$(hdr location)" "/admin/posts/"
+FID=$(hdr location | sed 's#.*/posts/##; s#?.*##')
+C=$(api GET "/admin/posts/$FID" -b "$JAR"); need "编辑页 → 200" "$C" "200"
+need "编辑页回显字段名 subtitle" "$(body)" 'name="fkey_'
+need "编辑页回显字段值「副标题」" "$(body)" 'value="副标题"'
+need "编辑页显示历史版本入口（0 条）" "$(body)" "历史版本（0）"
+C=$(api GET "/api/v1/posts/$FID" -H "Authorization: Bearer $TOKEN_API"); need "API 读回字段 → 200" "$C" "200"
+need "API 返回 subtitle 字段" "$(body)" '"subtitle":"副标题"'
+need "API 返回 rating 字段（字符串）" "$(body)" '"rating":"5"'
+C=$(api GET /fields-e2e/); need "带字段文章公开页 → 200" "$C" "200"
+
+# 2) 改标题/正文/字段 → 旧版本进入修订历史
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=$FID" --data-urlencode "type=post" \
+  --data-urlencode "title=字段测试文章改" --data-urlencode "slug=fields-e2e" \
+  --data-urlencode "text=第二版正文" --data-urlencode "status=publish" --data-urlencode "allow_comment=1" \
+  --data-urlencode "fkey_0=subtitle" --data-urlencode "fval_0=新副标题" \
+  --data-urlencode "fkey_1=rating" --data-urlencode "fval_1=4")
+need "带字段更新文章 → 303" "$C" "303"
+C=$(api GET "/admin/posts/$FID" -b "$JAR"); need "编辑页历史版本入口（1 条）" "$(body)" "历史版本（1）"
+C=$(api GET "/admin/posts/$FID/revisions" -b "$JAR"); need "修订历史页 → 200" "$C" "200"
+need "历史里保留旧标题" "$(body)" "字段测试文章"
+need "历史里保留旧字段值" "$(body)" "subtitle=副标题"
+REV_ID=$(grep -o "revisions/[0-9]*/restore" "$TMP/body" | head -1 | grep -o '[0-9]*' || true)
+if [ -n "$REV_ID" ]; then ok "修订历史页给出回滚表单（#$REV_ID）"; else bad "修订历史页未给出回滚表单"; fi
+C=$(api GET "/api/v1/posts/$FID/revisions" -H "Authorization: Bearer $TOKEN_API"); need "API 修订列表 → 200" "$C" "200"
+need "API 修订列表 total=1" "$(body)" '"total":1'
+
+# 3) 回滚到第一版：标题/正文/字段还原，回滚前版本入库
+C=$(api POST "/admin/posts/$FID/revisions/$REV_ID/restore" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+need "回滚 POST → 303" "$C" "303"
+need "回滚跳转编辑页" "$(hdr location)" "/admin/posts/$FID?m=revision_restored"
+C=$(api GET "/admin/posts/$FID?m=revision_restored" -b "$JAR"); need "回滚后编辑页 → 200" "$C" "200"
+need "回滚提示已回滚" "$(body)" "已回滚到所选修订版本"
+need "回滚后标题恢复" "$(body)" 'value="字段测试文章"'
+need "回滚后字段值恢复" "$(body)" 'value="副标题"'
+C=$(api GET "/api/v1/posts/$FID/revisions" -H "Authorization: Bearer $TOKEN_API"); need "回滚前版本已入库（total=2）" "$(body)" '"total":2'
+
+# 4) 删除一条历史版本
+C=$(api POST "/admin/posts/$FID/revisions/$REV_ID/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+need "删除修订 → 303" "$C" "303"
+C=$(api GET "/api/v1/posts/$FID/revisions" -H "Authorization: Bearer $TOKEN_API"); need "删除后修订 total=1" "$(body)" '"total":1'
+
+# 5) API：字段名非法 → 400；PATCH 整体替换字段、fields:null 清空
+C=$(api PATCH "/api/v1/posts/$FID" -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
+  --data-binary '{"fields":{"bad name":"x"}}'); need "字段名含空白 → 400" "$C" "400"
+need "字段非法返回 invalid" "$(body)" '"code":"invalid"'
+C=$(api PATCH "/api/v1/posts/$FID" -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
+  --data-binary '{"fields":{"only":"v"}}'); need "PATCH 替换字段 → 200" "$C" "200"
+need "替换后只剩新字段" "$(body)" '"only":"v"'
+if printf '%s' "$(body)" | grep -q '"subtitle"'; then bad "替换字段后仍残留旧字段"; else ok "替换字段后不残留旧字段"; fi
+C=$(api PATCH "/api/v1/posts/$FID" -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
+  --data-binary '{"fields":null}'); need "fields:null 清空 → 200" "$C" "200"
+need "清空后 fields 为空对象" "$(body)" '"fields":{}'
+
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1
