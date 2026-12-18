@@ -11,7 +11,7 @@ Pagella 是一个开源的博客引擎：一个 Rust 程序 + 一个 SQLite 数�
 
 - `/usr/local/bin/pagella`：前台、后台、命令行三合一的应用二进制
 - Nginx 1.28.0 + ngx_brotli 动态模块 + HTTP/3：负责 HTTPS、压缩与静态页直出（普通访客命中静态页不进 Pagella 进程）
-- `/opt/pagella/share/`：默认主题「纸墨」、后台资源、3 个内置插件（`read-count`、`comment-notify`、`code-copy`）
+- `/opt/pagella/share/`：默认主题「纸墨」、后台资源、4 个内置插件（`read-count`、`comment-notify`、`code-copy`、`comment-guard` 评论广告过滤，均默认不启用）
 - `/etc/nginx/templates/`：Nginx 主配置与 HTTP / HTTPS 两份 server 模板（由容器入口脚本按 `NGINX_CONF` 自动渲染）
 - 默认配置目录 `/etc/pagella`，数据目录 `/var/lib/pagella`（`blog.db`、`static/`、`media/`、`backup/`）
 - Pagella 只监听 `127.0.0.1:8787`（回环），对外由同容器内的 Nginx 监听 80 / 443
