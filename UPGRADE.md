@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.6.10 → 0.6.11：无迁移（Typecho 导入正文归一）
+
+数据库结构与 0.6.10 相同（schema 4），无需迁移，替换二进制或镜像重启即可。本次仅修正 Typecho `.dat` 导入的正文处理：
+
+- 正文以 `<!--markdown-->` 开头的 Markdown 文章：导入时剥掉该标记（与所在行的空行/换行），正文按 Markdown 原样保存。
+- 其余正文按 Typecho 语义作为 HTML，导入时转成 Markdown（与 WordPress WXR 同一套转换规则）。
+- 0.6.10 及更早版本导入过的 Typecho 内容不会自动重写（`<!--markdown-->` 仍残留在 `contents.text`、HTML 仍为 HTML）；页面显示与 0.6.10 相同。如需修正，先删除对应条目或换用新库，再重新执行 `pagella import`。
+- `/healthz` 的 `version` 为 `0.6.11`，`schema` 仍为 `4`。
+
 ## 0.6.9 → 0.6.10：schema 4 自动迁移（应用令牌与 JSON 接口、导入器）
 
 数据库结构从 schema 3 升到 4：新增 `api_tokens` 表，不改动任何既有表与数据。按上面 PATCH 流程替换二进制或镜像后，首次启动（或手工执行 `pagella migrate`）会自动迁移到 schema 4，迁移前仍按既有流程先留一份 `blog.db.bak`；升级前建议先 `pagella backup`。主题接口 1、插件接口 1 不变，配置项无新增必填字段。可见变化与注意事项：

@@ -5,6 +5,9 @@
 //! - `typecho-dat`：Typecho「备份 → 导出」的 `.dat` 二进制备份；
 //! - `markdown`：Markdown 目录或单个 `.md` 文件（YAML front-matter：title/date/slug/draft/tags/categories…）。
 //!
+//! 正文归一：WordPress WXR 的 HTML 正文与 Typecho 中不带 `<!--markdown-->` 标记的 HTML 正文，
+//! 都经 `html_to_markdown` 转成 Markdown；Typecho 带该标记的正文剥掉标记后原样保留。
+//!
 //! 解析（`parse_*` / `load_path`）是纯函数、可单测；落库（`run_import`）复用当前渲染管线与插件过滤器：
 //! 正文按 Markdown 重新渲染 → 摘要 → html_hash；分类/标签按名称合并；评论保留父子关系；
 //! 已存在同 (type, slug) 的内容跳过，但把评论挂到已存在的那篇上。
@@ -355,7 +358,7 @@ pub fn parse_typecho_dat(data: &[u8]) -> Result<ImportBundle> {
             kind: kind.to_string(),
             title: tf(c, "title").trim().to_string(),
             slug: tf(c, "slug").trim().to_string(),
-            text: tf(c, "text").to_string(),
+            text: typecho_content_text(tf(c, "text")),
             status: status.to_string(),
             created_at: created,
             modified_at: modified,
@@ -397,6 +400,46 @@ pub fn parse_typecho_dat(data: &[u8]) -> Result<ImportBundle> {
 
 fn tf<'a>(fields: &'a [(String, String)], key: &str) -> &'a str {
     fields.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()).unwrap_or("")
+}
+
+/// Typecho 正文归一：
+/// - 以 `<!--markdown-->` 开头（允许前面有 BOM / 空白）的是 Markdown，剥掉标记及其所在行后原样保留；
+/// - 其余按 Typecho 语义是 HTML（老编辑器产物），复用与 WordPress 相同的 HTML → Markdown 转换。
+fn typecho_content_text(raw: &str) -> String {
+    let t = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    if let Some(rest) = t.trim_start().strip_prefix("<!--markdown-->") {
+        // 标记所在行的剩余部分；标记独占一行时为空或只有空白
+        let (line_tail, after) = match rest.find('\n') {
+            Some(p) => (&rest[..p], Some(&rest[p + 1..])),
+            None => (rest, None),
+        };
+        if !line_tail.trim().is_empty() {
+            // 标记与正文同一行：去掉紧跟空白，原样保留这一行
+            let mut out = line_tail.trim_start_matches([' ', '\t']).to_string();
+            if let Some(a) = after {
+                out.push('\n');
+                out.push_str(a);
+            }
+            return out;
+        }
+        // 标记独占一行：跳过该行与后续空行，保留正文自身的缩进
+        let mut body = after.unwrap_or("");
+        loop {
+            let (line, nxt) = match body.find('\n') {
+                Some(p) => (&body[..p], Some(&body[p + 1..])),
+                None => (body, None),
+            };
+            if line.trim().is_empty() {
+                match nxt {
+                    Some(n) => body = n,
+                    None => return String::new(),
+                }
+            } else {
+                return body.to_string();
+            }
+        }
+    }
+    html_to_markdown(t)
 }
 
 /// Typecho 缓冲头是 `{"字段": 字节长|null, ...}`，键顺序即字段顺序；
@@ -1150,7 +1193,7 @@ fn decode_one(ent: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTML → Markdown（WordPress 正文）
+// HTML → Markdown（WordPress WXR / Typecho 正文）
 // ---------------------------------------------------------------------------
 
 pub fn html_to_markdown(html: &str) -> String {
@@ -1943,9 +1986,9 @@ mod tests {
         }
         let mut data = Vec::new();
         data.extend_from_slice(b"%TYPECHO_BACKUP_0001%");
-        data.extend_from_slice(&rec(1, &content_fields("5", "Typecho 文章", "tc-post", "## 你好\n\n正文", "post", "1600000000")));
-        data.extend_from_slice(&rec(1, &content_fields("6", "Typecho 页面", "tc-page", "页面内容", "page", "1600000200")));
-        data.extend_from_slice(&rec(1, &content_fields("7", "草稿", "tc-draft", "draft", "post_draft", "1600000300")));
+        data.extend_from_slice(&rec(1, &content_fields("5", "Typecho 文章", "tc-post", "<!--markdown-->\n## 你好\n\n正文", "post", "1600000000")));
+        data.extend_from_slice(&rec(1, &content_fields("6", "Typecho 页面", "tc-page", "<h2>页面标题</h2><p>页面 <strong>内容</strong></p>", "page", "1600000200")));
+        data.extend_from_slice(&rec(1, &content_fields("7", "草稿", "tc-draft", "<p>未完成</p>", "post_draft", "1600000300")));
         data.extend_from_slice(&rec(1, &content_fields("8", "附件", "att", "", "attachment", "1600000400")));
         data.extend_from_slice(&rec(3, &[("mid", "1"), ("name", "分类二"), ("slug", "tech"), ("type", "category"), ("description", ""), ("count", "0"), ("order", "0"), ("parent", "0")]));
         data.extend_from_slice(&rec(3, &[("mid", "2"), ("name", "Rust"), ("slug", "rust"), ("type", "tag"), ("description", ""), ("count", "0"), ("order", "0"), ("parent", "0")]));
@@ -1970,11 +2013,17 @@ mod tests {
         assert_eq!(b.contents[0].title, "Typecho 文章");
         assert_eq!(b.contents[0].slug, "tc-post");
         assert_eq!(b.contents[0].text, "## 你好\n\n正文");
+        assert!(!b.contents[0].text.contains("<!--markdown-->"), "Markdown 标记应已剥离");
         assert_eq!(b.contents[0].status, "publish");
         assert_eq!(b.contents[0].categories, vec!["分类二".to_string()]);
         assert_eq!(b.contents[0].tags, vec!["Rust".to_string()]);
         assert_eq!(b.contents[1].kind, "page");
+        assert!(b.contents[1].text.contains("## 页面标题"), "HTML 标题未转换：{}", b.contents[1].text);
+        assert!(b.contents[1].text.contains("页面 **内容**"), "HTML 行内标记未转换：{}", b.contents[1].text);
+        assert!(!b.contents[1].text.contains("<h2>"), "HTML 标签残留：{}", b.contents[1].text);
         assert_eq!(b.contents[2].status, "draft");
+        assert!(b.contents[2].text.contains("未完成"), "草稿正文丢失：{}", b.contents[2].text);
+        assert!(!b.contents[2].text.contains("<p>"), "草稿 HTML 标签残留：{}", b.contents[2].text);
         assert_eq!(b.comments.len(), 2);
         assert_eq!(b.ignored_comments, 1);
         assert_eq!(b.comments[0].text, "顶楼");
@@ -1985,6 +2034,29 @@ mod tests {
         let mut bad = data.clone();
         bad[20] = b'9';
         assert!(parse_typecho_dat(&bad).is_err());
+    }
+
+    #[test]
+    fn typecho_content_text_strips_marker_and_converts_html() {
+        // Markdown 标记独占首行：剥掉标记与紧随的换行，正文原样保留
+        assert_eq!(typecho_content_text("<!--markdown-->\n# 标题\n\n正文"), "# 标题\n\n正文");
+        assert_eq!(typecho_content_text("<!--markdown-->\r\n\r\n- 甲\n- 乙"), "- 甲\n- 乙");
+        assert_eq!(typecho_content_text("<!--markdown-->\n\n\n# 空行之后"), "# 空行之后");
+        // 标记与正文同一行：只去掉紧跟的空白
+        assert_eq!(typecho_content_text("<!--markdown--> **加粗** 正文"), "**加粗** 正文");
+        // BOM / 前置空行
+        assert_eq!(typecho_content_text("\u{FEFF}<!--markdown-->\n正文"), "正文");
+        assert_eq!(typecho_content_text("\n<!--markdown-->\n正文"), "正文");
+        // 标记独占一行时保留后续 Markdown 缩进（开头缩进代码块）
+        assert_eq!(typecho_content_text("<!--markdown-->\n    code()\n\n说明"), "    code()\n\n说明");
+        // 无标记：按 HTML 转 Markdown
+        let md = typecho_content_text("<h2>小标题</h2><p>段落 <strong>加粗</strong> <a href=\"https://example.com\">链接</a></p>");
+        for needle in ["## 小标题", "段落 **加粗**", "[链接](https://example.com)"] {
+            assert!(md.contains(needle), "HTML → Markdown 缺少 {needle}：\n{md}");
+        }
+        assert!(!md.contains("<h2>") && !md.contains("<a href"), "HTML 标签残留：\n{md}");
+        // 无标记的老纯文本：按纯文本保留
+        assert_eq!(typecho_content_text("普通文字"), "普通文字");
     }
 
     #[test]

@@ -2,6 +2,20 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.11] - 2026-12-18
+
+修复 Typecho `.dat` 导入的正文处理：此前正文原样入库，`<!--markdown-->` 标记残留、HTML 正文也没有转成 Markdown；现在按 Typecho 规则区分 Markdown 与 HTML 分别处理。数据库 schema 不变（仍为 4），主题接口 1、插件接口 1 不变。
+
+### Fixed
+
+- **Typecho `.dat` 导入剥掉 `<!--markdown-->` 标记**：以该标记开头的正文是 Typecho 1.2+ 的 Markdown 文章，导入时剥掉标记及其所在行（兼容 BOM、前置空行、`\r\n` 换行），正文原样保留，不再把 `<!--markdown-->` 写进数据库或渲染结果。
+- **Typecho 的 HTML 正文转为 Markdown**：不带 `<!--markdown-->` 标记的正文按 Typecho 语义是 HTML（老编辑器或手写 HTML 的文章 / 页面 / 草稿），导入时复用与 WordPress WXR 相同的 `html_to_markdown`（标题、加粗斜体、链接、图片、列表、引用、代码、表格等转为 Markdown 语法，`<script>` / `<style>` 剔除），不再把整段 HTML 原样塞进 `contents.text`。
+
+### Notes
+
+- 仅影响之后新导入的内容；用 0.6.10 导入过 Typecho 备份的站点，已有条目的 `contents.text` 不会自动重写（同 slug 重复导入会跳过），需要修正请先删除旧条目或导入到新库后再执行 `pagella import`。
+- 升级无需迁移（schema 仍为 4），替换二进制或镜像重启即可。
+
 ## [0.6.10] - 2026-12-18
 
 数据导入与 JSON 发布接口：新增应用令牌与 `/api/v1` JSON 接口（文章 / 独立页面 CRUD、分类与标签），新增四种来源的内容导入器（命令行与后台工具页共用同一实现）。数据库 schema 3 → 4（新增 `api_tokens` 表，启动时自动迁移）；主题接口 1、插件接口 1 不变。
