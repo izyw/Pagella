@@ -127,11 +127,22 @@ enum ThemeCmd {
 
 #[derive(Subcommand, Debug)]
 enum PluginCmd {
-    /// 列出插件
+    /// 列出插件（内置与已安装；* 表示已启用）
     List,
-    /// 启用插件
+    /// 从 zip 包安装插件（与后台「上传插件」等价；安装后默认不启用）
+    Install {
+        /// 插件 zip 路径（根目录或唯一子目录内含 plugin.toml）
+        zip: String,
+    },
+    /// 删除已安装的用户插件（内置插件不可删除）
+    #[command(alias = "uninstall")]
+    Remove {
+        /// 插件 id
+        id: String,
+    },
+    /// 启用插件（重启服务后生效）
     Enable { id: String },
-    /// 停用插件
+    /// 停用插件（重启服务后生效）
     Disable { id: String },
 }
 
@@ -965,17 +976,52 @@ async fn cmd_plugin(cfg: &Config, op: PluginCmd) -> Result<()> {
     match op {
         PluginCmd::List => {
             for p in state.plugins.list() {
+                let kind = if p.runtime == "process" {
+                    if p.stream { "进程·常驻" } else { "进程" }
+                } else {
+                    "内置原生"
+                };
                 println!(
-                    "{} {:<16} v{:<8} api{} {:<6} {}",
+                    "{} {:<16} v{:<8} api{} {:<6} {:<8} {}",
                     if p.enabled { "*" } else { " " },
                     p.id,
                     p.version,
                     p.api,
                     if p.runnable { "可运行" } else { "不可执行" },
+                    kind,
                     p.name
                 );
             }
             Ok(())
+        }
+        PluginCmd::Install { zip } => {
+            let path = std::path::Path::new(&zip);
+            let bytes = std::fs::read(path)
+                .map_err(|e| anyhow::anyhow!("读取插件包失败（{}）：{e}", path.display()))?;
+            match state.plugins.import_zip(&bytes) {
+                Ok(id) => {
+                    let _ = repo::opt_incr_epoch(&state.db).await;
+                    println!("✓ 已安装插件 {id}（默认未启用；启用：pagella plugin enable {id}，重启服务后生效）");
+                    Ok(())
+                }
+                Err(e) => Err(anyhow::anyhow!("安装失败：{e:#}")),
+            }
+        }
+        PluginCmd::Remove { id } => {
+            if let Some(p) = state.plugins.list().into_iter().find(|x| x.id == id) {
+                if p.builtin {
+                    bail!("内置插件不可删除：{id}（如需关闭请在后台插件页或 `pagella plugin disable {id}` 停用）");
+                }
+            }
+            repo::opt_set(&state.db, &format!("plugin.{id}.enabled"), "0").await?;
+            match state.plugins.delete_plugin(&id) {
+                Ok(()) => {
+                    let _ = repo::opt_incr_epoch(&state.db).await;
+                    println!("✓ 已删除插件 {id}（重启服务后生效；设置保留在 options 中）");
+                    Ok(())
+                }
+                Err(e) => Err(anyhow::anyhow!("删除失败：{e:#}")),
+            }
         }
         PluginCmd::Enable { id } => {
             let Some(p) = state.plugins.list().into_iter().find(|x| x.id == id) else {

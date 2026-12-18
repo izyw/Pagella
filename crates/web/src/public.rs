@@ -381,22 +381,34 @@ pub async fn maintain_share_cache() {
 
 async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
     let rel_raw = percent_decode(rel.trim_start_matches('/'));
-    // URL → share 目录映射：
-    //   /assets/admin/x        → share/admin-assets/x
-    //   /assets/plugins/<id>/x → share/plugins/<id>/assets/x
-    //   /assets/themes/<slug>/x→ share/themes/<slug>/x
-    let rel = if let Some(rest) = rel_raw.strip_prefix("admin/") {
-        format!("admin-assets/{rest}")
+    // URL → 磁盘映射：
+    //   /assets/admin/x         → share/admin-assets/x
+    //   /assets/plugins/<id>/x  → 内置插件 share/plugins/<id>/assets/x；用户插件 <数据目录>/plugins/<id>/assets/x
+    //                             （仅已启用且声明 assets 权限的插件可访问，否则 404）
+    //   /assets/themes/<slug>/x → share/themes/<slug>/x
+    let (rel, p) = if let Some(rest) = rel_raw.strip_prefix("admin/") {
+        let rel = format!("admin-assets/{rest}");
+        let Some(p) = pagella_core::util::safe_join(&st.share_dir, &rel) else {
+            return text_response(StatusCode::NOT_FOUND, "404");
+        };
+        (rel, p)
     } else if let Some(rest) = rel_raw.strip_prefix("plugins/") {
         let mut it = rest.splitn(2, '/');
         let id = it.next().unwrap_or("");
         let f = it.next().unwrap_or("");
-        format!("plugins/{id}/assets/{f}")
+        let Some(base) = st.plugins.asset_dir(id) else {
+            return text_response(StatusCode::NOT_FOUND, "404");
+        };
+        let Some(p) = pagella_core::util::safe_join(&base, f) else {
+            return text_response(StatusCode::NOT_FOUND, "404");
+        };
+        (format!("plugins/{id}/assets/{f}"), p)
     } else {
-        rel_raw.clone()
-    };
-    let Some(p) = pagella_core::util::safe_join(&st.share_dir, &rel) else {
-        return text_response(StatusCode::NOT_FOUND, "404");
+        let rel = rel_raw.clone();
+        let Some(p) = pagella_core::util::safe_join(&st.share_dir, &rel) else {
+            return text_response(StatusCode::NOT_FOUND, "404");
+        };
+        (rel, p)
     };
     let Ok(meta) = tokio::fs::metadata(&p).await else {
         return text_response(StatusCode::NOT_FOUND, "404");

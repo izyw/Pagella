@@ -1,0 +1,92 @@
+id = "comment-guard"
+name = "评论广告过滤（comment-guard）"
+version = "0.1.0"
+api = 1
+author = "Pagella"
+description = "类似 WordPress Akismet / Typecho SmartSpam 的评论广告过滤：按关键词、外链数量、短链域名、联系方式与灌水特征判定，可拒绝提交或转入待审，后台查看拦截统计与最近记录。原生内置（零进程开销），默认不启用，在插件页启用后生效。"
+entry = ""
+hooks = ["filter.comment", "admin.page"]
+capabilities = ["kv", "admin_page"]
+
+[[settings]]
+key = "action"
+type = "select"
+label = "命中规则后的处理方式"
+options = [
+  { value = "reject", label = "直接拒绝（评论者看到提示，不入库）" },
+  { value = "review", label = "转入待审（入库等待后台人工确认）" },
+]
+default = "reject"
+description = "直接拒绝会返回 400 并提示原因；转入待审则评论状态为 waiting，后台「评论 → 待审」可见。"
+
+[[settings]]
+key = "max_links"
+type = "number"
+label = "单条评论最多允许的链接数（超过即判定为广告）"
+default = 1
+description = "只统计评论正文里的 http://、https://、www. 链接；评论表单「网址」栏不计入。"
+
+[[settings]]
+key = "keywords"
+type = "textarea"
+label = "广告关键词黑名单（每行一个，也支持逗号分隔）"
+default = '''
+加微信
+加我微信
+微信号
+加vx
+加v信
+加qq
+qq群
+刷单
+兼职日结
+日结
+代购
+办证
+代开发票
+贷款
+网贷
+博彩
+威尼斯人
+棋牌
+私服
+点击领取
+免费领取
+扫码领取
+优惠券
+低价
+代刷
+成人视频
+色情
+约炮
+看片
+裸聊
+返利
+推广赚钱
+引流
+'''
+description = "匹配前会做全角转半角、去空格与符号、忽略大小写处理，能识别「加 微 信」「加-微-信」这类简单变体。"
+
+[[settings]]
+key = "blocked_domains"
+type = "textarea"
+label = "广告/短链域名黑名单（每行一个）"
+default = '''
+t.cn
+bit.ly
+url.cn
+dwz.cn
+tinyurl.com
+goo.gl
+is.gd
+suo.im
+6url.cn
+'''
+description = "命中评论正文或「网址」栏中的域名（含子域名）即判定为广告。"
+
+[[settings]]
+key = "check_author"
+type = "bool"
+label = "同时检查昵称与网址栏"
+default = 1
+description = "开启后，昵称或网址栏含关键词/手机号也会被判定。"

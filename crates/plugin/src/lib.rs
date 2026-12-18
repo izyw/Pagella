@@ -1,16 +1,20 @@
 //! Pagella 插件系统（§11）。
 //!
 //! 两条执行后端：
-//! - `native`：内置原生插件（read-count / comment-notify / code-copy），进程内调用，
-//!   单次 50ms 超时；
+//! - `native`：内置原生插件（read-count / comment-notify / code-copy / comment-guard），
+//!   进程内调用，单次 50ms 超时；
 //! - `process`：第三方进程插件（`runtime = "process"` 或留空自动判定），`entry` 可为
 //!   `.py` / `.js` / `.php` / `.sh` / 可执行文件，任意语言按 JSON 协议（见 `process.rs`）
-//!   实现钩子，每次调用启动一次子进程，默认 2000ms 超时（清单 `timeout_ms` 可调）。
+//!   实现钩子，默认 2000ms 超时（清单 `timeout_ms` 可调）。清单写 `stream = true` 时使用
+//!   常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲自动回收）；缺省则
+//!   每次钩子调用启动一次子进程（兼容旧插件）。
 //!
 //! 钩子名、权限枚举、宿主 API 与 `wit/pagella-plugin.wit` 保持一致；声明
 //! `runtime = "wasm"` 或 `entry` 为 `.wasm` 的插件会被列出但标记 `runnable=false`
 //! （WASM 组件运行时尚未接入）。
 
+pub mod comment_guard;
+pub mod httpc;
 pub mod manifest;
 pub mod process;
 
@@ -116,6 +120,15 @@ impl HostApi for HostCtx {
         })
     }
 
+    fn kv_incr<'a>(&'a self, key: &'a str, delta: i64) -> BoxFut<'a, Result<i64, String>> {
+        Box::pin(async move {
+            self.require("kv")?;
+            repo::kv_incr(&self.db, &self.plugin_id, key, delta)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
     fn kv_list_prefix<'a>(
         &'a self,
         prefix: &'a str,
@@ -152,16 +165,14 @@ impl HostApi for HostCtx {
     fn http_get<'a>(&'a self, url: &'a str) -> BoxFut<'a, Result<String, String>> {
         Box::pin(async move {
             self.require("http")?;
-            let _ = url;
-            Err("capability http: 当前构建未链接 HTTP 客户端，http-get 不可用".to_string())
+            httpc::request("GET", url, None).await
         })
     }
 
     fn http_post<'a>(&'a self, url: &'a str, body: &'a str) -> BoxFut<'a, Result<String, String>> {
         Box::pin(async move {
             self.require("http")?;
-            let _ = (url, body);
-            Err("capability http: 当前构建未链接 HTTP 客户端，http-post 不可用".to_string())
+            httpc::request("POST", url, Some(body)).await
         })
     }
 
@@ -255,12 +266,8 @@ impl NativePlugin for ReadCount {
                         return Ok(None);
                     };
                     let key = format!("views:{cid}");
-                    let cur = host
-                        .kv_get(&key)
-                        .await?
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    host.kv_set(&key, &(cur + 1).to_string()).await?;
+                    // 原子自增：高并发浏览同一篇文章不丢计数（0.7.3 起）
+                    host.kv_incr(&key, 1).await?;
                     Ok(None)
                 }
                 sdk::HOOK_ADMIN_PAGE => {
@@ -427,6 +434,7 @@ pub fn builtin_handler(id: &str) -> Option<Arc<dyn NativePlugin>> {
         "read-count" => Some(Arc::new(ReadCount)),
         "comment-notify" => Some(Arc::new(CommentNotify)),
         "code-copy" => Some(Arc::new(CodeCopy)),
+        "comment-guard" => Some(Arc::new(comment_guard::CommentGuard)),
         _ => None,
     }
 }
@@ -485,6 +493,9 @@ pub struct PluginInfo {
     /// 不可执行原因（空串表示可执行）。
     #[serde(default)]
     pub reason: String,
+    /// 进程插件是否声明了 `stream = true`（常驻工作进程）。
+    #[serde(default)]
+    pub stream: bool,
 }
 
 struct PluginSet {
@@ -611,8 +622,21 @@ impl PluginEngine {
                 dir: e.dir.display().to_string(),
                 runtime: e.runtime.clone(),
                 reason: e.reason.clone(),
+                stream: e.runtime == "process" && e.manifest.stream.unwrap_or(false),
             })
             .collect()
+    }
+
+    /// 已启用且可执行、并声明了 `assets` 权限的插件资源目录（内置：`share/plugins/<id>/assets`；
+    /// 用户插件：`<数据目录>/plugins/<id>/assets`）。未启用或未声明 `assets` 返回 None。
+    pub fn asset_dir(&self, id: &str) -> Option<PathBuf> {
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let e = set
+            .entries
+            .iter()
+            .find(|e| e.manifest.id == id && e.enabled && e.handler.is_some() && e.caps.contains("assets"))?;
+        let base = if e.builtin { &self.builtin_dir } else { &self.user_dir };
+        Some(base.join(id).join("assets"))
     }
 
     /// 是否有已启用且可执行的插件挂载了指定钩子。热路径先问这一句，无插件时直接跳过
@@ -734,6 +758,7 @@ impl PluginEngine {
             "admin_mail": admin_mail.unwrap_or_default(),
             "version": pagella_core::version::APP_VERSION,
             "theme": opts.get("theme").cloned().unwrap_or_else(|| "default".to_string()),
+            "timezone": opts.get("site_timezone").cloned().unwrap_or_else(|| "UTC".to_string()),
         });
         v.to_string()
     }
@@ -767,6 +792,10 @@ impl PluginEngine {
         }
         let handler = e.handler.as_ref()?;
         if !e.manifest.hooks.iter().any(|h| h == hook) {
+            return None;
+        }
+        // 定时钩子需要同时声明 cron 权限（与 admin.page 需 admin_page 权限同一规则）
+        if hook == sdk::HOOK_ACTION_CRON_DAILY && !e.caps.contains("cron") {
             return None;
         }
         if now() < e.open_until.load(Ordering::Relaxed) {

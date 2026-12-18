@@ -1,20 +1,55 @@
 #!/usr/bin/env python3
-"""Pagella 进程插件示例（Python 3，仅用标准库）。
+"""Pagella 常驻进程插件示例（Python 3，仅用标准库）。
 
-协议：宿主每次钩子调用启动一次本脚本，stdin 传入一个 JSON 请求，stdout 输出一个 JSON 响应。
+清单写 stream = true 时，宿主不再为每次钩子调用启动新进程，而是复用常驻工作进程
+（空闲 120 秒回收，最多 4 个并发进程），双方逐行 JSON 收发：
 
-请求字段：
-  api, plugin_id, hook, input, settings, site, kv（仅声明 capabilities=["kv"] 时提供）
+  宿主 → 插件：一行请求 JSON {"api", "plugin_id", "hook", "input", "settings", "site", "stream": true}
+  插件 → 宿主：一行 {"call": {"id": 1, "op": "kv_incr", "key": "views:12", "delta": 1}}
+  宿主 → 插件：一行 {"call_result": {"id": 1, "ok": true, "value": 3}}
+  插件 → 宿主：一行最终响应 JSON（output / kv_set / kv_incr / kv_delete / log）
 
-响应字段（都可选）：
-  output      过滤钩子的改写结果；字符串直接使用，对象按字段读取（如 {"html": "..."}）
-  kv_set      {key: value}，写回插件 KV（需 kv 权限）
-  kv_delete   [key, ...]，删除插件 KV（需 kv 权限）
-  log         [{"level": "info", "message": "..."}]，写入插件日志
+说明：
+  - 每行必须完整且以换行结尾，处理完一条请求后再读下一条（不要把多个请求并发处理）。
+  - 宿主回调（call）只在常驻模式可用，op 有 kv_get / kv_set / kv_incr / kv_delete /
+    kv_list / http_get / http_post / mail_send，受插件 capabilities 限制，单次调用最多 32 个。
+  - 不走回调也能直接写结果：响应里带 "kv_incr": {"键": 增量}，由宿主原子自增，并发下不丢计数。
+  - 出错写 stderr 并以非零码退出，宿主会记入插件日志并触发熔断；常驻进程退出后下次调用会自动重建。
 """
 import json
 import re
 import sys
+
+
+class Host:
+    """常驻模式下向宿主发起回调（按 id 匹配，跳过无关行）。"""
+
+    def __init__(self):
+        self.seq = 0
+
+    def call(self, op, **args):
+        self.seq += 1
+        cid = self.seq
+        msg = {"call": {"id": cid, "op": op}}
+        msg["call"].update(args)
+        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                raise EOFError("宿主已关闭连接")
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            res = obj.get("call_result")
+            if isinstance(res, dict) and res.get("id") == cid:
+                if not res.get("ok"):
+                    raise RuntimeError(res.get("error") or "宿主回调失败")
+                return res.get("value")
+
+
+HOST = Host()
 
 
 def view_counts(kv):
@@ -54,14 +89,9 @@ def handle(req):
         if pid is None:
             return {}
         key = f"views:{pid}"
-        try:
-            prev = int(kv.get(key) or 0)
-        except ValueError:
-            prev = 0
-        return {
-            "kv_set": {key: str(prev + 1)},
-            "log": [{"level": "info", "message": f"post {pid} 访问计数 -> {prev + 1}"}],
-        }
+        # 回调宿主做原子自增：并发浏览同一篇文章也不会丢计数
+        n = HOST.call("kv_incr", key=key, delta=1)
+        return {"log": [{"level": "info", "message": f"post {pid} 访问计数 -> {n}"}]}
 
     if hook == "admin.page":
         rows = view_counts(kv)
@@ -81,13 +111,20 @@ def handle(req):
 
 
 def main():
-    try:
-        req = json.load(sys.stdin)
-        resp = handle(req)
-    except Exception as exc:  # 出错写 stderr 并以非零码退出，宿主会记入插件日志并触发熔断
-        sys.stderr.write(f"demo-ext-link error: {exc}\n")
-        sys.exit(1)
-    json.dump(resp, sys.stdout, ensure_ascii=False)
+    # 常驻模式：逐行读取请求，逐行写回响应，直到 stdin 关闭
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            resp = handle(req)
+        except Exception as exc:  # 出错写 stderr 并以非零码退出
+            sys.stderr.write(f"demo-ext-link error: {exc}\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":

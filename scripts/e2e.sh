@@ -252,6 +252,7 @@ else
     PLIST=$(body)
     need "插件列表出现 demo-ext-link" "$PLIST" "demo-ext-link"
     need "示例插件识别为进程插件" "$PLIST" "进程插件"
+    need "示例插件清单 stream = true → 标为常驻" "$PLIST" "进程插件·常驻"
     if printf '%s' "$PLIST" | grep -q '不可执行：'; then
       bad "示例插件被标记不可执行：$(printf '%s' "$PLIST" | grep -o '不可执行：[^<"]*' | head -1)"
     else
@@ -269,9 +270,12 @@ else
     done
     need "启用插件后文章页 → 200" "$C" "200"
     need "启用即生效（未重新保存文章）：外链 a 标签带 target=_blank" "$A_TAG" 'target="_blank"'
+    C=$(api GET /plugin-test/)
+    need "常驻插件启用后文章页 → 200" "$C" "200"
     C=$(api GET /admin/ext/demo-ext-link/ -b "$JAR")
     need "插件扩展页 /admin/ext/… → 200" "$C" "200"
     need "扩展页由插件产出（访问计数）" "$(body)" "浏览次数"
+    need "扩展页读到访问计数（常驻进程回调 kv_incr 写入）" "$(body)" "<td>$PID</td>"
     C=$(api POST /admin/plugins/demo-ext-link/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
     need "停用示例插件 → 303" "$C" "303"
     # 停用后同样自动重放：外链恢复为不带 target=_blank
@@ -291,14 +295,44 @@ else
     need "删除示例插件 → 303" "$C" "303"
     C=$(api GET /admin/plugins -b "$JAR")
     if printf '%s' "$(body)" | grep -q 'demo-ext-link'; then bad "删除后插件列表仍出现 demo-ext-link"; else ok "删除后插件列表不含 demo-ext-link"; fi
+    # CLI 插件管理（0.7.3）：install / list / remove
+    OUT=$("$BIN" --config "$TMP/config.toml" plugin install "$TMP/plugin-demo.zip" 2>&1)
+    need "CLI plugin install → 已安装插件 demo-ext-link" "$OUT" "已安装插件 demo-ext-link"
+    OUT=$("$BIN" --config "$TMP/config.toml" plugin list 2>&1)
+    DEMO_LINE=$(printf '%s\n' "$OUT" | grep 'demo-ext-link' | head -1 || true)
+    need "CLI plugin list 标为进程·常驻（stream = true）" "$DEMO_LINE" "进程·常驻"
+    if printf '%s' "$DEMO_LINE" | grep -q '^\*'; then bad "CLI 安装的插件不应默认启用"; else ok "CLI 安装的插件默认未启用"; fi
+    OUT=$("$BIN" --config "$TMP/config.toml" plugin remove demo-ext-link 2>&1)
+    need "CLI plugin remove → 已删除插件 demo-ext-link" "$OUT" "已删除插件 demo-ext-link"
+    OUT=$("$BIN" --config "$TMP/config.toml" plugin list 2>&1)
+    if printf '%s\n' "$OUT" | grep -q 'demo-ext-link'; then bad "CLI 删除后列表仍含 demo-ext-link"; else ok "CLI 删除后插件列表不含 demo-ext-link"; fi
   else
     bad "打包 examples/plugin-demo 失败"
   fi
 fi
 
-# ---------- 0.7.2：评论广告过滤插件 comment-guard（filter.comment / admin.page） ----------
-echo "[3/3+++] 评论广告过滤插件 comment-guard"
-if [ -n "$PYEXE" ] && pack_zip "$TMP/plugin-comment-guard.zip" "$ROOT/examples/plugin-comment-guard"; then
+# ---------- 0.7.3：内置评论广告过滤插件 comment-guard（filter.comment / admin.page，默认不启用） ----------
+echo "[3/3+++] 内置评论广告过滤插件 comment-guard"
+if [ -n "$PYEXE" ]; then
+  card_of() { # card_of <插件 id>：从 $TMP/body（插件列表页）抽出该插件卡片的徽标片段
+    "$PYEXE" - "$1" "$TMP/body" <<'PY'
+import re, sys
+pid, html = sys.argv[1], open(sys.argv[2], encoding="utf-8", errors="replace").read()
+m = re.search(r'<h2>[^<]*<span class="mono muted">' + re.escape(pid) + r' v[^<]*</span></h2><div>(.*?)</div></div>', html, re.S)
+print(m.group(1) if m else "")
+PY
+  }
+  C=$(api GET /admin/plugins -b "$JAR")
+  need "插件列表出现内置 comment-guard" "$(body)" "comment-guard"
+  CARD=$(card_of comment-guard)
+  need "内置 comment-guard 默认未启用（未启用 · 内置 · 原生内置）" "$CARD" '<span class="tag">未启用</span><span class="tag">内置</span><span class="tag">原生内置</span>'
+  OUT=$("$BIN" --config "$TMP/config.toml" plugin list 2>&1)
+  CG_LINE=$(printf '%s\n' "$OUT" | grep 'comment-guard' | head -1 || true)
+  need "CLI plugin list 标为内置原生" "$CG_LINE" "内置原生"
+  if printf '%s' "$CG_LINE" | grep -q '^\*'; then bad "内置 comment-guard 不应默认启用"; else ok "内置 comment-guard 默认未启用（CLI 列表）"; fi
+  OUT=$("$BIN" --config "$TMP/config.toml" plugin remove comment-guard 2>&1); RC=$?
+  if [ "$RC" != "0" ] && printf '%s' "$OUT" | grep -qF '内置插件不可删除'; then ok "CLI plugin remove 内置插件被拒"; else bad "CLI plugin remove 内置插件未被拒（rc=$RC，输出：$(printf '%s' "$OUT" | head -c 160)）"; fi
+
   # 一次测试内要连发多条评论：临时把评论间隔设为 0（其余站点设置保持默认值）
   C=$(api POST /admin/options/save -b "$JAR" \
     --data-urlencode "csrf_token=$TOK" --data-urlencode "site_name=端到端测试" --data-urlencode "site_url=$BASE" \
@@ -310,12 +344,11 @@ if [ -n "$PYEXE" ] && pack_zip "$TMP/plugin-comment-guard.zip" "$ROOT/examples/p
     --data-urlencode "rss_items=20" --data-urlencode "sitemap_enabled=1" --data-urlencode "maintenance_mode=0")
   need "关闭评论间隔（测试用）→ 303" "$C" "303"
 
-  C=$(api POST /admin/plugins/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/plugin-comment-guard.zip")
-  need "上传 comment-guard → 303" "$C" "303"
-  C=$(api GET /admin/plugins -b "$JAR")
-  need "插件列表出现 comment-guard" "$(body)" "comment-guard"
   C=$(api POST /admin/plugins/comment-guard/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
-  need "启用 comment-guard → 303" "$C" "303"
+  need "启用内置 comment-guard → 303" "$C" "303"
+  C=$(api GET /admin/plugins -b "$JAR")
+  CARD=$(card_of comment-guard)
+  need "启用后卡片显示已启用" "$CARD" '<span class="tag ok">已启用</span>'
 
   # 公开页评论表单：无状态 CSRF 令牌 + 时间戳（须早于当前 3 秒以上）
   C=$(api GET /plugin-test/)
@@ -381,13 +414,13 @@ if [ -n "$PYEXE" ] && pack_zip "$TMP/plugin-comment-guard.zip" "$ROOT/examples/p
   need "停用后同样内容 → 303 放行" "$C" "303"
   need "停用后直接通过（不再转待审）" "$(hdr location)" "#comment-"
 
-  # 8) 删除插件
+  # 8) 内置插件不可删除
   C=$(api POST /admin/plugins/comment-guard/delete -b "$JAR" --data-urlencode "csrf_token=$TOK")
-  need "删除 comment-guard → 303" "$C" "303"
+  need "删除内置 comment-guard → 提示不可删除" "$(body)" "内置插件不可删除"
   C=$(api GET /admin/plugins -b "$JAR")
-  if printf '%s' "$(body)" | grep -q 'comment-guard'; then bad "删除后插件列表仍出现 comment-guard"; else ok "删除后插件列表不含 comment-guard"; fi
+  need "删除被拒后插件列表仍含 comment-guard" "$(body)" "comment-guard"
 else
-  skip "无 python/zip，跳过评论广告过滤插件断言"
+  skip "无 python，跳过内置 comment-guard 断言"
 fi
 
 if pack_zip "$TMP/theme-mini.zip" "$ROOT/examples/theme-mini"; then

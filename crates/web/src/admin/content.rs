@@ -1442,7 +1442,11 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
     let list = a.st.plugins.list();
     let mut cards = String::new();
     for p in &list {
-        let runtime_tag = if p.runtime == "process" { "进程插件" } else { "原生内置" };
+        let runtime_tag = if p.runtime == "process" {
+            if p.stream { "进程插件·常驻" } else { "进程插件" }
+        } else {
+            "原生内置"
+        };
         let reason_tag = if p.runnable {
             String::new()
         } else {
@@ -1498,7 +1502,7 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
         cards.push_str("<div class=\"card\"><p class=\"muted\">未发现插件。内置插件位于 share/plugins，用户插件位于数据目录 plugins/。</p></div>");
     }
     let body = format!(
-        "<div class=\"card\"><h2>上传插件（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于数据目录 plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），每次钩子调用按 JSON 协议（见 docs/plugin-dev.md）启动子进程，默认 2000ms 超时；entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p><form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传插件</button></form></div>{cards}",
+        "<div class=\"card\"><h2>上传插件（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于数据目录 plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p><form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传插件</button></form></div>{cards}",
         csrf = a.form_hidden(),
         cards = cards
     );
@@ -1690,7 +1694,15 @@ pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
         dir = esc(&p.dir),
         entry = esc(if p.entry.is_empty() { "（无）" } else { &p.entry }),
         run = if p.runnable {
-            if p.runtime == "process" { "是（外部进程：每次钩子调用启动一次子进程）".to_string() } else { "是（内置原生处理器）".to_string() }
+            if p.runtime == "process" {
+                if p.stream {
+                    "是（外部进程·常驻：stream = true，逐行 JSON 复用工作进程，可回调宿主）".to_string()
+                } else {
+                    "是（外部进程：每次钩子调用启动一次子进程；清单写 stream = true 可改用常驻进程）".to_string()
+                }
+            } else {
+                "是（内置原生处理器，进程内调用，零子进程开销）".to_string()
+            }
         } else {
             format!("否（{}：{}）", if p.runtime == "native" { "原生" } else { "进程" }, p.reason)
         },

@@ -1,11 +1,13 @@
-id = "comment-guard"
-name = "评论广告过滤（comment-guard）"
+id = "comment-guard-demo"
+name = "评论广告过滤（Python 常驻示例）"
 version = "0.1.0"
 api = 1
 author = "Pagella 示例"
-description = "类似 WordPress Akismet / Typecho SmartSpam 的评论广告过滤：按关键词、外链数量、短链域名、联系方式与灌水特征判定，可拒绝提交或转入待审，后台查看拦截统计与最近记录。"
+description = "与内置插件 comment-guard 同规则的 Python 常驻进程示例（stream = true）：按关键词、外链数量、短链域名、联系方式与灌水特征判定，可拒绝提交或转入待审，后台查看拦截统计与最近记录。日常使用请直接启用内置 comment-guard，无需安装本示例。"
 entry = "plugin.py"
 runtime = "process"
+# 常驻工作进程：逐行 JSON 复用同一子进程，统计通过宿主回调 kv_incr 原子自增
+stream = true
 hooks = ["filter.comment", "admin.page"]
 capabilities = ["kv", "admin_page"]
 timeout_ms = 1500

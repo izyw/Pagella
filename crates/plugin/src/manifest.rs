@@ -70,6 +70,10 @@ pub struct PluginManifest {
     /// 进程插件单次调用超时（毫秒，默认 2000，范围 100–5000）；原生插件固定 50ms。
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// 进程插件是否使用常驻工作进程（逐行 JSON 复用同一子进程，可双向回调宿主）。
+    /// 缺省 false：每次钩子调用启动一次子进程（兼容旧插件）。
+    #[serde(default)]
+    pub stream: Option<bool>,
 }
 
 fn default_version() -> String {
@@ -146,5 +150,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.settings_defaults().get("a").unwrap(), "3");
+        assert_eq!(m.stream, None);
+        let m = PluginManifest::parse("id=\"ok-2\"\napi=1\nentry=\"plugin.py\"\nstream=true").unwrap();
+        assert_eq!(m.stream, Some(true));
     }
 }

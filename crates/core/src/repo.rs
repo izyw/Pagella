@@ -1361,6 +1361,30 @@ pub async fn kv_set(db: &Db, plugin_id: &str, key: &str, value: &str, expires_at
     Ok(())
 }
 
+/// 原子自增（计数场景）：在单写通道内读旧值 + 写新值，并发调用不丢计数。
+/// 旧值缺失或不是整数时按 0 计；结果为饱和 i64。返回自增后的值。
+pub async fn kv_incr(db: &Db, plugin_id: &str, key: &str, delta: i64) -> Result<i64> {
+    let _g = db.write().await;
+    let cur: Option<String> =
+        sqlx::query_scalar("SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ? AND (expires_at = 0 OR expires_at >= ?)")
+            .bind(plugin_id)
+            .bind(key)
+            .bind(now())
+            .fetch_optional(&db.pool)
+            .await?;
+    let base = cur
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let next = base.saturating_add(delta);
+    sqlx::query("INSERT INTO plugin_kv(plugin_id, key, value, expires_at) VALUES(?,?,?,0) ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value, expires_at = 0")
+        .bind(plugin_id)
+        .bind(key)
+        .bind(next.to_string())
+        .execute(&db.pool)
+        .await?;
+    Ok(next)
+}
+
 pub async fn kv_delete(db: &Db, plugin_id: &str, key: &str) -> Result<()> {
     let _g = db.write().await;
     sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?")
@@ -2325,6 +2349,34 @@ mod tests {
         content_delete(&db, id).await.expect("删除内容");
         assert_eq!(fields_for_content(&db, id).await.expect("字段").len(), 0);
         assert_eq!(revisions_count(&db, id).await.expect("修订"), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn kv_incr_is_atomic_under_concurrency() {
+        let (dir, db) = seed_db("kvincr").await;
+        // 缺失键从 0 起；非整数旧值按 0 计；负数也能自增
+        assert_eq!(kv_incr(&db, "p", "hits", 1).await.expect("首次自增"), 1);
+        kv_set(&db, "p", "bad", "abc", 0).await.expect("写非整数");
+        assert_eq!(kv_incr(&db, "p", "bad", 2).await.expect("非整数按 0"), 2);
+        assert_eq!(kv_incr(&db, "p", "hits", -3).await.expect("负增量"), -2);
+        // 50 个并发自增，结果必须恰好等于 50（不丢计数）
+        let mut tasks = Vec::new();
+        for _ in 0..50 {
+            let db2 = db.clone();
+            tasks.push(tokio::spawn(async move {
+                kv_incr(&db2, "p", "concurrent", 1).await.expect("并发自增")
+            }));
+        }
+        let mut last_vals = Vec::new();
+        for t in tasks {
+            last_vals.push(t.await.expect("join"));
+        }
+        last_vals.sort_unstable();
+        assert_eq!(last_vals, (1..=50).collect::<Vec<i64>>());
+        assert_eq!(kv_get(&db, "p", "concurrent").await.expect("读回").as_deref(), Some("50"));
+        // 不同插件 id 的计数互不影响
+        assert_eq!(kv_incr(&db, "q", "concurrent", 5).await.expect("其它插件"), 5);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

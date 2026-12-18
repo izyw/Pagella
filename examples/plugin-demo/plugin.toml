@@ -3,9 +3,11 @@ name = "外链新窗口（Python 示例插件）"
 version = "0.1.0"
 api = 1
 author = "Pagella 示例"
-description = "Python 写的进程插件示例：正文外链补 target=_blank，统计文章访问次数，并在后台提供扩展页。"
+description = "Python 写的常驻进程插件示例：正文外链补 target=_blank，用宿主回调原子统计文章访问次数，并在后台提供扩展页。"
 entry = "plugin.py"
 runtime = "process"
+# 常驻工作进程：逐行 JSON 复用同一子进程，避免每次钩子调用都启动一次解释器；并支持宿主回调
+stream = true
 hooks = ["filter.content", "action.post.view", "admin.page"]
 capabilities = ["kv", "admin_page"]
 timeout_ms = 1500

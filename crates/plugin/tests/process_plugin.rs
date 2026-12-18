@@ -28,6 +28,15 @@ impl HostApi for StubHost {
             Ok(())
         })
     }
+    fn kv_incr<'a>(&'a self, key: &'a str, delta: i64) -> BoxFut<'a, Result<i64, String>> {
+        Box::pin(async move {
+            let mut g = self.kv.lock().unwrap();
+            let cur = g.get(key).and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+            let next = cur + delta;
+            g.insert(key.to_string(), next.to_string());
+            Ok(next)
+        })
+    }
     fn kv_delete<'a>(&'a self, key: &'a str) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.kv.lock().unwrap().remove(key);
@@ -103,6 +112,9 @@ def main():
         print(json.dumps({"kv_set": {f"views:{pid}": str(prev + 1)}, "log": [{"level": "info", "message": "view"}]}))
     elif hook == "admin.page":
         print(json.dumps({"output": {"status": 200, "content-type": "text/html; charset=utf-8", "body": "<p>note=" + (req.get("settings") or {}).get("note", "") + "</p>"}}))
+    elif hook == "filter.excerpt":
+        # 响应里的 kv_incr：宿主原子自增（不需要 kv 快照）
+        print(json.dumps({"kv_incr": {"oneshot-inc": 3}}))
     elif hook == "action.slow":
         time.sleep(5)
         print("{}")
@@ -180,6 +192,14 @@ async fn process_plugin_filters_actions_and_admin_page() {
         .expect("未处理钩子不报错");
     assert!(none.is_none());
 
+    // 4b) 响应里的 kv_incr：宿主原子自增生效（单次模式同样支持 kv_incr 字段）
+    let none = handler
+        .call(&host, "filter.excerpt", r#"{"post_id":1,"excerpt":"x"}"#)
+        .await
+        .expect("kv_incr 响应不应报错");
+    assert!(none.is_none());
+    assert_eq!(host.kv.lock().unwrap().get("oneshot-inc").map(String::as_str), Some("3"));
+
     // 5) 超时杀进程：清单 timeout_ms=100，慢钩子应在 ~100ms 被截断
     let start = std::time::Instant::now();
     let slow = tokio::time::timeout(
@@ -189,6 +209,123 @@ async fn process_plugin_filters_actions_and_admin_page() {
     .await;
     assert!(slow.is_err(), "慢钩子应被外层超时截断");
     assert!(start.elapsed() < Duration::from_secs(3));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const STREAM_SRC: &str = r#"
+import json, sys, time
+
+n = 0
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    req = json.loads(raw)
+    hook = req.get("hook", "")
+    data = req.get("input") or {}
+    if hook == "filter.content":
+        n += 1
+        print(json.dumps({"output": {"html": str(data.get("html", "")) + "<!--n=%d-->" % n}}), flush=True)
+    elif hook == "filter.title":
+        print(json.dumps({"call": {"id": 7, "op": "kv_incr", "key": "views", "delta": 2}}), flush=True)
+        while True:
+            line = sys.stdin.readline()
+            if not line:
+                sys.exit(1)
+            cr = (json.loads(line) or {}).get("call_result")
+            if cr and cr.get("id") == 7:
+                val = cr.get("value") if cr.get("ok") else "err:" + str(cr.get("error"))
+                print(json.dumps({"output": {"title": str(data.get("title", "")) + ":" + str(val)}}), flush=True)
+                break
+    elif hook == "action.slow":
+        time.sleep(5)
+        print("{}", flush=True)
+    else:
+        print("{}", flush=True)
+"#;
+
+fn setup_stream() -> (PathBuf, std::sync::Arc<dyn NativePlugin>, StubHost) {
+    let dir = std::env::temp_dir().join(format!(
+        "pagella-plugin-stream-test-{}-{}",
+        std::process::id(),
+        pagella_core::util::random_hex(4)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.py"), STREAM_SRC).unwrap();
+    let manifest = PluginManifest::parse(
+        "id = \"probe-stream\"\napi = 1\nentry = \"plugin.py\"\nstream = true\nhooks = [\"filter.content\", \"filter.title\"]\ncapabilities = [\"kv\"]\ntimeout_ms = 200\n",
+    )
+    .unwrap();
+    let handler = process::build_handler(&dir, &manifest).expect("常驻进程处理器应可构建");
+    let host = StubHost {
+        kv: Mutex::new(HashMap::new()),
+        logs: Mutex::new(Vec::new()),
+        settings: vec![],
+        caps: ["kv"].iter().map(|s| s.to_string()).collect(),
+    };
+    (dir, handler, host)
+}
+
+#[tokio::test]
+async fn stream_plugin_reuses_worker_calls_back_and_recovers() {
+    if !python_available() {
+        eprintln!("跳过：本机没有 python/python3");
+        return;
+    }
+    let (dir, handler, host) = setup_stream();
+
+    // 1) 连续两次 filter.content：脚本内计数 n 从 1 递增到 2，说明复用同一个常驻进程
+    let first = handler
+        .call(&host, "filter.content", r#"{"post_id":1,"html":"<p>a</p>"}"#)
+        .await
+        .expect("首调用应成功")
+        .expect("应有改写");
+    assert!(first.contains("<!--n=1-->"), "实际: {first}");
+    let second = handler
+        .call(&host, "filter.content", r#"{"post_id":1,"html":"<p>b</p>"}"#)
+        .await
+        .expect("二次调用应成功")
+        .expect("应有改写");
+    assert!(second.contains("<!--n=2-->"), "复用同一工作进程时计数应到 2，实际: {second}");
+
+    // 2) 回调：filter.title 里发起 kv_incr(id=7)，宿主执行后写回 call_result，插件读到后输出
+    let t1 = handler
+        .call(&host, "filter.title", r#"{"post_id":1,"title":"T"}"#)
+        .await
+        .expect("回调调用应成功")
+        .expect("应有改写");
+    assert!(t1.contains(r#""title":"T:2""#), "实际: {t1}");
+    assert_eq!(host.kv.lock().unwrap().get("views").map(String::as_str), Some("2"));
+    let t2 = handler
+        .call(&host, "filter.title", r#"{"post_id":1,"title":"T"}"#)
+        .await
+        .expect("二次回调调用应成功")
+        .expect("应有改写");
+    assert!(t2.contains(r#""title":"T:4""#), "实际: {t2}");
+    assert_eq!(host.kv.lock().unwrap().get("views").map(String::as_str), Some("4"));
+
+    // 3) 超时杀进程：外层 300ms 截断慢调用（对应引擎的 timeout），被借出的工作进程随之销毁
+    let slow = tokio::time::timeout(Duration::from_millis(300), handler.call(&host, "action.slow", "{}")).await;
+    assert!(slow.is_err(), "慢调用应被超时截断");
+
+    // 4) 恢复：下一次调用自动重建工作进程，计数从 1 重新开始
+    let recovered = handler
+        .call(&host, "filter.content", r#"{"post_id":1,"html":"<p>c</p>"}"#)
+        .await
+        .expect("超时后下一次调用应成功")
+        .expect("应有改写");
+    assert!(recovered.contains("<!--n=1-->"), "重建后计数应从 1 开始，实际: {recovered}");
+
+    // 5) 并发两个调用：池按需扩展（≥2 个工作进程），两个都成功
+    let h = &handler;
+    let hs = &host;
+    let (a, b) = tokio::join!(
+        h.call(hs, "filter.content", r#"{"post_id":2,"html":"<p>x</p>"}"#),
+        h.call(hs, "filter.content", r#"{"post_id":3,"html":"<p>y</p>"}"#)
+    );
+    assert!(a.expect("并发调用 A 应成功").unwrap().contains("<!--n="));
+    assert!(b.expect("并发调用 B 应成功").unwrap().contains("<!--n="));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

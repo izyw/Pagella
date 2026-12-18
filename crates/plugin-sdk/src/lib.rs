@@ -80,6 +80,9 @@ pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait HostApi: Send + Sync {
     fn kv_get<'a>(&'a self, key: &'a str) -> BoxFut<'a, Result<Option<String>, String>>;
     fn kv_set<'a>(&'a self, key: &'a str, value: &'a str) -> BoxFut<'a, Result<(), String>>;
+    /// 原子自增（计数场景，避免「读快照 → 写回」在并发下丢计数）。返回自增后的整数值；
+    /// 旧值缺失或非整数按 0 计。
+    fn kv_incr<'a>(&'a self, key: &'a str, delta: i64) -> BoxFut<'a, Result<i64, String>>;
     fn kv_delete<'a>(&'a self, key: &'a str) -> BoxFut<'a, Result<(), String>>;
     fn kv_list_prefix<'a>(
         &'a self,
