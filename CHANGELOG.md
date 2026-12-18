@@ -27,11 +27,11 @@
 - **默认主题**：接入 `menu('main')` 与 `widget_area`，`<head>` 输出 Open Graph / Twitter Card / JSON-LD，描述优先页面摘要；新增 `.widget` 样式。
 
 ### SEO
-- 默认主题输出 `og:site_name / og:title / og:description / og:type / og:url / og:locale / og:image`、`twitter:card` 与 schema.org `BlogPosting` / `Article` / `WebPage` JSON-LD，canonical 与描述按页面取值。
+- 默认主题输出 `og:site_name / og:title / og:description / og:type / og:url / og:locale / og:image`、`twitter:card` 与 schema.org JSON-LD（文章 `BlogPosting`、插件注册的自定义类型 `Article`、页面 `WebPage`，自定义类型单篇页与 `og:type=article` 按文章处理），canonical 与描述按页面取值。
 - `sitemap.xml` 增补自定义内容类型归档与单篇、自定义分类法术语归档、作者归档；`/healthz` 增加 `content_types` / `taxonomies` 列表。
 
 ### 媒体
-- 媒体元数据：标题 `title`、替代文本 `alt`、说明 `caption`。后台媒体页可展开编辑，`<img alt>` 优先使用 `alt`；API 读写同一字段。
+- 媒体元数据：标题 `title`、替代文本 `alt`、说明 `caption`。后台媒体页可展开编辑，`<img alt>` 优先使用 `alt`；API 读写同一字段。同一张图片在同月重复上传按内容哈希复用已有记录。
 
 ### 评论与通知
 - 后台评论管理新增「编辑 / 回复」：可修改评论正文（`POST /admin/comments/{id}/edit`），或以管理员身份直接回复（`POST /admin/comments/{id}/reply`，自动通过审核、触发通知与 `action.comment.created/approved`，事件带 `admin_reply: true`）。
@@ -48,7 +48,7 @@
 
 ### 插件扩展与生命周期
 - 新钩子：`filter.register`、`filter.theme_region`、`filter.admin_post_save`、`action.cron.task`、`api.route`、`lifecycle.install / upgrade / uninstall`；钩子总数 56（23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期）。
-- 新能力 `api`；新增宿主回调 / 扩展操作（逐项按能力校验）：`query_posts / get_post / list_terms / get_user / entity_meta_get|set|delete / post_fields_set / task_schedule / task_cancel / http_request`。
+- 新能力 `api`；新增宿主回调 / 扩展操作（逐项按能力校验）：`query_posts / get_post / list_terms / get_user / entity_meta_get|set|delete / post_fields_set / task_schedule / task_cancel / http_request`（`get_post` 参数用 `post_id` 或 `slug`，`get_user` 用 `user_id` 或 `slug`——回调信封的 `id` 是配对数，不混入操作参数）。
 - 插件计划任务：`plugin_tasks` 表记录到期时间与周期；任务经 `filter.register` 声明（`crons: [{name, interval_sec}]`，60–2592000 秒）或运行期 `task_schedule` 动态安排，由 5 秒维护循环触发 `action.cron.task`；停用 / 卸载自动清理。
 - 生命周期：首次启用触发 `lifecycle.install`，版本变化触发 `lifecycle.upgrade`（记录 `plugin.<id>.version`）；后台删除插件走 `uninstall_plugin`（`lifecycle.uninstall` → 删目录 → 清理任务与 `plugin.<id>.*` 选项）；扩展页表单处理后可返回 `{"redirect": "/admin/…"}` 让宿主跳转。
 - `filter.admin_post_save`：后台保存内容时调用已启用插件，输入 `{post_id, type, status, fields}`，输出的 `fields` 合并进自定义字段。

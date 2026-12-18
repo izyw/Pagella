@@ -1371,6 +1371,11 @@ pub async fn media_by_id(db: &Db, id: i64) -> Result<Option<Media>> {
     Ok(sqlx::query_as::<_, Media>("SELECT * FROM media WHERE id = ?").bind(id).fetch_optional(&db.pool).await?)
 }
 
+/// 按相对路径查媒体（路径按内容哈希 + 年月生成，同一张图重复上传命中同一条）。
+pub async fn media_by_path(db: &Db, path: &str) -> Result<Option<Media>> {
+    Ok(sqlx::query_as::<_, Media>("SELECT * FROM media WHERE path = ?").bind(path).fetch_optional(&db.pool).await?)
+}
+
 /// 更新媒体元数据（标题 / 替代文本 / 说明）。
 pub async fn media_update_meta(db: &Db, id: i64, title: &str, alt: &str, caption: &str) -> Result<()> {
     let _g = db.write().await;

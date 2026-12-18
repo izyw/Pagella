@@ -199,7 +199,12 @@ async fn dispatch(h: &HostCtx, op: &str, a: &Value) -> Result<Value, String> {
         }
         "get_post" => {
             h.require("content")?;
-            let c: Option<Content> = if let Some(id) = a.get("id").and_then(|x| x.as_i64()) {
+            // 参数名用 post_id（回调信封的顶层 id 是配对用的回调序号，不能占用）
+            let c: Option<Content> = if let Some(id) = a
+                .get("post_id")
+                .and_then(|x| x.as_i64())
+                .or_else(|| a.get("id").and_then(|x| x.as_i64()))
+            {
                 repo::content_by_id(&h.db, id).await.map_err(|e| e.to_string())?
             } else {
                 let slug = s(a, "slug");
@@ -248,7 +253,12 @@ async fn dispatch(h: &HostCtx, op: &str, a: &Value) -> Result<Value, String> {
         }
         "get_user" => {
             h.require("content")?;
-            let u = if let Some(id) = a.get("id").and_then(|x| x.as_i64()) {
+            // 参数名用 user_id（回调信封的顶层 id 是配对用的回调序号，不能占用）
+            let u = if let Some(id) = a
+                .get("user_id")
+                .and_then(|x| x.as_i64())
+                .or_else(|| a.get("id").and_then(|x| x.as_i64()))
+            {
                 repo::user_by_id(&h.db, id).await.ok().flatten()
             } else {
                 repo::user_by_slug(&h.db, s(a, "slug").trim()).await.ok().flatten()

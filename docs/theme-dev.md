@@ -93,7 +93,7 @@ description = "说明（可选）"
 {% set ws = widget_area("sidebar") %}{% if ws %}<aside class="widgets-area">{{ ws|safe }}</aside>{% endif %}
 ```
 
-内容页 `page` 变量另提供 `description`、`image`（封面 URL）、`lang`、`published_time`、`modified_time`、`author_name`、`content_type` 与 `json_ld`（schema.org `BlogPosting` / `Article` / `WebPage` JSON-LD 字符串，默认主题用 `<script type="application/ld+json">` 输出）；列表卡片 `posts[]` 新增 `sticky` 布尔字段。
+内容页 `page` 变量另提供 `description`、`image`（封面 URL）、`lang`、`published_time`、`modified_time`、`author_name`、`content_type` 与 `json_ld`（schema.org JSON-LD 字符串：文章为 `BlogPosting`、插件注册的自定义类型为 `Article`、普通页面为 `WebPage`，默认主题用 `<script type="application/ld+json">` 输出）；列表卡片 `posts[]` 新增 `sticky` 布尔字段。
 
 ## 3. 模板上下文
 
@@ -102,7 +102,7 @@ description = "说明（可选）"
 | 变量 | 说明 |
 | --- | --- |
 | `site` | `name`、`title`、`tagline`、`description`、`url`、`home_url`、`keywords`、`locale`、`language`、`charset`、`theme`、`initial`、`rss_items` |
-| `page` | `kind`（`home/post/page/category/tag/search/archive/archives/404`）、`title`、`base_url`、`canonical`、`description`、`page_no`，以及条件布尔：`is_home`、`is_post`、`is_page`、`is_category`、`is_tag`、`is_search`、`is_archive`、`is_404` |
+| `page` | `kind`（`home/post/page/category/tag/search/archive/archives/404`；插件注册的自定义内容类型单篇页按 `post` 处理，另有 `content_type` 给原始类型名）、`title`、`base_url`、`canonical`、`description`、`page_no`，以及条件布尔：`is_home`、`is_post`、`is_page`、`is_category`、`is_tag`、`is_search`、`is_archive`、`is_404` |
 | `timezone` / `now_ts` / `current_year` | 站点时区名、当前 Unix 时间戳、当前年份 |
 | `csp_nonce` / `csrf_token` | CSP nonce（内联 `<style nonce="{{ csp_nonce }}">`）、评论等表单 CSRF 令牌 |
 | `theme_settings` / `settings()` | 主题设置 |

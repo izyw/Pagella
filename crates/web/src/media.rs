@@ -169,8 +169,12 @@ pub async fn store_upload(st: &std::sync::Arc<AppState>, data: Vec<u8>, author_i
     let st2 = st.clone();
     let max_mb = st.cfg.media.max_upload_mb;
     let processed = tokio::task::spawn_blocking(move || process_and_store(&st2, &data, author_id, max_mb as i64))
-        .await
-        .map_err(|e| anyhow!("媒体处理任务失败: {e}"))??;
+    .await
+    .map_err(|e| anyhow!("媒体处理任务失败: {e}"))??;
+    // 相同内容在同月重复上传：路径按 sha256 前 8 位生成，直接复用已有记录（避免 media.path 唯一约束报错）
+    if let Ok(Some(existing)) = repo::media_by_path(&st.db, &processed.path).await {
+        return Ok(existing.id);
+    }
     let variants_json = serde_json::to_string(&processed.variants).unwrap_or_else(|_| "[]".to_string());
     let id = repo::media_insert(
         &st.db,

@@ -1688,12 +1688,10 @@ async fn render_content(
             .map(|m| format!("{site_url}/media/{}", m.path)),
         _ => None,
     };
-    let ld_type = if !is_post {
-        "WebPage"
-    } else if c.r#type == "post" {
-        "BlogPosting"
-    } else {
-        "Article"
+    let ld_type = match c.r#type.as_str() {
+        "post" => "BlogPosting",
+        "page" => "WebPage",
+        _ => "Article",
     };
     let json_ld = serde_json::to_string(&json!({
         "@context": "https://schema.org",
@@ -1709,7 +1707,8 @@ async fn render_content(
     .unwrap_or_default()
     .replace('<', "\\u003c");
     let page_val = json!({
-        "kind": if is_post { "post" } else { "page" },
+        // 自定义内容类型的单篇页按文章处理（默认回退 post.html，og:type=article）；仅 page 为普通页面
+        "kind": if c.r#type == "page" { "page" } else { "post" },
         "content_type": c.r#type,
         "title": c.title,
         "page_no": 1,

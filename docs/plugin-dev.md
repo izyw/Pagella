@@ -296,9 +296,9 @@ description = "演示 settings 如何传给插件"
 | op | 参数 | 需要能力 | 返回值 `value` |
 | --- | --- | --- | --- |
 | `query_posts` | `{type}` 或 `{types: […]}`、`category` / `tag` / `taxonomy`+`term`、`meta_ids: […]`、`author`（slug 或 id）、`author_id`、`order: newest\|oldest\|views\|sticky`、`sticky_only`、`search`、`exclude`、`limit`（1–50）、`offset` / `page` | `content` | 已发布内容数组（与主题 `query_posts` 同构，含 `fields`） |
-| `get_post` | `{id}` 或 `{slug, type?}` | `content` | 单条内容对象或 `null` |
+| `get_post` | `{post_id}` 或 `{slug, type?}`（信封顶层 `id` 是回调序号，不能当参数用） | `content` | 单条内容对象或 `null` |
 | `list_terms` | `{type}` 或 `{taxonomy}`，可选 `{parent_id}` | `content` | 术语数组 `[{id, name, slug, type, description, count, parent_id, sort_order, url}]` |
-| `get_user` | `{id}` 或 `{slug}` | `content` | `{id, name, slug, screen_name, url, role, created_at}` 或 `null` |
+| `get_user` | `{user_id}` 或 `{slug}`（信封顶层 `id` 是回调序号，不能当参数用） | `content` | `{id, name, slug, screen_name, url, role, created_at}` 或 `null` |
 | `entity_meta_get` | `{kind: "term"\|"user"\|"comment", owner_id, name?}` | `kv` | 指定 `name` 返回值字符串；不带 `name` 返回该对象的全部键值对象 |
 | `entity_meta_set` | `{kind, owner_id, name, value}` | `kv` | `{"ok": true}` |
 | `entity_meta_delete` | `{kind, owner_id, name?}` | `kv` | 删除数量 |

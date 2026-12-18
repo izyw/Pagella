@@ -190,6 +190,7 @@ impl ProcessPlugin {
                 dir: dir.clone(),
                 plugin_id: plugin_id.clone(),
                 idle: std::sync::Mutex::new(Vec::new()),
+                home_rt: std::sync::Mutex::new(None),
                 permits: Arc::new(Semaphore::new(MAX_STREAM_WORKERS)),
                 worker_seq: AtomicU64::new(0),
             }))
@@ -318,6 +319,8 @@ struct Worker {
     stdout: BufReader<ChildStdout>,
     stderr: Arc<std::sync::Mutex<String>>,
     last_used: std::time::Instant,
+    /// 该工作进程的管道句柄所属的 tokio runtime（子进程 IO 只能在其创建时的 runtime 上轮询）。
+    rt_id: tokio::runtime::Id,
 }
 
 struct StreamPool {
@@ -326,6 +329,10 @@ struct StreamPool {
     plugin_id: String,
     /// 空闲工作进程（LIFO 复用，最近释放的先复用；空闲过久的在 checkout 时回收）。
     idle: std::sync::Mutex<Vec<Worker>>,
+    /// 池的宿主 runtime（首次借出时记录）：只有同一 runtime 的调用才走空闲池复用；
+    /// 其它 runtime（静态重建线程 / 主题查询线程的临时 current_thread runtime）使用一次性的
+    /// 临时工作进程，用完即杀，绝不让跨 runtime 的管道句柄进入空闲池。
+    home_rt: std::sync::Mutex<Option<tokio::runtime::Id>>,
     /// 并发名额：最多 MAX_STREAM_WORKERS 个进程同时存在（含空闲）。
     permits: Arc<Semaphore>,
     worker_seq: AtomicU64,
@@ -343,17 +350,34 @@ impl Slot<'_> {
     fn release(&mut self) {
         if let Some(mut w) = self.worker.take() {
             w.last_used = std::time::Instant::now();
-            let mut idle = match self.pool.idle.lock() {
-                Ok(g) => g,
-                Err(poison) => poison.into_inner(),
-            };
-            idle.push(w);
+            let same_rt = tokio::runtime::Handle::try_current()
+                .map(|h| h.id() == w.rt_id)
+                .unwrap_or(false);
+            if same_rt {
+                let mut idle = match self.pool.idle.lock() {
+                    Ok(g) => g,
+                    Err(poison) => poison.into_inner(),
+                };
+                idle.push(w);
+            }
+            // 不同 runtime：drop(w) 由 kill_on_drop 结束这个临时工作进程。
         }
     }
 }
 
 impl StreamPool {
     async fn checkout(&self) -> Result<Slot<'_>, String> {
+        let cur_rt = tokio::runtime::Handle::current().id();
+        let use_pool = {
+            let mut home = match self.home_rt.lock() {
+                Ok(g) => g,
+                Err(poison) => poison.into_inner(),
+            };
+            if home.is_none() {
+                *home = Some(cur_rt);
+            }
+            *home == Some(cur_rt)
+        };
         let permit = self
             .permits
             .clone()
@@ -361,15 +385,17 @@ impl StreamPool {
             .await
             .map_err(|_| "插件工作进程池已关闭".to_string())?;
         let mut reused: Option<Worker> = None;
-        {
+        if use_pool {
             let mut idle = match self.idle.lock() {
                 Ok(g) => g,
                 Err(poison) => poison.into_inner(),
             };
             let now_m = std::time::Instant::now();
             while let Some(w) = idle.pop() {
-                if now_m.duration_since(w.last_used) > Duration::from_secs(STREAM_IDLE_SECS) {
-                    // 空闲过久：drop 触发 kill_on_drop 回收进程
+                if w.rt_id != cur_rt
+                    || now_m.duration_since(w.last_used) > Duration::from_secs(STREAM_IDLE_SECS)
+                {
+                    // 跨 runtime 或空闲过久：drop 触发 kill_on_drop 回收进程
                     drop(w);
                     continue;
                 }
@@ -426,6 +452,7 @@ fn spawn_worker(spec: &ProcSpec, dir: &Path, plugin_id: &str, seq: u64) -> Resul
         stdout: BufReader::new(stdout),
         stderr: stderr_buf,
         last_used: std::time::Instant::now(),
+        rt_id: tokio::runtime::Handle::current().id(),
     })
 }
 
@@ -539,13 +566,22 @@ async fn run_callback(host: &dyn HostApi, call: &Value) -> Value {
         }
         // 其余扩展回调（query_posts / get_post / list_terms / get_user / entity_meta_* /
         // post_fields_set / task_* / http_request）统一交给宿主 `extended`（内部按能力校验）。
-        other => match host.extended(other, &call.to_string()).await {
-            Ok(s) => match serde_json::from_str::<Value>(&s) {
-                Ok(v) => Ok(v),
-                Err(e) => Err(format!("宿主回调返回值不是合法 JSON: {e}")),
-            },
-            Err(e) => Err(e),
-        },
+        other => {
+            // 信封自身的 id/op 是协议字段（id 用于 call_result 配对），不能混进操作参数：
+            // 否则 get_post / get_user 按 slug 查询时会被信封 id 误当成内容/用户主键。
+            let mut args = call.clone();
+            if let Some(obj) = args.as_object_mut() {
+                obj.remove("id");
+                obj.remove("op");
+            }
+            match host.extended(other, &args.to_string()).await {
+                Ok(s) => match serde_json::from_str::<Value>(&s) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(format!("宿主回调返回值不是合法 JSON: {e}")),
+                },
+                Err(e) => Err(e),
+            }
+        }
     };
     match res {
         Ok(value) => serde_json::json!({ "id": id, "ok": true, "value": value }),
