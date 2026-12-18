@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.6.9 → 0.6.10：schema 4 自动迁移（应用令牌与 JSON 接口、导入器）
+
+数据库结构从 schema 3 升到 4：新增 `api_tokens` 表，不改动任何既有表与数据。按上面 PATCH 流程替换二进制或镜像后，首次启动（或手工执行 `pagella migrate`）会自动迁移到 schema 4，迁移前仍按既有流程先留一份 `blog.db.bak`；升级前建议先 `pagella backup`。主题接口 1、插件接口 1 不变，配置项无新增必填字段。可见变化与注意事项：
+
+- **新增 `/api/v1` JSON 接口与应用令牌**：0.6.9 不提供 `/api/v1`（请求会得到 404）。令牌在后台「个人资料 → API 令牌」创建（需输入当前账号密码，可设有效期），或命令行 `pagella token create --user <登录名> [--name <名称>] [--days N]`。令牌明文以 `pgl_` 开头，只显示一次、库里只存哈希；撤销立即生效（之后请求返回 401）。权限与后台角色一致：admin / editor 可读写全部，author 只能读写自己的内容，`visitor` 与未激活账号一律 403；每个令牌每分钟 300 次请求上限，超限返回 429 并带 `Retry-After: 60`。令牌不经过两步验证（TOTP）二次确认，请当作密码保管。
+- **新增导入器**：`pagella import <路径> [--dry-run] [--author <登录名>]` 自动识别 Pagella JSON 导出、WordPress WXR、Typecho `.dat` 备份、Markdown 文件或目录；后台「工具」页的导入框复用同一导入器，支持粘贴这四种文本。同 slug 的内容整篇跳过（连同其评论），同一份备份重复导入保持幂等；WordPress 附件不自动下载。
+- **恢复备份行为变化**：后台从备份恢复时，如果备份来自 schema ≤ 3（没有 `api_tokens` 表），当前账号的 API 令牌会被清空，恢复后需要重新创建；schema 4 的备份则连同令牌一起恢复。
+- **`pagella user add` 角色选项对齐**：只接受 `admin / editor / author / visitor`，与数据库约束和后台用户编辑一致。
+- `/healthz` 的 `schema` 字段由 3 变为 4；`version` 为 `0.6.10`。
+
 ## 0.6.8 → 0.6.9：行为变化（无迁移）
 
 数据结构与配置项均未改动，按上面 PATCH 流程替换二进制或镜像即可。可见行为变化：

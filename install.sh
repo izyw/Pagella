@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 裸机安装脚本（版本 0.6.9，规格见设计方案 v11 第 23.4 节）
+# Pagella 裸机安装脚本（版本 0.6.10，规格见设计方案 v11 第 23.4 节）
 # 适用：解压发布包后在包根目录执行 `sudo bash install.sh`
 # 行为（幂等：重复执行不覆盖已存在的配置与数据）：
 #   1) 创建 pagella 系统用户/组
@@ -111,7 +111,7 @@ fi
 
 # 运行依赖检查（规格 23.1：缺失时打印安装命令）
 if ! (ldconfig -p 2>/dev/null | grep -q 'libvips\.so'); then
-    warn "未检测到 libvips42。0.6.9 的媒体转码由内置 image 库完成，不链接 libvips；如需与规格/后续版本保持一致，可执行："
+    warn "未检测到 libvips42。0.6.10 的媒体转码由内置 image 库完成，不链接 libvips；如需与规格/后续版本保持一致，可执行："
     warn "    sudo apt-get install -y libvips42"
 fi
 
@@ -131,7 +131,7 @@ fi
 # 6) 收尾提示
 cat <<EOF
 
-[install] 安装完成（Pagella 0.6.9）
+[install] 安装完成（Pagella 0.6.10）
 --------------------------------------------------------------------
 下一步：
   1) 初始化（交互式，询问站点名/管理员/时区，并生成 secret_key）：

@@ -2,6 +2,35 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.6.10] - 2026-12-18
+
+数据导入与 JSON 发布接口：新增应用令牌与 `/api/v1` JSON 接口（文章 / 独立页面 CRUD、分类与标签），新增四种来源的内容导入器（命令行与后台工具页共用同一实现）。数据库 schema 3 → 4（新增 `api_tokens` 表，启动时自动迁移）；主题接口 1、插件接口 1 不变。
+
+### Added
+
+- **应用令牌（`api_tokens` 表，schema 4）**：`migrations/0004_api_tokens.sql` 新建 `api_tokens(id, user_id, name, token_hash, prefix, created_at, last_used_at, expires_at)` 与 `idx_api_tokens_user` 索引；令牌明文为 `pgl_` 加 64 位十六进制，库中只存 SHA-256 哈希与 `pgl_` 前缀，明文只在创建时显示一次；`expires_at = 0` 表示永不过期；每人上限 50 个；`last_used_at` 按 60 秒节流写入；删除用户时令牌级联删除。
+- **CLI `pagella token create | list | revoke`**：`create --user <登录名> [--name <名称>] [--days N]` 生成令牌并打印明文与 `curl` 调用示例（只显示一次）；`list [--user <登录名>]` 列出前缀、所属用户、名称、创建时间、最后使用、过期时间，不显示明文；`revoke <编号>` 立即失效。
+- **后台个人资料页「API 令牌」卡片**：创建需输入当前账号密码确认，可设名称与有效天数（0 为永不过期）；创建成功后页面显示一次明文与调用示例；列表显示前缀、名称、创建时间、最后使用、过期状态，可逐个撤销（前端二次确认）；记录审计 `token.create` / `token.revoke`。
+- **JSON API v1（`/api/v1`）**：Bearer 令牌认证（`Authorization: Bearer pgl_…`），提供 `GET /api/v1/me`、`GET/POST /api/v1/posts`、`GET/PATCH|PUT/DELETE /api/v1/posts/{id}`、`GET/POST /api/v1/metas`。列表支持 `type` / `status` / `limit` / `offset`（`limit` 默认 20、限制在 1–100），返回 `{"items","total","limit","offset"}`；条目字段与后台一致（不含渲染后的 `html`），含 `categories[]`、`tags[]`、`comments_num`、`views`、`url`、`password_protected` 等。PATCH 只改给出的字段（`type` 不可改，`cover_media_id` 传 `null` 清空；分类/标签未给时沿用原值）；独立页面走 `type=page`，同样支持自定义链接 `url_path`、排序 `sort_order`、模板 `template`；分类 / 标签创建仅 admin/editor。权限与后台角色一致：admin/editor 读写全部，author 只能读写自己的内容，`visitor` 或未激活账号一律 403。每个令牌限流 300 次/分钟（超限 429 并带 `Retry-After: 60`）；令牌过期返回 401 `token_expired`，撤销后返回 401 `unauthorized`。错误体统一为 `{"error":{"code","message"}}`，401 带 `WWW-Authenticate: Bearer realm="pagella"`；未知路径 404、不支持的方法 405。记录审计 `api.post.*` / `api.page.*`。
+- **公共写入路径 `content_write`**：后台文章保存与 JSON 接口共用同一套保存逻辑（内容过滤钩子、Markdown 渲染、摘要与 html 哈希、slug 规范化去重、链接冲突校验、分类标签关联、评论计数刷新、缓存失效与静态页重建），避免两套写入行为漂移；API 额外写审计。
+- **内容导入器（`crates/web/src/import.rs`）**：自动识别四种来源——Pagella JSON 导出、WordPress WXR（文章 / 页面 / 分类标签 / 评论；附件、修订版、菜单等忽略并计数）、Typecho `.dat` 备份（解 PHP 序列化缓冲、按 cid 映射评论与父子关系）、带 front-matter 的 Markdown 目录或单个文件；WordPress 与 Typecho 的 HTML 正文转为 Markdown；评论按旧 id 多轮映射父子关系（父评论缺失时降为顶层）；同 slug 或批内重复的内容整篇跳过并连带跳过其评论，同一份备份重复导入保持幂等；写审计 `import.run`，导入后触发静态页重建。
+- **CLI `pagella import <路径> [--dry-run] [--author <登录名>]`**：路径可为导出文件或 Markdown 目录 / 单文件；`--dry-run` 只解析并预估导入 / 跳过条数，不写库；默认作者为第一位管理员，可用 `--author` 指定；输出来源、内容与评论的导入及跳过条数。
+- **后台「工具」页导入卡片复用同一导入器**：支持粘贴 Pagella JSON / WordPress WXR / Typecho `.dat` / Markdown 文本，按站点时区解析，成功后跳回工具页并提示。
+- **CLI `pagella user add` 角色校验对齐后台**：只接受 `admin` / `editor` / `author` / `visitor`（与数据库约束一致，移除了并不存在的 `contributor` 选项）。
+
+### Changed
+
+- **`SCHEMA_VERSION` 3 → 4**：启动或 `pagella migrate` 时自动执行 `migrations/0004_api_tokens.sql`，迁移前自动留 `blog.db.bak` 的既有流程不变；`/healthz` 的 `schema` 字段输出 `4`。
+- **后台「恢复备份」兼容旧结构**：备份库没有 `api_tokens` 表（schema ≤ 3）时，恢复后清空当前令牌、不尝试从备份拷贝；schema 4 的备份则连同令牌一起恢复。
+- 后台「工具」页导入说明同步列出四种来源与命令行入口。
+
+### Notes
+
+- 升级到 0.6.10 首次启动会自动迁移到 schema 4（仅新增 `api_tokens` 表，不改动既有表与数据）；升级前建议先 `pagella backup`。
+- 令牌等同于账号权限，请当作密码保管：明文只显示一次，遗失只能撤销后重建；怀疑泄露时立即在后台「个人资料 → API 令牌」或 `pagella token revoke <编号>` 撤销。令牌调用不经过两步验证（TOTP）二次确认，请勿在共享或不可信的环境里创建令牌。
+- 导入器遇到已有同 slug 的内容采取跳过而非覆盖；需要更新已有文章请走后台编辑或 `PATCH /api/v1/posts/{id}`。WordPress 附件（图片等媒体）不会自动下载，需另行搬运。
+- 旧版（schema ≤ 3）备份恢复后，当前账号的 API 令牌会被清空（旧备份里本就没有令牌数据）。
+
 ## [0.6.9] - 2026-12-18
 
 响应速度全链路优化：读路径去掉每请求的重复分配/查询与写锁争用，评论写入改为并发组提交。数据 schema 仍为 3，主题接口 1、插件接口 1 不变；无迁移。

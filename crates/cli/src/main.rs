@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pagella_core::config::Config;
 use pagella_core::repo;
-use pagella_core::util::{now, password_hash, password_is_weak, random_hex, slugify_ascii, tz_parse};
+use pagella_core::util::{fmt_local, now, password_hash, password_is_weak, random_hex, sha256_hex, slugify_ascii, tz_parse};
 use pagella_core::version::{version_line, APP_VERSION};
 use pagella_core::Db;
 
@@ -63,6 +63,13 @@ enum Cmd {
         #[command(subcommand)]
         op: PluginCmd,
     },
+    /// 应用令牌管理（JSON API 认证）
+    Token {
+        #[command(subcommand)]
+        op: TokenCmd,
+    },
+    /// 导入外部内容（自动识别 Pagella JSON / WordPress WXR / Typecho .dat / Markdown）
+    Import(ImportArgs),
     /// 探活（请求本机 /healthz，退出码 0 表示健康）
     Health,
     /// 打印版本信息
@@ -126,6 +133,42 @@ enum PluginCmd {
     Enable { id: String },
     /// 停用插件
     Disable { id: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum TokenCmd {
+    /// 创建令牌（明文只显示一次）
+    Create {
+        /// 所属用户登录名
+        #[arg(long)]
+        user: String,
+        /// 令牌名称（便于识别用途）
+        #[arg(long, default_value = "默认令牌")]
+        name: String,
+        /// 有效期天数（不传或 0 表示永不过期）
+        #[arg(long)]
+        days: Option<i64>,
+    },
+    /// 列出令牌（不显示明文）
+    List {
+        /// 只看某个用户的令牌（不传则列出全部用户）
+        #[arg(long)]
+        user: Option<String>,
+    },
+    /// 撤销令牌
+    Revoke { id: i64 },
+}
+
+#[derive(Parser, Debug)]
+struct ImportArgs {
+    /// 要导入的文件或目录（.json / WXR .xml / Typecho .dat / 带 front-matter 的 Markdown 或目录）
+    path: PathBuf,
+    /// 只演练不写库（统计将导入/跳过的数量）
+    #[arg(long)]
+    dry_run: bool,
+    /// 把导入内容归属到哪个登录名（默认第一位 admin）
+    #[arg(long)]
+    author: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -831,8 +874,8 @@ async fn cmd_user(cfg: &Config, op: UserCmd) -> Result<()> {
             Ok(())
         }
         UserCmd::Add { name, mail, pass, role, timezone } => {
-            if !["admin", "editor", "author", "contributor"].contains(&role.as_str()) {
-                bail!("角色只能是 admin / editor / author / contributor");
+            if !["admin", "editor", "author", "visitor"].contains(&role.as_str()) {
+                bail!("角色只能是 admin / editor / author / visitor");
             }
             if pass.chars().count() < 10 {
                 bail!("密码至少 10 位");
@@ -955,6 +998,145 @@ async fn cmd_plugin(cfg: &Config, op: PluginCmd) -> Result<()> {
     }
 }
 
+async fn cmd_token(cfg: &Config, op: TokenCmd) -> Result<()> {
+    let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+    let _ = db.migrate().await?;
+    let tz = tz_parse("UTC").map_err(|e| anyhow::anyhow!("时区非法：UTC（{e}）"))?;
+    match op {
+        TokenCmd::Create { user, name, days } => {
+            let Some(u) = repo::user_by_login(&db, &user).await? else {
+                bail!("找不到账号：{user}");
+            };
+            if u.activated == 0 || u.role == "visitor" {
+                bail!("账号 {user} 未激活或没有后台权限，不能创建令牌");
+            }
+            let name = name.trim().to_string();
+            if name.is_empty() || name.chars().count() > 64 {
+                bail!("令牌名称不能为空，且不超过 64 个字符");
+            }
+            let d = days.unwrap_or(0);
+            if d < 0 {
+                bail!("--days 不能为负数（0 表示永不过期）");
+            }
+            if repo::api_token_count(&db, u.id).await? >= 50 {
+                bail!("该用户已有 50 个令牌，请先撤销不用的再创建");
+            }
+            let secret = random_hex(32);
+            let token = format!("pgl_{secret}");
+            let prefix = format!("pgl_{}", &secret[..8]);
+            let hash = sha256_hex(token.as_bytes());
+            let expires_at = if d > 0 { now() + d * 86400 } else { 0 };
+            let id = repo::api_token_create(&db, u.id, &name, &prefix, &hash, expires_at).await?;
+            println!("✓ 已为用户 {user}（id {}）创建令牌 #{id}「{name}」", u.id);
+            println!("令牌明文（只显示这一次，请立刻保存）：");
+            println!("{token}");
+            if expires_at > 0 {
+                println!("过期时间：{}（{} 天后）", fmt_local(expires_at, tz, "%Y-%m-%d %H:%M:%S UTC"), d);
+            } else {
+                println!("有效期：永不过期");
+            }
+            println!("用法：curl -H \"Authorization: Bearer {token}\" <站点地址>/api/v1/me");
+            Ok(())
+        }
+        TokenCmd::List { user } => {
+            let users = repo::user_list(&db).await?;
+            if let Some(want) = &user {
+                if !users.iter().any(|u| u.name == *want) {
+                    bail!("找不到账号：{want}");
+                }
+            }
+            let mut rows: Vec<(String, pagella_core::models::ApiToken)> = Vec::new();
+            for u in &users {
+                if let Some(want) = &user {
+                    if u.name != *want {
+                        continue;
+                    }
+                }
+                for t in repo::api_token_list(&db, u.id).await? {
+                    rows.push((u.name.clone(), t));
+                }
+            }
+            println!(
+                "{:<4} {:<14} {:<16} {:<20} {:<20} {:<20} {}",
+                "ID", "前缀", "用户", "名称", "创建时间", "最后使用", "过期时间"
+            );
+            for (uname, t) in rows {
+                println!(
+                    "{:<4} {:<14} {:<16} {:<20} {:<20} {:<20} {}",
+                    t.id,
+                    t.prefix,
+                    uname,
+                    t.name,
+                    fmt_local(t.created_at, tz, "%Y-%m-%d %H:%M:%S"),
+                    if t.last_used_at > 0 {
+                        fmt_local(t.last_used_at, tz, "%Y-%m-%d %H:%M:%S")
+                    } else {
+                        "从未使用".to_string()
+                    },
+                    if t.expires_at > 0 {
+                        fmt_local(t.expires_at, tz, "%Y-%m-%d %H:%M:%S")
+                    } else {
+                        "永不过期".to_string()
+                    },
+                );
+            }
+            Ok(())
+        }
+        TokenCmd::Revoke { id } => {
+            if repo::api_token_delete_any(&db, id).await? {
+                println!("✓ 已撤销令牌 #{id}，使用它的请求将立即返回 401");
+                Ok(())
+            } else {
+                bail!("找不到令牌 #{id}");
+            }
+        }
+    }
+}
+
+async fn cmd_import(cfg: &Config, args: ImportArgs) -> Result<()> {
+    let path = &args.path;
+    if !path.exists() {
+        bail!("路径不存在：{}", path.display());
+    }
+    let share_dir = resolve_share_dir();
+    let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+    let tz_name = state.site_opts().tz_name();
+    let tz = tz_parse(&tz_name).map_err(|e| anyhow::anyhow!("站点时区非法：{tz_name}（{e}）"))?;
+    let t0 = std::time::Instant::now();
+    let bundle = pagella_web::import::load_path(path, tz)
+        .with_context(|| format!("解析失败：{}", path.display()))?;
+    println!(
+        "来源：{}（内容 {} 条，评论 {} 条，忽略内容 {} 条，忽略评论 {} 条）",
+        bundle.source_label(),
+        bundle.contents.len(),
+        bundle.comments.len(),
+        bundle.ignored_contents,
+        bundle.ignored_comments
+    );
+    let users = repo::user_list(&state.db).await?;
+    let author = match &args.author {
+        Some(name) => users
+            .iter()
+            .find(|u| u.name == *name)
+            .cloned()
+            .with_context(|| format!("找不到用户：{name}"))?,
+        None => users
+            .iter()
+            .find(|u| u.role == "admin")
+            .or_else(|| users.first())
+            .cloned()
+            .context("数据库里还没有任何用户，请先执行 `pagella install`")?,
+    };
+    let rep = pagella_web::import::run_import(&state, &bundle, author.id, "cli", args.dry_run).await?;
+    if args.dry_run {
+        println!("（试运行，未写入任何数据）{}", rep.summary());
+    } else {
+        println!("✓ 导入完成（{:.1}s）：{}", t0.elapsed().as_secs_f64(), rep.summary());
+        println!("作者：{}（id {}）", author.name, author.id);
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -993,6 +1175,14 @@ async fn main() {
             Cmd::Plugin { op } => {
                 let cfg = Config::load(&cfg_path)?;
                 cmd_plugin(&cfg, op).await
+            }
+            Cmd::Token { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_token(&cfg, op).await
+            }
+            Cmd::Import(args) => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_import(&cfg, args).await
             }
             Cmd::Health => {
                 let cfg = Config::load_lenient(&cfg_path)?;

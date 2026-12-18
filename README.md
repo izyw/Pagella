@@ -7,13 +7,13 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.6.9`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.6.9`（数据库 schema 3 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.6.10`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.6.10`（数据库 schema 4 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
 
-它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证，账号分三档权限。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 3 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
+它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证，账号分管理员、编辑、作者、访客四种角色；也能用应用令牌走 JSON 接口发文章，或从 WordPress、Typecho、Markdown 导入已有内容。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 3 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
 
 ## 为什么性能强
 
@@ -76,7 +76,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.6.9
+  izyw/pagella:0.6.10
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -84,8 +84,8 @@ docker run -d --name pagella --restart unless-stopped \
 **手动用 Compose 部署**（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.6.9/pagella-0.6.9-linux-x86_64.tar.gz
-tar xzf pagella-0.6.9-linux-x86_64.tar.gz && cd pagella-0.6.9-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.6.10/pagella-0.6.10-linux-x86_64.tar.gz
+tar xzf pagella-0.6.10-linux-x86_64.tar.gz && cd pagella-0.6.10-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -144,6 +144,14 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 | `pagella theme list \| check \| activate` | 检查、列出和切换主题 |
 | `pagella plugin list \| enable \| disable` | 插件的查看与启停 |
 | `pagella seed [--posts 1000 --comments 50000]` | 生成压测数据 |
+| `pagella token create \| list \| revoke` | 管理 JSON 接口用的应用令牌（明文只在创建时显示一次） |
+| `pagella import <路径> [--dry-run] [--author 登录名]` | 导入内容：自动识别 Pagella JSON、WordPress WXR、Typecho .dat、Markdown 文件或目录 |
+
+### JSON 接口与导入
+
+想从脚本、手机客户端或自动化流程发文章，用 `/api/v1` 这组 JSON 接口。调用时带一个应用令牌：在后台「个人资料 → API 令牌」创建（要输当前密码确认，可设有效天数，0 表示不过期），或者命令行 `pagella token create --user admin --name 我的脚本`。令牌是 `pgl_` 开头加 64 位十六进制，**明文只在创建时显示一次**，数据库里只存哈希；忘了或怀疑泄露，到后台点撤销，或者执行 `pagella token revoke <编号>`，撤销后立刻失效。权限跟账号角色一致：管理员和编辑能读写全部内容，作者只能读写自己的文章，访客和未激活账号不能用；每个令牌每分钟最多 300 次请求，超了返回 429。目前接口能读当前账号信息（`GET /api/v1/me`）、列出 / 新建 / 查看 / 修改 / 删除文章与独立页面（`/api/v1/posts`，`type=post` 或 `page`）、列出和新建分类 / 标签（`/api/v1/metas`）；文章正文存 Markdown，返回的 JSON 里不含渲染好的 HTML；出错时统一返回 `{"error":{"code":"…","message":"…"}}`。
+
+搬站用 `pagella import <路径>`：它会自己认出是哪种备份——Pagella 自己导出的 JSON、WordPress 导出的 WXR（`.xml`）、Typecho 的 `.dat` 备份、带 front-matter 的 Markdown 文件或整个目录。建议先用 `--dry-run` 看会导入多少条、跳过多少条，不写库；正式导入可加 `--author` 指定作者（默认第一位管理员）。已经有同 slug 文章会跳过不覆盖，同一份备份导两遍也不会出重复内容，评论的回复关系会保留。后台「工具」页也有导入框，粘贴同样几种格式的文本即可。WordPress 的图片等附件不会自动下载，需要另搬。
 
 ### 备份、重建与升级
 

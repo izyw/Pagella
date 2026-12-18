@@ -117,7 +117,12 @@ C=$(api GET / -H "If-None-Match: $H_ETAG"); need "If-None-Match → 304" "$C" "3
 C=$(api GET / -H "Accept-Encoding: br"); need "Accept-Encoding: br → 200" "$C" "200"
 need "br 响应 content-encoding" "$(hdr content-encoding)" "br"
 
-if [ -f "$TMP/data/static/index.html" ] && [ -f "$TMP/data/static/index.html.br" ]; then
+T0_OK=0
+for i in $(seq 1 20); do
+  if [ -f "$TMP/data/static/index.html" ] && [ -f "$TMP/data/static/index.html.br" ]; then T0_OK=1; break; fi
+  sleep 0.5
+done
+if [ "$T0_OK" = 1 ]; then
   ok "Tier 0 静态页已落盘（index.html + index.html.br）"
 else
   bad "Tier 0 静态页未落盘"
@@ -313,6 +318,145 @@ if pack_zip "$TMP/theme-mini.zip" "$ROOT/examples/theme-mini"; then
 else
   skip "无 python/zip，跳过示例主题上传断言"
 fi
+
+
+# ---------- 0.6.10：应用令牌 + JSON API v1 + 导入器 ----------
+echo "[3/3++] JSON API v1 / 应用令牌 / 导入器"
+C=$(api GET /api/v1/me); need "GET /api/v1/me 无令牌 → 401" "$C" "401"
+need "401 带 WWW-Authenticate" "$(hdr www-authenticate)" "Bearer"
+need "401 统一错误体" "$(body)" '"code":"unauthorized"'
+
+OUT=$("$BIN" --config "$TMP/config.toml" token create --user admin --name e2e-cli 2>&1)
+need "token create 输出明文提示" "$OUT" "只显示这一次"
+TOKEN_API=$(printf '%s\n' "$OUT" | grep -o 'pgl_[0-9a-f]\{64\}' | head -1 || true)
+if [ -n "$TOKEN_API" ] && [ "${#TOKEN_API}" -eq 68 ]; then ok "取到令牌明文（68 字符）"; else bad "未取到令牌明文：$(printf '%s' "$OUT" | head -c 200)"; fi
+
+C=$(api GET /api/v1/me -H "Authorization: Bearer $TOKEN_API"); need "GET /api/v1/me 带令牌 → 200" "$C" "200"
+need "/me 返回账号与角色" "$(body)" '"role":"admin"'
+
+C=$(api POST /api/v1/posts -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
+  --data-binary '{"title":"接口创建的文章","text":"# 标题\n\n正文 **加粗**。","status":"publish","slug":"api-e2e","categories":["技术"],"tags":["Rust"]}')
+need "POST /api/v1/posts → 201" "$C" "201"
+need "创建返回 slug" "$(body)" '"slug":"api-e2e"'
+need "创建返回分类" "$(body)" '"categories":["技术"]'
+need "创建返回标签" "$(body)" '"tags":["Rust"]'
+POST_ID=$(grep -o '"id":[0-9]*' "$TMP/body" | head -1 | cut -d: -f2)
+
+C=$(api GET "/api/v1/posts/$POST_ID" -H "Authorization: Bearer $TOKEN_API"); need "GET /api/v1/posts/{id} → 200" "$C" "200"
+need "单篇标题正确" "$(body)" "接口创建的文章"
+C=$(api GET "/api/v1/posts?type=post&status=publish&limit=50" -H "Authorization: Bearer $TOKEN_API"); need "GET /api/v1/posts 列表 → 200" "$C" "200"
+need "列表含 api-e2e" "$(body)" '"slug":"api-e2e"'
+C=$(api PATCH "/api/v1/posts/$POST_ID" -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
+  --data-binary '{"title":"接口改过的标题"}'); need "PATCH /api/v1/posts/{id} → 200" "$C" "200"
+need "PATCH 生效" "$(body)" "接口改过的标题"
+need "PATCH 未给 slug 保持原值" "$(body)" '"slug":"api-e2e"'
+
+C=$(api GET /api-e2e/); need "API 发布的文章公开可访问 → 200" "$C" "200"
+need "公开页渲染正文" "$(body)" "加粗"
+
+C=$(api POST /api/v1/metas -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
+  --data-binary '{"type":"category","name":"e2e接口分类"}'); need "POST /api/v1/metas → 201" "$C" "201"
+need "新建分类写入" "$(body)" "e2e接口分类"
+
+C=$(api DELETE "/api/v1/posts/$POST_ID" -H "Authorization: Bearer $TOKEN_API"); need "DELETE /api/v1/posts/{id} → 200" "$C" "200"
+need "删除返回 deleted" "$(body)" '"deleted":true'
+C=$(api GET "/api/v1/posts/$POST_ID" -H "Authorization: Bearer $TOKEN_API"); need "删除后 GET → 404" "$C" "404"
+
+# 令牌列表 / 撤销
+OUT=$("$BIN" --config "$TMP/config.toml" token create --user admin --name e2e-revoke 2>&1)
+TOKEN_REV=$(printf '%s\n' "$OUT" | grep -o 'pgl_[0-9a-f]\{64\}' | head -1 || true)
+OUT=$("$BIN" --config "$TMP/config.toml" token list)
+need "token list 列出名称" "$OUT" "e2e-revoke"
+if printf '%s' "$OUT" | grep -q 'pgl_[0-9a-f]\{64\}'; then bad "token list 泄露了明文"; else ok "token list 不显示明文"; fi
+REV_ID=$(printf '%s\n' "$OUT" | awk '$4 == "e2e-revoke" { print $1; exit }')
+C=$(api GET /api/v1/me -H "Authorization: Bearer $TOKEN_REV"); need "撤销前令牌可用 → 200" "$C" "200"
+if [ -n "$REV_ID" ]; then
+  OUT=$("$BIN" --config "$TMP/config.toml" token revoke "$REV_ID" 2>&1)
+  need "token revoke 输出已撤销" "$OUT" "已撤销"
+else
+  bad "未从 token list 解析到 e2e-revoke 的 ID"
+fi
+C=$(api GET /api/v1/me -H "Authorization: Bearer $TOKEN_REV"); need "撤销后令牌 → 401" "$C" "401"
+
+# 后台个人资料页令牌 UI（创建 → 只显示一次明文 → 列表 → 撤销）
+C=$(api POST /admin/profile/tokens/create -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "name=后台-ui" --data-urlencode "days=7" --data-urlencode "password=E2e-Test-Pass-2026")
+need "后台创建令牌 → 200" "$C" "200"
+need "创建后提示只显示这一次" "$(body)" "只显示这一次"
+UI_TOK=$(grep -o 'pgl_[0-9a-f]\{64\}' "$TMP/body" | head -1 || true)
+if [ -n "$UI_TOK" ]; then ok "后台页面给出令牌明文"; else bad "后台未给出令牌明文"; fi
+C=$(api GET /api/v1/me -H "Authorization: Bearer $UI_TOK"); need "后台创建的令牌可用 → 200" "$C" "200"
+C=$(api GET /admin/profile -b "$JAR"); need "GET /admin/profile → 200" "$C" "200"
+need "资料页含 API 令牌卡片" "$(body)" "API 令牌"
+need "资料页显示令牌前缀" "$(body)" "$(printf '%s' "$UI_TOK" | cut -c1-12)"
+TK_ID=$(grep -o 'tokens/[0-9]*/delete' "$TMP/body" | head -1 | grep -o '[0-9]*' || true)
+if [ -n "$TK_ID" ]; then
+  C=$(api POST "/admin/profile/tokens/$TK_ID/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "后台撤销令牌 → 303" "$C" "303"
+else
+  bad "未从资料页解析到令牌撤销表单"
+fi
+C=$(api GET /api/v1/me -H "Authorization: Bearer $UI_TOK"); need "后台撤销后令牌 → 401" "$C" "401"
+
+# 导入器：WordPress WXR / Markdown 目录（试运行不写库、正式导入、重复导入不重复）
+IMPORT_DIR="$TMP/import"; mkdir -p "$IMPORT_DIR/md"
+cat > "$IMPORT_DIR/wxr.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:wp="http://wordpress.org/export/1.2/">
+<channel>
+  <item>
+    <title>导入的旧文章</title>
+    <content:encoded><![CDATA[<p>来自 WordPress 的 <strong>正文</strong>。</p>]]></content:encoded>
+    <wp:post_id>101</wp:post_id>
+    <wp:post_name>imported-wxr</wp:post_name>
+    <wp:status>publish</wp:status>
+    <wp:post_type>post</wp:post_type>
+    <wp:post_date_gmt>2021-03-04 05:06:07</wp:post_date_gmt>
+    <category domain="category"><![CDATA[旧分类]]></category>
+    <wp:comment>
+      <wp:comment_id>201</wp:comment_id>
+      <wp:comment_author><![CDATA[老读者]]></wp:comment_author>
+      <wp:comment_date_gmt>2021-03-04 06:00:00</wp:comment_date_gmt>
+      <wp:comment_content><![CDATA[很有用]]></wp:comment_content>
+      <wp:comment_approved>1</wp:comment_approved>
+      <wp:comment_parent>0</wp:comment_parent>
+    </wp:comment>
+  </item>
+</channel>
+</rss>
+XML
+printf -- '---\ntitle: "Markdown 导入的一篇"\ndate: 2024-06-01 08:00:00\nslug: imported-md\ntags: [Markdown, 导入]\n---\n\n# 小标题\n\n来自 Markdown 的正文。\n' > "$IMPORT_DIR/md/post.md"
+
+OUT=$("$BIN" --config "$TMP/config.toml" import "$IMPORT_DIR/wxr.xml" --dry-run 2>&1)
+need "import WXR 试运行提示" "$OUT" "试运行"
+need "试运行识别 WordPress WXR" "$OUT" "WordPress WXR"
+need "试运行统计内容 1 条 / 评论 1 条" "$OUT" "内容导入=1 跳过(已存在)=0 忽略=0 评论导入=1 评论跳过=0"
+C=$(api GET /imported-wxr/); need "试运行后文章尚未入库 → 404" "$C" "404"
+
+OUT=$("$BIN" --config "$TMP/config.toml" import "$IMPORT_DIR/wxr.xml" 2>&1)
+need "import WXR 正式导入成功" "$OUT" "✓ 导入完成"
+need "WXR 统计内容=1 评论=1" "$OUT" "内容导入=1 跳过(已存在)=0 忽略=0 评论导入=1 评论跳过=0"
+need "WXR 作者的归属提示" "$OUT" "作者：admin"
+C=$(api GET /imported-wxr/); need "导入的 WXR 文章可访问 → 200" "$C" "200"
+need "WXR 正文已渲染（来自 WordPress 的）" "$(body)" "来自 WordPress 的"
+need "WXR 正文保留强调" "$(body)" "正文"
+need "WXR 评论已导入并可显示" "$(body)" "很有用"
+need "WXR 分类页/文章含分类" "$(body)" "旧分类"
+
+OUT=$("$BIN" --config "$TMP/config.toml" import "$IMPORT_DIR/wxr.xml" 2>&1)
+need "重复导入全部跳过（内容与评论不重复）" "$OUT" "内容导入=0 跳过(已存在)=1 忽略=0 评论导入=0 评论跳过=1"
+
+OUT=$("$BIN" --config "$TMP/config.toml" import "$IMPORT_DIR/md" 2>&1)
+need "import Markdown 目录成功" "$OUT" "✓ 导入完成"
+need "Markdown 识别来源与统计" "$OUT" "来源：Markdown 文件（内容 1 条，评论 0 条"
+C=$(api GET /imported-md/); need "Markdown 导入的文章可访问 → 200" "$C" "200"
+need "Markdown 正文渲染出小标题" "$(body)" "小标题"
+need "Markdown 正文内容在页面上" "$(body)" "来自 Markdown 的正文"
+
+# 后台工具页导入（粘贴 WXR 文本；再次导入应全部跳过）
+C=$(api POST /admin/tools/import -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "data@$IMPORT_DIR/wxr.xml")
+need "后台工具页导入 → 303" "$C" "303"
+need "后台导入跳转工具页" "$(hdr location)" "/admin/tools?m=imported"
+C=$(api GET "/admin/tools?m=imported" -b "$JAR"); need "工具页显示导入完成" "$C" "200"; need "工具页导入卡片含四种来源" "$(body)" "Typecho .dat"
 
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"

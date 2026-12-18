@@ -4,8 +4,11 @@
 //! 六环（后台/写）：在路由分发后额外经过会话校验、权限与 CSRF。
 
 pub mod admin;
+pub mod api;
 pub mod cache;
+pub mod content_write;
 pub mod http_util;
+pub mod import;
 pub mod media;
 pub mod public;
 pub mod render_public;
@@ -734,6 +737,8 @@ async fn root_dispatch(State(st): State<Arc<AppState>>, req: Request) -> Respons
     let path = req.uri().path().to_string();
     if path == "/admin" || path.starts_with("/admin/") {
         admin::dispatch(st, req).await
+    } else if path == "/api" || path.starts_with("/api/") {
+        api::dispatch(st, req).await
     } else {
         public::dispatch(st, req).await
     }

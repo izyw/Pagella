@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pagella 命令行：install / serve / migrate / backup / seed / user / cache / health / version"
+description = "Pagella 命令行：install / serve / migrate / backup / seed / user / token / import / cache / health / version"
 
 [[bin]]
 name = "pagella"

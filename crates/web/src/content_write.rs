@@ -1,0 +1,346 @@
+//! 内容保存写路径（后台表单与 JSON API 共用）：
+//! 过滤器 → Markdown 渲染 → 摘要 → slug 去重 → 分类/标签 → 链接冲突校验 → 落库 → 关联 → 缓存/静态页失效。
+
+use std::sync::Arc;
+
+use pagella_core::repo;
+use pagella_core::util::{now, slugify_ascii, tz_parse};
+use pagella_render::{excerpt_from_html, html_hash, render_markdown};
+use serde_json::json;
+
+use crate::{render_public, static_pages, AppState};
+
+/// 一次内容保存的输入（原始值，校验/归一化都在 `content_write` 内完成）。
+pub struct ContentDraft {
+    /// 0 = 新建；>0 = 更新既有内容（类型须与 `kind` 一致）。
+    pub id: i64,
+    /// "post" | "page"
+    pub kind: String,
+    pub title: String,
+    /// 原始 slug（空则按标题生成）。
+    pub slug: String,
+    pub text: String,
+    /// publish / draft / hidden / waiting；其他值按 draft。
+    pub status: String,
+    /// 新建时的发布时间；更新时忽略（保留原值）。
+    pub created_at: Option<i64>,
+    pub allow_comment: i64,
+    pub password: String,
+    pub template: String,
+    pub sort_order: i64,
+    pub cover_media_id: Option<i64>,
+    pub url_path: String,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    /// 新建时的作者 id。
+    pub author_id: i64,
+    pub modified_at: i64,
+}
+
+#[derive(Debug)]
+pub enum WriteError {
+    NotFound,
+    Forbidden(String),
+    /// 输入不合法或链接冲突（可展示给用户的中文原因）。
+    Invalid(String),
+    /// 数据库/内部错误。
+    Db(String),
+}
+
+pub struct WriteOk {
+    pub id: i64,
+    pub created: bool,
+    pub kind: String,
+    pub title: String,
+    pub slug: String,
+    pub status: String,
+    pub url: String,
+    pub author_id: i64,
+    pub created_at: i64,
+    pub modified_at: i64,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    /// 传给 `action.post.*` 钩子的 JSON 载荷。
+    pub payload: serde_json::Value,
+}
+
+/// 保存内容（新建或更新）。不写审计日志——由调用方按自己的动作名（content.create / api.post.create 等）补记。
+pub async fn content_write(
+    st: &Arc<AppState>,
+    actor_role: &str,
+    actor_uid: i64,
+    d: ContentDraft,
+) -> Result<WriteOk, WriteError> {
+    let kind: &str = if d.kind == "page" { "page" } else { "post" };
+    let id = d.id;
+    let existing = if id > 0 {
+        match repo::content_by_id(&st.db, id).await.ok().flatten() {
+            Some(c) if c.r#type == kind => Some(c),
+            _ => return Err(WriteError::NotFound),
+        }
+    } else {
+        None
+    };
+    if let Some(c) = &existing {
+        if actor_role == "author" && c.author_id != actor_uid {
+            return Err(WriteError::Forbidden("作者只能编辑自己的文章".into()));
+        }
+    }
+    let title_in = d.title.trim().to_string();
+    if title_in.is_empty() {
+        return Err(WriteError::Invalid("标题不能为空".into()));
+    }
+    // 过滤器协议（§11.4）：input = {"post_id", "<field>"}；返回 {"<field>": "…"}（裸字符串也兼容）。
+    let title_arg = json!({"post_id": id, "title": title_in}).to_string();
+    let title_out = st.plugins.run_filter("filter.title", &st.db, &title_arg).await;
+    let title = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title_in.clone());
+    let slug_raw = d.slug.trim().to_string();
+    let mut base = if slug_raw.is_empty() {
+        slugify_ascii(&title_in)
+    } else {
+        slugify_ascii(&slug_raw)
+    };
+    if base.is_empty() {
+        base = if kind == "post" {
+            format!("post-{}", now())
+        } else {
+            format!("page-{}", now())
+        };
+    }
+    let mut slug = base.clone();
+    let mut n = 2;
+    while repo::slug_exists(&st.db, kind, &slug, if id > 0 { Some(id) } else { None })
+        .await
+        .unwrap_or(false)
+    {
+        slug = format!("{base}-{n}");
+        n += 1;
+        if n > 500 {
+            break;
+        }
+    }
+    let created_at = d
+        .created_at
+        .or_else(|| existing.as_ref().map(|c| c.created_at))
+        .unwrap_or_else(now);
+    let allow_comment = if d.allow_comment != 0 { 1 } else { 0 };
+    let password = d.password.trim().to_string();
+    let template = d.template.trim().to_string();
+    let sort_order = d.sort_order;
+    let cover_media_id = d.cover_media_id;
+    // 自定义链接：留空 = 按站点永久链接模板自动生成；非空则校验并归一化（补前导/尾斜杠等）。
+    let url_path = match pagella_core::permalink::validate_custom_url_path(&d.url_path) {
+        Ok(v) => v,
+        Err(e) => return Err(WriteError::Invalid(format!("自定义链接不合法：{e}"))),
+    };
+    let text = d.text;
+    let status_in = d.status.trim().to_string();
+    let status = if ["publish", "draft", "hidden", "waiting"].contains(&status_in.as_str()) {
+        status_in.as_str()
+    } else {
+        "draft"
+    };
+
+    // 渲染（写路径）：markdown → 高亮/锚点/图片 → ammonia → filter.content → 摘要
+    let rendered = render_markdown(&text);
+    let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
+    let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
+    let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
+    let excerpt_raw = excerpt_from_html(&html, 150);
+    let excerpt_arg = json!({"post_id": id, "excerpt": excerpt_raw}).to_string();
+    let excerpt_out = st.plugins.run_filter("filter.excerpt", &st.db, &excerpt_arg).await;
+    let excerpt = pagella_plugin::filter_field(&excerpt_out, "excerpt").unwrap_or(excerpt_raw);
+    let plugin_ids = st.plugins.content_filter_ids();
+    let hh = html_hash(&text, &plugin_ids);
+    let t = d.modified_at;
+    let site = st.site_opts();
+    let tz_perm = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let pattern_cur = site.get_or("permalink_pattern", "/{slug}/");
+    // 分类与标签先落元数据：链接冲突校验要先知道本篇首个分类（按 sort_order, id 最小）的 slug。
+    let mut meta_ids: Vec<i64> = Vec::new();
+    let mut cat_metas: Vec<pagella_core::models::Meta> = Vec::new();
+    for name in &d.categories {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok(mid) = repo::meta_find_or_create(&st.db, "category", name).await {
+            if let Ok(Some(m)) = repo::meta_by_id(&st.db, mid).await {
+                if !cat_metas.iter().any(|x| x.id == m.id) {
+                    cat_metas.push(m);
+                }
+            }
+            if !meta_ids.contains(&mid) {
+                meta_ids.push(mid);
+            }
+        }
+    }
+    for name in &d.tags {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if let Ok(mid) = repo::meta_find_or_create(&st.db, "tag", name).await {
+            if !meta_ids.contains(&mid) {
+                meta_ids.push(mid);
+            }
+        }
+    }
+    let first_cat_slug = cat_metas
+        .iter()
+        .min_by_key(|m| (m.sort_order, m.id))
+        .map(|m| m.slug.clone())
+        .unwrap_or_default();
+    // 链接冲突校验：本篇的有效链接（自定义优先，否则按模板生成）不能与其他任何内容的有效链接相同。
+    let cand_url = {
+        let spec = pagella_core::permalink::LinkSpec {
+            id,
+            r#type: kind,
+            slug: &slug,
+            url_path: &url_path,
+            created_at,
+        };
+        pagella_core::permalink::permalink(&spec, &pattern_cur, tz_perm, &first_cat_slug)
+    };
+    let old_url: Option<String> = match &existing {
+        Some(c) => {
+            let old_cat = repo::first_category_slugs(&st.db, &[c.id])
+                .await
+                .ok()
+                .and_then(|m| m.get(&c.id).cloned())
+                .unwrap_or_default();
+            Some(render_public::permalink(c, &site, &old_cat))
+        }
+        None => None,
+    };
+    {
+        let links = repo::content_links_all(&st.db).await.unwrap_or_default();
+        let other_ids: Vec<i64> = links.iter().filter(|r| r.id != id).map(|r| r.id).collect();
+        if !other_ids.is_empty() {
+            let ocats = repo::first_category_slugs(&st.db, &other_ids).await.unwrap_or_default();
+            for r in links.iter().filter(|r| r.id != id) {
+                let oc = ocats.get(&r.id).map(String::as_str).unwrap_or("");
+                let ospec = pagella_core::permalink::LinkSpec {
+                    id: r.id,
+                    r#type: &r.r#type,
+                    slug: &r.slug,
+                    url_path: &r.url_path,
+                    created_at: r.created_at,
+                };
+                if pagella_core::permalink::permalink(&ospec, &pattern_cur, tz_perm, oc) == cand_url {
+                    return Err(WriteError::Invalid(format!(
+                        "链接 {cand_url} 已被《{}》占用，请修改自定义链接、slug 或分类。",
+                        r.title
+                    )));
+                }
+            }
+        }
+    }
+    let cid = if let Some(c) = &existing {
+        let upd = repo::ContentUpdate {
+            title: title.clone(),
+            title_raw: title_in.clone(),
+            slug: slug.clone(),
+            status: status.to_string(),
+            text: text.clone(),
+            html: html.clone(),
+            html_hash: hh.clone(),
+            excerpt: excerpt.clone(),
+            allow_comment,
+            password: password.clone(),
+            template: template.clone(),
+            sort_order,
+            cover_media_id,
+            url_path: url_path.clone(),
+            modified_at: t,
+        };
+        if let Err(e) = repo::content_update(&st.db, c.id, &upd).await {
+            return Err(WriteError::Db(format!("更新失败：{e:#}")));
+        }
+        c.id
+    } else {
+        let input = repo::ContentInput {
+            title: title.clone(),
+            title_raw: title_in.clone(),
+            slug: slug.clone(),
+            r#type: kind.to_string(),
+            status: status.to_string(),
+            author_id: d.author_id,
+            created_at,
+            modified_at: t,
+            text: text.clone(),
+            html: html.clone(),
+            html_hash: hh.clone(),
+            excerpt: excerpt.clone(),
+            allow_comment,
+            password: password.clone(),
+            template: template.clone(),
+            sort_order,
+            cover_media_id,
+            url_path: url_path.clone(),
+        };
+        match repo::content_create(&st.db, &input).await {
+            Ok(c) => c,
+            Err(e) => return Err(WriteError::Db(format!("创建失败：{e:#}"))),
+        }
+    };
+    let _ = repo::set_rels(&st.db, cid, &meta_ids).await;
+    let _ = repo::meta_recount_all(&st.db).await;
+    let _ = st.bump_epoch().await;
+    let rels = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
+    let cats: Vec<String> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
+    let tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
+    let saved = repo::content_by_id(&st.db, cid).await.ok().flatten();
+    let url_now = match &saved {
+        Some(c) => render_public::permalink(c, &site, render_public::first_category_slug(&rels)),
+        None => cand_url.clone(),
+    };
+    let payload = match &saved {
+        Some(c) => json!({
+            "id": cid, "title": title, "slug": slug, "url": url_now,
+            "status": status, "author_id": c.author_id, "created_at": c.created_at,
+            "categories": cats, "tags": tags,
+        }),
+        None => json!({"id": cid, "title": title, "slug": slug, "status": status, "categories": cats, "tags": tags}),
+    };
+    let created = existing.is_none();
+    if created {
+        if status == "publish" {
+            st.plugins.run_action("action.post.published", &st.db, &payload.to_string()).await;
+        }
+    } else {
+        st.plugins.run_action("action.post.updated", &st.db, &payload.to_string()).await;
+    }
+    // 有效链接或发布状态变化时整体轮换静态目录：旧链接的静态页（含 .br）随旧目录一起退休，不会继续被 Nginx 直出。
+    if let Some(c) = &saved {
+        let new_url = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
+        let link_changed = old_url.as_deref() != Some(new_url.as_str());
+        let visible_changed = existing
+            .as_ref()
+            .map(|e| (e.status == "publish") != (c.status == "publish"))
+            .unwrap_or(c.status == "publish");
+        if link_changed || visible_changed {
+            let _ = static_pages::rotate_to_old(st);
+        }
+    }
+    st.spawn_static_rebuild();
+    let (author_id, created_ts, modified_ts) = match &saved {
+        Some(c) => (c.author_id, c.created_at, c.modified_at),
+        None => (if created { d.author_id } else { 0 }, created_at, t),
+    };
+    Ok(WriteOk {
+        id: cid,
+        created,
+        kind: kind.to_string(),
+        title,
+        slug,
+        status: status.to_string(),
+        url: url_now,
+        author_id,
+        created_at: created_ts,
+        modified_at: modified_ts,
+        categories: cats,
+        tags,
+        payload,
+    })
+}

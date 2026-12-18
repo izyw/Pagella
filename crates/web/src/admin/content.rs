@@ -352,248 +352,42 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
         return a.forbidden("当前角色无权保存内容");
     }
     let id: i64 = a.f(&form, "id").trim().parse().unwrap_or(0);
-    let existing = if id > 0 {
-        match repo::content_by_id(&a.st.db, id).await.ok().flatten() {
-            Some(c) if c.r#type == kind => Some(c),
-            _ => return not_found(a),
-        }
-    } else {
-        None
-    };
-    if let Some(c) = &existing {
-        if a.role() == "author" && c.author_id != a.uid() {
-            return a.forbidden("作者只能编辑自己的文章");
-        }
-    }
-    let title_in = a.f(&form, "title").trim().to_string();
-    if title_in.is_empty() {
-        return a.message_page("保存失败", "标题不能为空。");
-    }
-    // 过滤器协议（§11.4）：input = {"post_id", "<field>"}；返回 {"<field>": "…"}（裸字符串也兼容）。
-    let title_arg = json!({"post_id": id, "title": title_in}).to_string();
-    let title_out = a.st.plugins.run_filter("filter.title", &a.st.db, &title_arg).await;
-    let title = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title_in.clone());
-    let slug_raw = a.f(&form, "slug");
-    let mut base = if slug_raw.trim().is_empty() {
-        slugify_ascii(&title_in)
-    } else {
-        slugify_ascii(&slug_raw)
-    };
-    if base.is_empty() {
-        base = if kind == "post" {
-            format!("post-{}", now())
-        } else {
-            format!("page-{}", now())
-        };
-    }
-    let mut slug = base.clone();
-    let mut n = 2;
-    while repo::slug_exists(&a.st.db, kind, &slug, if id > 0 { Some(id) } else { None })
-        .await
-        .unwrap_or(false)
-    {
-        slug = format!("{base}-{n}");
-        n += 1;
-        if n > 500 {
-            break;
-        }
-    }
     let tz = a.tz();
-    let created_at = parse_datetime_local(&a.f(&form, "created_at"), &tz)
-        .or_else(|| existing.as_ref().map(|c| c.created_at))
-        .unwrap_or_else(now);
-    let allow_comment = if form.contains_key("allow_comment") { 1 } else { 0 };
-    let password = a.f(&form, "password").trim().to_string();
-    let template = a.f(&form, "template").trim().to_string();
-    let sort_order: i64 = a.f(&form, "sort_order").trim().parse().unwrap_or(0);
-    let cover_media_id: Option<i64> = a.f(&form, "cover_media_id").trim().parse::<i64>().ok();
-    // 自定义链接：留空 = 按站点永久链接模板自动生成；非空则校验并归一化（补前导/尾斜杠等）。
-    let url_path = match pagella_core::permalink::validate_custom_url_path(&a.f(&form, "url_path")) {
-        Ok(v) => v,
-        Err(e) => return a.message_page("保存失败", &format!("自定义链接不合法：{e}")),
+    let draft = crate::content_write::ContentDraft {
+        id,
+        kind: kind.to_string(),
+        title: a.f(&form, "title"),
+        slug: a.f(&form, "slug"),
+        text: a.f(&form, "text"),
+        status: a.f(&form, "status"),
+        created_at: parse_datetime_local(&a.f(&form, "created_at"), &tz),
+        allow_comment: if form.contains_key("allow_comment") { 1 } else { 0 },
+        password: a.f(&form, "password"),
+        template: a.f(&form, "template"),
+        sort_order: a.f(&form, "sort_order").trim().parse().unwrap_or(0),
+        cover_media_id: a.f(&form, "cover_media_id").trim().parse::<i64>().ok(),
+        url_path: a.f(&form, "url_path"),
+        categories: split_names(&a.f(&form, "categories")),
+        tags: split_names(&a.f(&form, "tags")),
+        author_id: a.uid(),
+        modified_at: now(),
     };
-    let text = a.f(&form, "text");
-    let status_in = a.f(&form, "status");
-    let status = if ["publish", "draft", "hidden", "waiting"].contains(&status_in.as_str()) {
-        status_in.as_str()
+    // 校验、过滤器、slug 去重、链接冲突、落库、关联、缓存与静态页失效统一在 content_write 完成（与 JSON API 共用）。
+    let ok = match crate::content_write::content_write(&a.st, a.role(), a.uid(), draft).await {
+        Ok(ok) => ok,
+        Err(crate::content_write::WriteError::NotFound) => return not_found(a),
+        Err(crate::content_write::WriteError::Forbidden(m)) => return a.forbidden(&m),
+        Err(crate::content_write::WriteError::Invalid(m)) | Err(crate::content_write::WriteError::Db(m)) => {
+            return a.message_page("保存失败", &m)
+        }
+    };
+    if ok.created {
+        a.audit("content.create", &ok.slug, &format!("id={} status={}", ok.id, ok.status)).await;
     } else {
-        "draft"
-    };
-
-    // 渲染（写路径）：markdown → 高亮/锚点/图片 → ammonia → filter.content → 摘要
-    let rendered = render_markdown(&text);
-    let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
-    let content_out = a.st.plugins.run_filter("filter.content", &a.st.db, &content_arg).await;
-    let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
-    let excerpt_raw = excerpt_from_html(&html, 150);
-    let excerpt_arg = json!({"post_id": id, "excerpt": excerpt_raw}).to_string();
-    let excerpt_out = a.st.plugins.run_filter("filter.excerpt", &a.st.db, &excerpt_arg).await;
-    let excerpt = pagella_plugin::filter_field(&excerpt_out, "excerpt").unwrap_or(excerpt_raw);
-    let plugin_ids = a.st.plugins.content_filter_ids();
-    let hh = html_hash(&text, &plugin_ids);
-    let t = now();
-    let site = a.st.site_opts();
-    let tz_perm = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
-    let pattern_cur = site.get_or("permalink_pattern", "/{slug}/");
-    // 分类与标签先落元数据：链接冲突校验要先知道本篇首个分类（按 sort_order, id 最小）的 slug。
-    let mut meta_ids: Vec<i64> = Vec::new();
-    let mut cat_metas: Vec<pagella_core::models::Meta> = Vec::new();
-    for name in split_names(&a.f(&form, "categories")) {
-        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "category", &name).await {
-            if let Ok(Some(m)) = repo::meta_by_id(&a.st.db, mid).await {
-                if !cat_metas.iter().any(|x| x.id == m.id) {
-                    cat_metas.push(m);
-                }
-            }
-            if !meta_ids.contains(&mid) {
-                meta_ids.push(mid);
-            }
-        }
+        a.audit("content.update", &ok.slug, &format!("id={} status={}", ok.id, ok.status)).await;
     }
-    for name in split_names(&a.f(&form, "tags")) {
-        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, "tag", &name).await {
-            if !meta_ids.contains(&mid) {
-                meta_ids.push(mid);
-            }
-        }
-    }
-    let first_cat_slug = cat_metas
-        .iter()
-        .min_by_key(|m| (m.sort_order, m.id))
-        .map(|m| m.slug.clone())
-        .unwrap_or_default();
-    // 链接冲突校验：本篇的有效链接（自定义优先，否则按模板生成）不能与其他任何内容的有效链接相同。
-    let cand_url = {
-        let spec = pagella_core::permalink::LinkSpec {
-            id,
-            r#type: kind,
-            slug: &slug,
-            url_path: &url_path,
-            created_at,
-        };
-        pagella_core::permalink::permalink(&spec, &pattern_cur, tz_perm, &first_cat_slug)
-    };
-    let old_url: Option<String> = match &existing {
-        Some(c) => {
-            let old_cat = repo::first_category_slugs(&a.st.db, &[c.id])
-                .await
-                .ok()
-                .and_then(|m| m.get(&c.id).cloned())
-                .unwrap_or_default();
-            Some(render_public::permalink(c, &site, &old_cat))
-        }
-        None => None,
-    };
-    {
-        let links = repo::content_links_all(&a.st.db).await.unwrap_or_default();
-        let other_ids: Vec<i64> = links.iter().filter(|r| r.id != id).map(|r| r.id).collect();
-        if !other_ids.is_empty() {
-            let ocats = repo::first_category_slugs(&a.st.db, &other_ids).await.unwrap_or_default();
-            for r in links.iter().filter(|r| r.id != id) {
-                let oc = ocats.get(&r.id).map(String::as_str).unwrap_or("");
-                let ospec = pagella_core::permalink::LinkSpec {
-                    id: r.id,
-                    r#type: &r.r#type,
-                    slug: &r.slug,
-                    url_path: &r.url_path,
-                    created_at: r.created_at,
-                };
-                if pagella_core::permalink::permalink(&ospec, &pattern_cur, tz_perm, oc) == cand_url {
-                    return a.message_page(
-                        "保存失败",
-                        &format!("链接 {cand_url} 已被《{}》占用，请修改自定义链接、slug 或分类。", r.title),
-                    );
-                }
-            }
-        }
-    }
-    let cid = if let Some(c) = &existing {
-        let upd = repo::ContentUpdate {
-            title: title.clone(),
-            title_raw: title_in.clone(),
-            slug: slug.clone(),
-            status: status.to_string(),
-            text: text.clone(),
-            html: html.clone(),
-            html_hash: hh.clone(),
-            excerpt: excerpt.clone(),
-            allow_comment,
-            password: password.clone(),
-            template: template.clone(),
-            sort_order,
-            cover_media_id,
-            url_path: url_path.clone(),
-            modified_at: t,
-        };
-        if let Err(e) = repo::content_update(&a.st.db, c.id, &upd).await {
-            return a.message_page("保存失败", &format!("更新失败：{e:#}"));
-        }
-        c.id
-    } else {
-        let input = repo::ContentInput {
-            title: title.clone(),
-            title_raw: title_in.clone(),
-            slug: slug.clone(),
-            r#type: kind.to_string(),
-            status: status.to_string(),
-            author_id: a.uid(),
-            created_at,
-            modified_at: t,
-            text: text.clone(),
-            html: html.clone(),
-            html_hash: hh.clone(),
-            excerpt: excerpt.clone(),
-            allow_comment,
-            password: password.clone(),
-            template: template.clone(),
-            sort_order,
-            cover_media_id,
-            url_path: url_path.clone(),
-        };
-        match repo::content_create(&a.st.db, &input).await {
-            Ok(c) => c,
-            Err(e) => return a.message_page("保存失败", &format!("创建失败：{e:#}")),
-        }
-    };
-    let _ = repo::set_rels(&a.st.db, cid, &meta_ids).await;
-    let _ = repo::meta_recount_all(&a.st.db).await;
-    let _ = a.st.bump_epoch().await;
-    let rels = repo::rels_for_content(&a.st.db, cid).await.unwrap_or_default();
-    let cats: Vec<&str> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
-    let tags: Vec<&str> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
-    let saved = repo::content_by_id(&a.st.db, cid).await.ok().flatten();
-    let payload = match &saved {
-        Some(c) => {
-            let url_now = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
-            json!({
-                "id": cid, "title": title, "slug": slug, "url": url_now,
-                "status": status, "author_id": c.author_id, "created_at": c.created_at,
-                "categories": cats, "tags": tags,
-            })
-        }
-        None => json!({"id": cid, "title": title, "slug": slug, "status": status, "categories": cats, "tags": tags}),
-    };
-    if existing.is_some() {
-        a.audit("content.update", &slug, &format!("id={cid} status={status}")).await;
-        a.st.plugins.run_action("action.post.updated", &a.st.db, &payload.to_string()).await;
-    } else {
-        a.audit("content.create", &slug, &format!("id={cid} status={status}")).await;
-        if status == "publish" {
-            a.st.plugins.run_action("action.post.published", &a.st.db, &payload.to_string()).await;
-        }
-    }
-    // 有效链接或发布状态变化时整体轮换静态目录：旧链接的静态页（含 .br）随旧目录一起退休，不会继续被 Nginx 直出。
-    if let Some(c) = &saved {
-        let new_url = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
-        let link_changed = old_url.as_deref() != Some(new_url.as_str());
-        let visible_changed = existing.as_ref().map(|e| (e.status == "publish") != (c.status == "publish")).unwrap_or(c.status == "publish");
-        if link_changed || visible_changed {
-            let _ = crate::static_pages::rotate_to_old(&a.st);
-        }
-    }
-    a.st.spawn_static_rebuild();
     let base = if kind == "post" { "posts" } else { "pages" };
-    a.redirect(&format!("/admin/{base}/{cid}?m=saved"))
+    a.redirect(&format!("/admin/{base}/{}?m=saved", ok.id))
 }
 
 pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
@@ -2071,7 +1865,7 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
         names.join("、")
     };
     let body = format!(
-        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入 JSON</h2><p class=\"muted small\">把「导出 JSON」得到的内容粘贴到这里并导入：文章按 (type, slug) 去重跳过，正文会用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章 slug 映射。</p><form method=\"post\" action=\"/admin/tools/import\" class=\"stack\">{csrf}<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"{{\"version\":\"0.6.9\", ...}}\" required></textarea><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
+        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入内容</h2><p class=\"muted small\">把内容粘贴到这里，系统会自动识别来源：<b>Pagella 导出 JSON</b>、<b>WordPress WXR（.xml）</b>、<b>Typecho .dat 备份（文本）</b>或 <b>Markdown（带 front-matter）</b>。内容按 (类型, slug) 去重跳过；正文用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章映射并保留回复层级。命令行批量导入（目录/文件）请用 <code>pagella import &lt;路径&gt;</code>。</p><form method=\"post\" action=\"/admin/tools/import\" class=\"stack\">{csrf}<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"粘贴 Pagella JSON / WordPress WXR / Typecho .dat / Markdown 文本\" required></textarea><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
         csrf = a.form_hidden(),
         rows = rows,
         si = esc(&static_info),
@@ -2124,6 +1918,14 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
         .execute(&mut *conn)
         .await
         .map_err(|e| format!("附加备份库失败：{e}"))?;
+    // 旧版备份（schema ≤ 3）没有 api_tokens 表：恢复后清空现有令牌，不尝试从备份拷贝。
+    let bak_has_tokens = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM bak.sqlite_master WHERE type = 'table' AND name = 'api_tokens'",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|e| format!("检查备份表结构失败：{e}"))?
+        > 0;
     sqlx::query("BEGIN IMMEDIATE")
         .execute(&mut *conn)
         .await
@@ -2139,6 +1941,7 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
         "audit_log",
         "plugin_kv",
         "media",
+        "api_tokens",
         "users",
         "options",
     ] {
@@ -2164,6 +1967,11 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
                 res = Err(format!("恢复 {t} 失败：{e}"));
                 break;
             }
+        }
+    }
+    if res.is_ok() && bak_has_tokens {
+        if let Err(e) = sqlx::query("INSERT INTO api_tokens SELECT * FROM bak.api_tokens").execute(&mut *conn).await {
+            res = Err(format!("恢复 api_tokens 失败：{e}"));
         }
     }
     match res {
@@ -2259,150 +2067,18 @@ pub(super) async fn tools_import(a: &mut Actx) -> Response {
     }
     let form = a.form();
     let data = a.f(&form, "data");
-    let v: serde_json::Value = match serde_json::from_str(&data) {
-        Ok(v) => v,
-        Err(e) => return a.message_page("导入失败", &format!("JSON 解析失败：{e}")),
+    if data.trim().is_empty() {
+        return a.message_page("导入失败", "请粘贴要导入的内容（Pagella JSON 导出 / WordPress WXR / Typecho .dat 备份文本 / Markdown）。");
+    }
+    let tz = tz_parse(&a.tz()).unwrap_or(chrono_tz::UTC);
+    let bundle = match crate::import::parse_bytes(data.as_bytes(), "", tz) {
+        Ok(b) => b,
+        Err(e) => return a.message_page("导入失败", &format!("{e:#}")),
     };
-    let plugin_ids = a.st.plugins.content_filter_ids();
-    // 1) 内容
-    let mut cid_map: HashMap<i64, i64> = HashMap::new();
-    let mut slug_map: HashMap<(String, String), i64> = HashMap::new();
-    let mut imported_c = 0usize;
-    let mut skipped_c = 0usize;
-    let contents = v.get("contents").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-    for c in &contents {
-        let old_id = c.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
-        let ctype = c.get("type").and_then(|x| x.as_str()).unwrap_or("post").to_string();
-        let slug = c.get("slug").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let title = c.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let text = c.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let status = c.get("status").and_then(|x| x.as_str()).unwrap_or("draft").to_string();
-        if slug.is_empty() || title.is_empty() {
-            continue;
-        }
-        if repo::slug_exists(&a.st.db, &ctype, &slug, None).await.unwrap_or(false) {
-            skipped_c += 1;
-            continue;
-        }
-        let title_arg = json!({"post_id": 0, "title": title}).to_string();
-        let title_out = a.st.plugins.run_filter("filter.title", &a.st.db, &title_arg).await;
-        let title_filtered = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title.clone());
-        let r = render_markdown(&text);
-        let content_arg = json!({"post_id": 0, "html": r.html}).to_string();
-        let content_out = a.st.plugins.run_filter("filter.content", &a.st.db, &content_arg).await;
-        let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| r.html.clone());
-        let excerpt_raw = excerpt_from_html(&html, 150);
-        let excerpt_arg = json!({"post_id": 0, "excerpt": excerpt_raw}).to_string();
-        let excerpt_out = a.st.plugins.run_filter("filter.excerpt", &a.st.db, &excerpt_arg).await;
-        let excerpt = pagella_plugin::filter_field(&excerpt_out, "excerpt").unwrap_or(excerpt_raw);
-        let hh = html_hash(&text, &plugin_ids);
-        let created = c.get("created_at").and_then(|x| x.as_i64()).unwrap_or_else(now);
-        let modified = c.get("modified_at").and_then(|x| x.as_i64()).unwrap_or(created);
-        let input = repo::ContentInput {
-            title: title_filtered,
-            title_raw: title,
-            slug: slug.clone(),
-            r#type: ctype.clone(),
-            status: if ["publish", "draft", "hidden", "waiting"].contains(&status.as_str()) { status } else { "draft".to_string() },
-            author_id: a.uid(),
-            created_at: created,
-            modified_at: modified,
-            text,
-            html,
-            html_hash: hh,
-            excerpt,
-            allow_comment: c.get("allow_comment").and_then(|x| x.as_i64()).unwrap_or(1),
-            password: String::new(),
-            template: c.get("template").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            sort_order: c.get("sort_order").and_then(|x| x.as_i64()).unwrap_or(0),
-            cover_media_id: None,
-            url_path: pagella_core::permalink::validate_custom_url_path(c.get("url_path").and_then(|x| x.as_str()).unwrap_or("")).unwrap_or_default(),
-        };
-        if let Ok(new_id) = repo::content_create(&a.st.db, &input).await {
-            cid_map.insert(old_id, new_id);
-            slug_map.insert((ctype, slug), new_id);
-            imported_c += 1;
-        }
+    match crate::import::run_import(&a.st, &bundle, a.uid(), &a.ip, false).await {
+        Ok(_rep) => a.redirect("/admin/tools?m=imported"),
+        Err(e) => a.message_page("导入失败", &format!("{e:#}")),
     }
-    // 2) 分类/标签
-    let mut mid_map: HashMap<i64, i64> = HashMap::new();
-    let mut name_map: HashMap<(String, String), i64> = HashMap::new();
-    let metas = v.get("metas").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-    for m in &metas {
-        let mtype = m.get("type").and_then(|x| x.as_str()).unwrap_or("category").to_string();
-        let name = m.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        if name.is_empty() {
-            continue;
-        }
-        let old_id = m.get("id").and_then(|x| x.as_i64()).unwrap_or(0);
-        if let Ok(mid) = repo::meta_find_or_create(&a.st.db, &mtype, &name).await {
-            mid_map.insert(old_id, mid);
-            name_map.insert((mtype, name), mid);
-        }
-    }
-    // 3) 关系
-    let rels = v.get("relationships").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-    let mut rel_by_cid: HashMap<i64, Vec<i64>> = HashMap::new();
-    for r in &rels {
-        let cid = r.get(0).and_then(|x| x.as_i64()).unwrap_or(0);
-        let mid = r.get(1).and_then(|x| x.as_i64()).unwrap_or(0);
-        if let (Some(nc), Some(nm)) = (cid_map.get(&cid), mid_map.get(&mid)) {
-            rel_by_cid.entry(*nc).or_default().push(*nm);
-        }
-    }
-    for (cid, mids) in &rel_by_cid {
-        let _ = repo::set_rels(&a.st.db, *cid, mids).await;
-    }
-    let _ = repo::meta_recount_all(&a.st.db).await;
-    // 4) 评论
-    let comments = v.get("comments").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-    let mut imported_cm = 0usize;
-    let mut touched: Vec<i64> = Vec::new();
-    for cm in &comments {
-        let old_cid = cm.get("cid").and_then(|x| x.as_i64()).unwrap_or(0);
-        let new_cid = *cid_map.get(&old_cid).unwrap_or(&0);
-        let new_cid = if new_cid > 0 {
-            new_cid
-        } else {
-            // 旧 cid 未映射（内容被去重跳过）：尝试用导出里的 slug 找现有内容
-            if let Some(orig) = contents.iter().find(|c| c.get("id").and_then(|x| x.as_i64()) == Some(old_cid)) {
-                let ctype = orig.get("type").and_then(|x| x.as_str()).unwrap_or("post").to_string();
-                let slug = orig.get("slug").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                *slug_map.get(&(ctype.clone(), slug)).unwrap_or(&0)
-            } else {
-                0
-            }
-        };
-        if new_cid <= 0 {
-            continue;
-        }
-        let status = cm.get("status").and_then(|x| x.as_str()).unwrap_or("approved").to_string();
-        let input = repo::CommentInput {
-            cid: new_cid,
-            parent_id: 0,
-            author_id: 0,
-            author: cm.get("author").and_then(|x| x.as_str()).unwrap_or("匿名").to_string(),
-            mail: cm.get("mail").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            url: cm.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            ip_prefix: cm.get("ip_prefix").and_then(|x| x.as_str()).unwrap_or("0.0.0").to_string(),
-            agent: cm.get("agent").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            text: cm.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            status: if ["approved", "waiting", "spam"].contains(&status.as_str()) { status } else { "approved".to_string() },
-        };
-        if repo::comment_insert(&a.st.db, &input).await.is_ok() {
-            imported_cm += 1;
-            touched.push(new_cid);
-        }
-    }
-    touched.sort();
-    touched.dedup();
-    for cid in touched {
-        let _ = repo::recompute_comments_num(&a.st.db, cid).await;
-    }
-    let _ = a.st.bump_epoch().await;
-    a.audit("import.run", "json", &format!("contents={imported_c} skipped={skipped_c} comments={imported_cm}")).await;
-    a.st.spawn_static_rebuild();
-    a.redirect("/admin/tools?m=imported")
 }
 
 pub(super) async fn tools_rebuild(a: &mut Actx) -> Response {

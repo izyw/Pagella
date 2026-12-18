@@ -76,7 +76,8 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").contains("no-store"));
     let txt = body_text(resp).await;
-    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":3", "\"version\":\"0.6.9\"", "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
+    let ver_key = format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"));
+    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":4", ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
         assert!(txt.contains(key), "healthz 缺字段 {key}：{txt}");
     }
 
@@ -269,4 +270,294 @@ async fn admin_login_page_and_csrf_gate() {
     assert_eq!(resp.status(), StatusCode::OK);
     let ct = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
     assert!(ct.starts_with("text/css"), "admin.css Content-Type 异常：{ct}");
+}
+
+
+// ---------------------------------------------------------------------------
+// JSON API v1：令牌认证、增删改查、权限、过期/撤销、限流
+// ---------------------------------------------------------------------------
+
+async fn issue_token(db: &pagella_core::Db, uid: i64, name: &str, expires_at: i64) -> (String, i64) {
+    let secret = pagella_core::util::random_hex(32);
+    let token = format!("pgl_{secret}");
+    let prefix = format!("pgl_{}", &secret[..8]);
+    let hash = pagella_core::util::sha256_hex(token.as_bytes());
+    let id = pagella_core::repo::api_token_create(db, uid, name, &prefix, &hash, expires_at)
+        .await
+        .expect("创建令牌");
+    (token, id)
+}
+
+async fn api_send(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> axum::response::Response {
+    let mut b = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        b = b.header(header::AUTHORIZATION, format!("Bearer {t}"));
+    }
+    if body.is_some() {
+        b = b.header(header::CONTENT_TYPE, "application/json");
+    }
+    let req = b
+        .body(match body {
+            Some(s) => Body::from(s.to_string()),
+            None => Body::empty(),
+        })
+        .unwrap();
+    send(app, req).await
+}
+
+#[tokio::test]
+async fn api_v1_token_auth_crud_permissions_and_limits() {
+    use pagella_core::repo;
+    let tmp = TempDir::new("api");
+    let cfg = test_config(&tmp.0);
+    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let app = build_router(st.clone());
+    let admin = repo::user_create(&st.db, "Admin", "admin", "a@example.com", "x", "admin", "UTC").await.unwrap();
+    let author = repo::user_create(&st.db, "Writer", "writer", "w@example.com", "x", "author", "UTC").await.unwrap();
+    let visitor = repo::user_create(&st.db, "Guest", "guest", "g@example.com", "x", "visitor", "UTC").await.unwrap();
+
+    // 1) 无令牌 / 乱令牌 → 401 + WWW-Authenticate + 统一错误体
+    let resp = api_send(&app, "GET", "/api/v1/me", None, None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let www = resp.headers().get(header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    assert!(www.starts_with("Bearer"), "缺少 WWW-Authenticate：{www}");
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"error\"") && txt.contains("\"code\":\"unauthorized\""), "{txt}");
+    let resp = api_send(&app, "GET", "/api/v1/me", Some("not-a-token"), None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // 2) 有效令牌 → /me
+    let (admin_tok, _admin_tid) = issue_token(&st.db, admin, "测试", 0).await;
+    let resp = api_send(&app, "GET", "/api/v1/me", Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"name\":\"Admin\"") && txt.contains("\"role\":\"admin\"") && txt.contains("\"prefix\":\"pgl_"), "{txt}");
+
+    // 3) 创建 → 查询 → 列表 → PATCH
+    let resp = api_send(
+        &app,
+        "POST",
+        "/api/v1/posts",
+        Some(&admin_tok),
+        Some(r##"{"title":"API 第一篇","text":"# 你好\n\n正文段落。","status":"publish","categories":["技术"],"tags":["Rust"],"slug":"api-first"}"##),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let txt = body_text(resp).await;
+    let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+    let id = v["item"]["id"].as_i64().unwrap();
+    assert_eq!(v["item"]["slug"], "api-first");
+    assert_eq!(v["item"]["status"], "publish");
+    assert!(v["item"]["categories"].as_array().unwrap().iter().any(|x| x == "技术"), "{txt}");
+    assert!(v["item"]["tags"].as_array().unwrap().iter().any(|x| x == "Rust"), "{txt}");
+    assert_eq!(v["item"]["allow_comment"], true);
+    assert!(v["item"]["html"].is_null(), "接口不应返回 html 字段");
+
+    let resp = api_send(&app, "GET", &format!("/api/v1/posts/{id}"), Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("API 第一篇"), "{txt}");
+
+    let resp = api_send(&app, "GET", "/api/v1/posts?type=post&status=publish&limit=10", Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"total\":1") && txt.contains("API 第一篇"), "{txt}");
+
+    let resp = api_send(&app, "PATCH", &format!("/api/v1/posts/{id}"), Some(&admin_tok), Some(r#"{"title":"改过的标题"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("改过的标题") && txt.contains("\"slug\":\"api-first\""), "{txt}");
+    assert!(txt.contains("\"categories\":[\"技术\"]"), "未给 categories 时应保留原分类：{txt}");
+
+    // 4) 作者：只能看/改自己的
+    let (author_tok, _) = issue_token(&st.db, author, "作者", 0).await;
+    let resp = api_send(&app, "GET", &format!("/api/v1/posts/{id}"), Some(&author_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = api_send(&app, "PATCH", &format!("/api/v1/posts/{id}"), Some(&author_tok), Some(r#"{"title":"越权"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = api_send(&app, "POST", "/api/v1/posts", Some(&author_tok), Some(r#"{"title":"作者自己的文章","text":"hi","status":"draft"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = api_send(&app, "GET", "/api/v1/posts", Some(&author_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"total\":1") && txt.contains("作者自己的文章") && !txt.contains("改过的标题"), "{txt}");
+
+    // 5) visitor（不可登录后台的角色）：即便名下有令牌也一律 403
+    let (visitor_tok, _) = issue_token(&st.db, visitor, "访客", 0).await;
+    let resp = api_send(&app, "GET", "/api/v1/me", Some(&visitor_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"forbidden\""), "{txt}");
+    let resp = api_send(&app, "GET", "/api/v1/posts", Some(&visitor_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 6) 分类/标签：管理员可建，作者不行
+    let resp = api_send(&app, "POST", "/api/v1/metas", Some(&admin_tok), Some(r#"{"type":"category","name":"新分类"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = api_send(&app, "POST", "/api/v1/metas", Some(&author_tok), Some(r#"{"type":"category","name":"越权分类"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = api_send(&app, "GET", "/api/v1/metas?type=category", Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("新分类") && txt.contains("技术") && !txt.contains("\"type\":\"tag\""), "{txt}");
+
+    // 7) 删除
+    let resp = api_send(&app, "DELETE", &format!("/api/v1/posts/{id}"), Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"deleted\":true"), "{txt}");
+    let resp = api_send(&app, "GET", &format!("/api/v1/posts/{id}"), Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 8) 未知路径 / 坏 JSON / 缺字段
+    let resp = api_send(&app, "GET", "/api/v1/nope", Some(&admin_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let resp = api_send(&app, "POST", "/api/v1/posts", Some(&admin_tok), Some("{bad json")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"invalid_json\""), "{txt}");
+    let resp = api_send(&app, "POST", "/api/v1/posts", Some(&admin_tok), Some(r#"{"text":"无标题"}"#)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"missing_field\""), "{txt}");
+
+    // 9) 过期 / 撤销
+    let (exp_tok, _) = issue_token(&st.db, admin, "过期", pagella_core::util::now() - 10).await;
+    let resp = api_send(&app, "GET", "/api/v1/me", Some(&exp_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"token_expired\""), "{txt}");
+    let (rev_tok, rev_id) = issue_token(&st.db, admin, "待撤销", 0).await;
+    assert!(repo::api_token_delete_any(&st.db, rev_id).await.unwrap());
+    let resp = api_send(&app, "GET", "/api/v1/me", Some(&rev_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"unauthorized\""), "{txt}");
+
+    // 10) 限流：每令牌每分钟 300 次，第 301 次 → 429 + Retry-After: 60
+    let (rl_tok, _) = issue_token(&st.db, admin, "限流", 0).await;
+    for i in 0..300 {
+        let resp = api_send(&app, "GET", "/api/v1/me", Some(&rl_tok), None).await;
+        assert_eq!(resp.status(), StatusCode::OK, "第 {} 次不应被限流", i + 1);
+    }
+    let resp = api_send(&app, "GET", "/api/v1/me", Some(&rl_tok), None).await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers().get(header::RETRY_AFTER).and_then(|v| v.to_str().ok()), Some("60"));
+    let txt = body_text(resp).await;
+    assert!(txt.contains("\"code\":\"rate_limited\""), "{txt}");
+}
+
+// ---------------------------------------------------------------------------
+// 导入器：WXR 解析 + 试运行不写库 + 正式导入 + 重复导入不重复
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn import_wxr_dry_run_dedupe_and_comment_threads() {
+    use pagella_core::repo;
+    let tmp = TempDir::new("imp");
+    let cfg = test_config(&tmp.0);
+    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let admin = repo::user_create(&st.db, "Admin", "admin", "a@example.com", "x", "admin", "UTC").await.unwrap();
+
+    let wxr = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:wp="http://wordpress.org/export/1.2/">
+<channel>
+  <item>
+    <title>旧站第一篇</title>
+    <content:encoded><![CDATA[<p>你好，<strong>世界</strong>。</p><h2>小节</h2>]]></content:encoded>
+    <wp:post_id>1</wp:post_id>
+    <wp:post_name>old-first</wp:post_name>
+    <wp:status>publish</wp:status>
+    <wp:post_type>post</wp:post_type>
+    <wp:post_date_gmt>2020-01-02 03:04:05</wp:post_date_gmt>
+    <category domain="category"><![CDATA[技术]]></category>
+    <category domain="post_tag"><![CDATA[Rust]]></category>
+    <wp:comment>
+      <wp:comment_id>11</wp:comment_id>
+      <wp:comment_author><![CDATA[张三]]></wp:comment_author>
+      <wp:comment_date_gmt>2020-01-02 04:00:00</wp:comment_date_gmt>
+      <wp:comment_content><![CDATA[沙发]]></wp:comment_content>
+      <wp:comment_approved>1</wp:comment_approved>
+      <wp:comment_parent>0</wp:comment_parent>
+    </wp:comment>
+    <wp:comment>
+      <wp:comment_id>12</wp:comment_id>
+      <wp:comment_author><![CDATA[李四]]></wp:comment_author>
+      <wp:comment_date_gmt>2020-01-02 05:00:00</wp:comment_date_gmt>
+      <wp:comment_content><![CDATA[回复张三]]></wp:comment_content>
+      <wp:comment_approved>1</wp:comment_approved>
+      <wp:comment_parent>11</wp:comment_parent>
+    </wp:comment>
+  </item>
+  <item>
+    <title>关于</title>
+    <content:encoded><![CDATA[<p>页面</p>]]></content:encoded>
+    <wp:post_id>2</wp:post_id>
+    <wp:post_name>about</wp:post_name>
+    <wp:status>publish</wp:status>
+    <wp:post_type>page</wp:post_type>
+  </item>
+  <item>
+    <title>附件图片</title>
+    <wp:post_id>3</wp:post_id>
+    <wp:post_name>img</wp:post_name>
+    <wp:post_type>attachment</wp:post_type>
+    <wp:status>inherit</wp:status>
+  </item>
+</channel>
+</rss>"#;
+    let tz = pagella_core::util::tz_parse("UTC").unwrap();
+    let bundle = pagella_web::import::parse_wxr_str(wxr, tz).expect("解析 WXR");
+    assert_eq!(bundle.contents.len(), 2);
+    assert_eq!(bundle.ignored_contents, 1);
+    assert_eq!(bundle.comments.len(), 2);
+
+    // 试运行：统计正确且不写库
+    let rep = pagella_web::import::run_import(&st, &bundle, admin, "test", true).await.unwrap();
+    assert!(rep.dry_run);
+    assert_eq!(rep.contents_imported, 2);
+    assert_eq!(rep.contents_skipped, 0);
+    assert_eq!(rep.comments_imported, 2);
+    assert!(repo::content_by_slug(&st.db, "post", "old-first").await.unwrap().is_none(), "试运行不应写库");
+
+    // 正式导入
+    let rep = pagella_web::import::run_import(&st, &bundle, admin, "test", false).await.unwrap();
+    assert_eq!(rep.contents_imported, 2);
+    assert_eq!(rep.contents_skipped, 0);
+    assert_eq!(rep.comments_imported, 2);
+    let post = repo::content_by_slug(&st.db, "post", "old-first").await.unwrap().expect("文章应已导入");
+    assert_eq!(post.title, "旧站第一篇");
+    assert_eq!(post.status, "publish");
+    assert_eq!(post.created_at, 1577934245); // 2020-01-02 03:04:05 UTC
+    assert_eq!(post.comments_num, 2);
+    assert!(post.html.contains("<strong>世界</strong>"), "HTML 应渲染出 strong：{}", post.html);
+    assert!(post.html.contains("<h2"), "HTML 应渲染出 h2：{}", post.html);
+    let page = repo::content_by_slug(&st.db, "page", "about").await.unwrap().expect("页面应已导入");
+    assert_eq!(page.r#type, "page");
+    let rels = repo::rels_for_content(&st.db, post.id).await.unwrap();
+    assert!(rels.iter().any(|m| m.r#type == "category" && m.name == "技术"), "缺分类");
+    assert!(rels.iter().any(|m| m.r#type == "tag" && m.name == "Rust"), "缺标签");
+
+    // 评论：父子关系保留
+    let (cms, total) = repo::comments_admin(&st.db, None, Some(post.id), None, 10, 0).await.unwrap();
+    assert_eq!(total, 2);
+    let top = cms.iter().find(|c| c.author == "张三").expect("缺张三的评论");
+    let reply = cms.iter().find(|c| c.author == "李四").expect("缺李四的评论");
+    assert_eq!(top.parent_id, 0);
+    assert_eq!(reply.parent_id, top.id, "回复应挂在张三的评论下");
+
+    // 重复导入：内容与评论都跳过，不重复插入
+    let rep = pagella_web::import::run_import(&st, &bundle, admin, "test", false).await.unwrap();
+    assert_eq!(rep.contents_imported, 0);
+    assert_eq!(rep.contents_skipped, 2);
+    assert_eq!(rep.comments_imported, 0);
+    assert_eq!(rep.comments_skipped, 2);
+    let (_, total) = repo::comments_admin(&st.db, None, Some(post.id), None, 10, 0).await.unwrap();
+    assert_eq!(total, 2, "重复导入不应增加评论");
 }

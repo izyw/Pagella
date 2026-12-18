@@ -110,6 +110,20 @@ pub struct AuditRow {
     pub detail: String,
 }
 
+/// 应用令牌（JSON API 认证）：库里只存 sha256 哈希与前缀，明文仅在创建时返回一次。
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct ApiToken {
+    pub id: i64,
+    pub user_id: i64,
+    pub name: String,
+    pub token_hash: String,
+    pub prefix: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+    /// 0 表示永不过期。
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     pub id: i64,

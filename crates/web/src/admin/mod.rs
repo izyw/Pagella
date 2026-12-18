@@ -109,6 +109,8 @@ impl Actx {
             "loggedout" => "已退出登录",
             "disabled" => "已停用",
             "enabled" => "已启用",
+            "token_revoked" => "令牌已撤销，使用它的请求会立即被拒绝",
+            "token_expired" => "令牌已过期",
             _ => "",
         };
         if text.is_empty() {
@@ -506,9 +508,14 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         // ---- 审计 ----
         ("GET", ["audit"]) => audit_page(&a).await,
         // ---- 个人资料 ----
-        ("GET", ["profile"]) => profile_page(&a, None).await,
+        ("GET", ["profile"]) => profile_page(&a, None, None).await,
         ("POST", ["profile", "save"]) => profile_save(&mut a).await,
         ("POST", ["profile", "password"]) => profile_password(&mut a).await,
+        ("POST", ["profile", "tokens", "create"]) => token_create_post(&mut a).await,
+        ("POST", ["profile", "tokens", id, "delete"]) => match id.parse::<i64>() {
+            Ok(n) => token_revoke_post(&mut a, n).await,
+            Err(_) => not_found(&a),
+        },
         ("POST", ["2fa", "enable"]) => twofa_enable_post(&mut a).await,
         ("POST", ["2fa", "confirm"]) => twofa_confirm_post(&mut a).await,
         ("POST", ["2fa", "disable"]) => twofa_disable_post(&mut a).await,
@@ -1112,7 +1119,7 @@ pub(crate) fn pager_html(base: &str, page: i64, total_pages: i64, extra: Vec<(&s
 // 个人资料与 2FA
 // ---------------------------------------------------------------------------
 
-async fn profile_page(a: &Actx, recovery: Option<&[String]>) -> Response {
+async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&str>) -> Response {
     let Some(user) = a.user() else {
         return a.redirect("/admin/login");
     };
@@ -1155,8 +1162,66 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>) -> Response {
         )
     };
     let tz = a.tz();
+    // ---- API 令牌 ----
+    let new_token_html = match new_token {
+        Some(tok) => {
+            let base = a
+                .st
+                .site_opts()
+                .get_or("site_url", &a.st.cfg.server.public_url)
+                .trim_end_matches('/')
+                .to_string();
+            format!(
+                "<div class=\"card warn\"><h2>新令牌（只显示这一次）</h2><p>请立刻复制保存；离开本页后无法再次查看明文，只能撤销后重建。</p><pre class=\"codes\">{}</pre><p class=\"muted small\">使用示例：</p><pre class=\"codes\">curl -H \"Authorization: Bearer {}\" {}/api/v1/me</pre></div>",
+                esc(tok),
+                esc(tok),
+                esc(&base)
+            )
+        }
+        None => String::new(),
+    };
+    let tokens = repo::api_token_list(&a.st.db, user.id).await.unwrap_or_default();
+    let mut token_rows = String::new();
+    let mut token_forms = String::new();
+    for t in &tokens {
+        let exp_text = if t.expires_at == 0 {
+            "永不过期".to_string()
+        } else if t.expires_at <= now() {
+            format!("已过期 {}", fmt_dt(t.expires_at, &tz, "%Y-%m-%d %H:%M"))
+        } else {
+            fmt_dt(t.expires_at, &tz, "%Y-%m-%d %H:%M")
+        };
+        token_rows.push_str(&format!(
+            "<tr><td class=\"mono\">{prefix}</td><td>{name}</td><td class=\"mono\">{created}</td><td class=\"mono\">{used}</td><td><span class=\"badge\">{exp}</span></td><td class=\"ops\"><button class=\"btn btn--ghost btn--sm\" type=\"submit\" form=\"tk-{id}\" data-confirm=\"确认撤销令牌 {prefix}？使用它的请求会立即失败。\">撤销</button></td></tr>",
+            prefix = esc(&t.prefix),
+            name = esc(&t.name),
+            created = esc(&fmt_dt(t.created_at, &tz, "%Y-%m-%d %H:%M")),
+            used = if t.last_used_at > 0 {
+                esc(&fmt_dt(t.last_used_at, &tz, "%Y-%m-%d %H:%M"))
+            } else {
+                "从未使用".to_string()
+            },
+            exp = esc(&exp_text),
+            id = t.id,
+        ));
+        token_forms.push_str(&format!(
+            "<form id=\"tk-{id}\" method=\"post\" action=\"/admin/profile/tokens/{id}/delete\" class=\"hidden\">{csrf}</form>",
+            id = t.id,
+            csrf = a.form_hidden(),
+        ));
+    }
+    if tokens.is_empty() {
+        token_rows.push_str("<tr><td colspan=\"6\" class=\"muted\">还没有令牌。JSON 接口（/api/v1）需要通过令牌认证。</td></tr>");
+    }
+    let tokens_html = format!(
+        "{new_token_html}<div class=\"card\"><h2>API 令牌</h2><p class=\"muted small\">用于脚本或外部程序调用 JSON 接口（<code>/api/v1</code>）。令牌等同你的账号权限，库里只存哈希、明文只在创建时显示一次；可随时撤销，也可设置有效期。请求头：<code>Authorization: Bearer pgl_…</code>。每人最多 50 个。</p><form method=\"post\" action=\"/admin/profile/tokens/create\" class=\"inline-form\">{csrf}<label>名称<input name=\"name\" maxlength=\"64\" placeholder=\"例如：备份脚本\" required></label><label>有效期（天，0=永不过期）<input type=\"number\" name=\"days\" min=\"0\" max=\"36500\" value=\"0\" style=\"width:9em\"></label><label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn primary\" type=\"submit\">创建令牌</button></form><table class=\"table\"><thead><tr><th>前缀</th><th>名称</th><th>创建时间</th><th>最后使用</th><th>过期时间</th><th></th></tr></thead><tbody>{rows}</tbody></table>{forms}</div>",
+        new_token_html = new_token_html,
+        csrf = a.form_hidden(),
+        rows = token_rows,
+        forms = token_forms,
+    );
     let body = format!(
-        "{rec_html}<div class=\"card\"><h2>基本资料</h2><form method=\"post\" action=\"/admin/profile/save\" class=\"form grid2\">{csrf}<label>登录名<input value=\"{name}\" disabled></label><label>显示名<input name=\"screen_name\" value=\"{sn}\"></label><label>邮箱<input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label>个人网址<input name=\"url\" value=\"{url}\" placeholder=\"https://\"></label><label>时区（IANA）<input name=\"timezone\" value=\"{utz}\" placeholder=\"Asia/Shanghai\"></label><label>角色<input value=\"{role}\" disabled></label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存资料</button></div></form></div><div class=\"card\"><h2>修改密码</h2><form method=\"post\" action=\"/admin/profile/password\" class=\"form grid2\">{csrf}<label>当前密码<input type=\"password\" name=\"old\" autocomplete=\"current-password\" required></label><label>新密码（至少 10 位）<input type=\"password\" name=\"new\" autocomplete=\"new-password\" minlength=\"10\" required></label><label>确认新密码<input type=\"password\" name=\"new2\" autocomplete=\"new-password\" minlength=\"10\" required></label><div class=\"span2\"><button class=\"btn\" type=\"submit\">修改密码</button></div></form></div>{totp_html}<p class=\"muted small\">站点时区：{tz}</p>",
+        "{rec_html}<div class=\"card\"><h2>基本资料</h2><form method=\"post\" action=\"/admin/profile/save\" class=\"form grid2\">{csrf}<label>登录名<input value=\"{name}\" disabled></label><label>显示名<input name=\"screen_name\" value=\"{sn}\"></label><label>邮箱<input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label>个人网址<input name=\"url\" value=\"{url}\" placeholder=\"https://\"></label><label>时区（IANA）<input name=\"timezone\" value=\"{utz}\" placeholder=\"Asia/Shanghai\"></label><label>角色<input value=\"{role}\" disabled></label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存资料</button></div></form></div><div class=\"card\"><h2>修改密码</h2><form method=\"post\" action=\"/admin/profile/password\" class=\"form grid2\">{csrf}<label>当前密码<input type=\"password\" name=\"old\" autocomplete=\"current-password\" required></label><label>新密码（至少 10 位）<input type=\"password\" name=\"new\" autocomplete=\"new-password\" minlength=\"10\" required></label><label>确认新密码<input type=\"password\" name=\"new2\" autocomplete=\"new-password\" minlength=\"10\" required></label><div class=\"span2\"><button class=\"btn\" type=\"submit\">修改密码</button></div></form></div>{totp_html}{tokens_html}<p class=\"muted small\">站点时区：{tz}</p>",
         csrf = a.form_hidden(),
         name = esc(&user.name),
         sn = esc(&user.screen_name),
@@ -1165,6 +1230,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>) -> Response {
         utz = esc(&user.timezone),
         role = esc(&user.role),
         totp_html = totp_html,
+        tokens_html = tokens_html,
         tz = esc(&tz),
     );
     a.admin_page("个人资料", "profile", &body)
@@ -1313,9 +1379,88 @@ async fn twofa_confirm_post(a: &mut Actx) -> Response {
         csrf_cookie: a.csrf_cookie.clone(),
         set_cookies: std::mem::take(&mut a.set_cookies),
     };
-    let resp = profile_page(&a2, Some(&codes)).await;
+    let resp = profile_page(&a2, Some(&codes), None).await;
     a.set_cookies = std::mem::take(&mut a2.set_cookies);
     resp
+}
+
+async fn token_create_post(a: &mut Actx) -> Response {
+    let Some(user) = a.user().cloned() else {
+        return a.redirect("/admin/login");
+    };
+    let form = a.form();
+    let name = a.f(&form, "name").trim().to_string();
+    if name.is_empty() || name.chars().count() > 64 {
+        return a.message_page("创建失败", "令牌名称不能为空，且不超过 64 个字符。");
+    }
+    let days_txt = a.f(&form, "days");
+    let days_txt = days_txt.trim();
+    let days: i64 = if days_txt.is_empty() {
+        0
+    } else {
+        match days_txt.parse::<i64>() {
+            Ok(d) => d,
+            Err(_) => return a.message_page("创建失败", "有效期天数必须是整数（0 表示永不过期）。"),
+        }
+    };
+    if days < 0 || days > 36500 {
+        return a.message_page("创建失败", "有效期天数须在 0–36500 之间（0 表示永不过期）。");
+    }
+    let pw = a.f(&form, "password");
+    let hash = user.password_hash.clone();
+    let Some(ok) = argon2_run(&a.st, move || password_verify(&hash, &pw)).await else {
+        return a.message_page("创建失败", "服务繁忙，请稍后再试。");
+    };
+    if !ok {
+        return a.message_page("创建失败", "当前密码不正确。");
+    }
+    if repo::api_token_count(&a.st.db, user.id).await.unwrap_or(0) >= 50 {
+        return a.message_page("创建失败", "每人最多 50 个令牌，请先撤销不用的令牌。");
+    }
+    let secret = random_hex(32);
+    let token = format!("pgl_{secret}");
+    let prefix = format!("pgl_{}", &secret[..8]);
+    let token_hash = sha256_hex(token.as_bytes());
+    let expires_at = if days > 0 { now() + days * 86400 } else { 0 };
+    if let Err(e) = repo::api_token_create(&a.st.db, user.id, &name, &prefix, &token_hash, expires_at).await {
+        return a.message_page("创建失败", &format!("写入数据库失败：{e}"));
+    }
+    a.audit("token.create", &name, &format!("prefix={prefix} expires_at={expires_at}")).await;
+    // 重新读取用户后只展示一次明文
+    let fresh = repo::user_by_id(&a.st.db, user.id).await.ok().flatten();
+    let mut a2 = Actx {
+        st: a.st.clone(),
+        method: a.method.clone(),
+        path: a.path.clone(),
+        rest: a.rest.clone(),
+        query: a.query.clone(),
+        headers: a.headers.clone(),
+        body: a.body.clone(),
+        nonce: a.nonce.clone(),
+        ip: a.ip.clone(),
+        user: fresh,
+        sid_hash: a.sid_hash.clone(),
+        csrf: a.csrf.clone(),
+        csrf_cookie: a.csrf_cookie.clone(),
+        set_cookies: std::mem::take(&mut a.set_cookies),
+    };
+    let resp = profile_page(&a2, None, Some(&token)).await;
+    a.set_cookies = std::mem::take(&mut a2.set_cookies);
+    resp
+}
+
+async fn token_revoke_post(a: &mut Actx, id: i64) -> Response {
+    let Some(user) = a.user().cloned() else {
+        return a.redirect("/admin/login");
+    };
+    match repo::api_token_delete(&a.st.db, id, user.id).await {
+        Ok(true) => {
+            a.audit("token.revoke", &format!("id={id}"), &format!("user={}", user.name)).await;
+            a.redirect("/admin/profile?m=token_revoked")
+        }
+        Ok(false) => a.message_page("撤销失败", "找不到该令牌，或它不属于当前账号。"),
+        Err(e) => a.message_page("撤销失败", &format!("{e}")),
+    }
 }
 
 async fn twofa_disable_post(a: &mut Actx) -> Response {
