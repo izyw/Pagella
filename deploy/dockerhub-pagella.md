@@ -97,6 +97,8 @@ HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/
 
 **用 Compose 的话**：源码仓库的 Release 包里有一份 `docker-compose.yml`（服务只有 `app` 与按需调用的 `certbot`），下载解压后按 `.env.example` 填好 `.env`，`docker compose up -d app` 即可，步骤见 <https://github.com/izyw/pagella#安装>；也可以直接用一键脚本 `deploy/get.sh`（自动装 Docker、申请证书、配每日备份与续期 cron）。
 
+**不想用 Docker？** 裸机一键安装（单二进制 + 系统 Nginx + certbot + systemd + 定时备份/续期，自带交互引导）：`curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash`，详见 <https://github.com/izyw/pagella#安装>。
+
 ## 环境变量
 
 | 变量 | 作用 |
