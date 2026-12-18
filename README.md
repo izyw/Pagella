@@ -7,8 +7,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.7.2`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.7.2`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.7.3`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.7.3`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -76,7 +76,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.7.2
+  izyw/pagella:0.7.3
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -84,8 +84,8 @@ docker run -d --name pagella --restart unless-stopped \
 **手动用 Compose 部署**（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.2/pagella-0.7.2-linux-x86_64.tar.gz
-tar xzf pagella-0.7.2-linux-x86_64.tar.gz && cd pagella-0.7.2-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.3/pagella-0.7.3-linux-x86_64.tar.gz
+tar xzf pagella-0.7.3-linux-x86_64.tar.gz && cd pagella-0.7.3-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -142,7 +142,7 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 | `pagella cache rebuild \| flush` | 重建全部静态页并预热 / 只清空进程内缓存 |
 | `pagella user add \| passwd \| list` | 维护管理员账号 |
 | `pagella theme list \| check \| activate` | 检查、列出和切换主题 |
-| `pagella plugin list \| enable \| disable` | 插件的查看与启停 |
+| `pagella plugin list \| enable \| disable \| install \| remove` | 插件的查看、启停、从 zip 安装与删除（内置插件不可删除） |
 | `pagella seed [--posts 1000 --comments 50000]` | 生成压测数据 |
 | `pagella token create \| list \| revoke` | 管理 JSON 接口用的应用令牌（明文只在创建时显示一次） |
 | `pagella import <路径> [--dry-run] [--author 登录名]` | 导入内容：自动识别 Pagella JSON、WordPress WXR、Typecho .dat、Markdown 文件或目录 |
@@ -163,9 +163,9 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 
 主题就是 `share/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
 
-插件放在 `share/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy` 跟 Pagella 在同一个进程里跑；第三方插件是外部进程，钩子每触发一次就起一个子进程，通过 stdin/stdout 交换一个 JSON，默认超时 2000ms，连续失败会被熔断（连续失败就先停掉，不再往下调）。所以用任何语言写都行，不用编译。要注意进程插件没有沙箱，它跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
+插件放在 `share/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
 
-写主题、写插件，或者想从 WordPress / Typecho 搬过来，可以看 [docs/theme-dev.md](docs/theme-dev.md) 和 [docs/plugin-dev.md](docs/plugin-dev.md)，里面有对照说明；最小的例子在 `examples/theme-mini` 和 `examples/plugin-demo`，评论广告过滤插件（对标 Akismet / SmartSpam）在 `examples/plugin-comment-guard`，打包成 zip 后在后台插件页上传即可启用。
+写主题、写插件，或者想从 WordPress / Typecho 搬过来，可以看 [docs/theme-dev.md](docs/theme-dev.md) 和 [docs/plugin-dev.md](docs/plugin-dev.md)，里面有对照说明；最小的例子在 `examples/theme-mini` 和 `examples/plugin-demo`（常驻进程 + 回调示例）。评论广告过滤（对标 Akismet / SmartSpam）已内置为 `comment-guard`，启用即用；`examples/plugin-comment-guard` 是它的 Python 常驻写法参考。
 
 ### 构建与测试
 

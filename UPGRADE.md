@@ -30,6 +30,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.7.2 → 0.7.3：无迁移（插件系统补齐短板 + 内置 comment-guard）
+
+数据库结构与 0.7.2 相同（schema 5），无需迁移，替换二进制或镜像后重启即可。插件接口仍为 1，旧插件不改清单行为不变。
+
+- **进程插件常驻模式**：清单加 `stream = true`，脚本改为循环逐行读写（每行一个 JSON 请求/响应），宿主复用常驻工作进程（最多 4 个，空闲 120 秒回收，超时/崩溃自动重建），不再每次钩子调用起一次子进程；并可在处理期间回调宿主 KV / HTTP / 邮件接口。
+- **权限落地**：`http`（宿主内置 HTTP/1.1 客户端，仅明文 `http://`，5 秒超时，1MB 响应体，不跟随重定向；HTTPS 请在插件进程内自行请求）、`assets`（`/assets/plugins/<id>/…`，已启用且声明才可访问）、`cron`（`action.cron.daily` 需同时声明）、`mail`（回调 `mail_send`，仍只写 outbox 与日志，无 SMTP 发信实现）均对进程插件生效。
+- **KV 原子自增**：响应新增 `"kv_incr": {"键": 增量}`，常驻回调另有 `kv_incr`；内置 `read-count` 改用原子自增，高并发浏览不再丢计数。
+- **内置插件 `comment-guard`**：默认不启用、不可删除。后台「插件」页点「启用」或执行 `pagella plugin enable comment-guard`（重启服务后生效）即开始过滤评论；设置项与 0.7.2 的示例插件一致（`action` / `max_links` / `keywords` / `blocked_domains` / `check_author`），扩展页为 `/admin/ext/comment-guard/`。此前若已在 0.7.2 上传过同名用户版 `comment-guard`，升级后内置清单同 id 会与之冲突，请在后台删掉用户版再启用内置版（`plugin.comment-guard.*` 设置保留）。
+- **命令行**：新增 `pagella plugin install <zip>` 与 `pagella plugin remove <id>`；`pagella plugin list` 增加类型列（`内置原生` / `进程·常驻` / `进程`）。
+- `/healthz` 的 `version` 为 `0.7.3`，`schema` 仍为 `5`。
+
 ## 0.7.1 → 0.7.2：无迁移（新增评论判定钩子 filter.comment 与示例插件）
 
 数据库结构与 0.7.1 相同（schema 5），无需迁移，替换二进制或镜像后重启即可。

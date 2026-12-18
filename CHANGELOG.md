@@ -2,6 +2,35 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.7.3] - 2026-12-18
+
+补齐插件系统短板：进程插件支持常驻工作进程与宿主回调（性能与能力不再「长短脚」），KV 新增原子自增，`http` / `assets` / `cron` / `mail` 权限全部落地，命令新增 `plugin install` / `plugin remove`，并把评论广告过滤做成内置原生插件 `comment-guard`（默认不启用，零进程开销）。无 schema 迁移；插件接口仍为 1，旧插件不改清单行为完全不变。
+
+### Added
+
+- **常驻进程模式 `stream = true`**（`crates/plugin/src/process.rs`）：清单加一行 `stream = true` 即启用工作进程池——最多 4 个并发进程、按需增长、调用完归还复用（后进先出）、空闲 120 秒回收、超时/崩溃/非法输出杀进程并在下次调用自动重建；协议改为逐行 JSON（宿主一行请求 ↔ 插件一行响应），`handle_output` 支持多行响应中的最终结果。不再为每次钩子调用启动一次解释器。
+- **宿主回调（仅常驻模式）**：插件处理请求期间可写一行 `{"call":{"id":1,"op":"kv_incr","key":"…","delta":1}}`，宿主按 `capabilities` 鉴权执行后回一行 `{"call_result":{"id":1,"ok":true,"value":…}}`。支持 `kv_get` / `kv_set` / `kv_incr` / `kv_delete` / `kv_list` / `http_get` / `http_post` / `mail_send`，单次调用最多 32 次回调。
+- **KV 原子自增**：`repo::kv_incr`（单写通道内读旧值 + 写新值，饱和 `i64`，旧值缺失或非整数按 0 计）；`HostApi` 新增 `kv_incr`；进程响应新增 `"kv_incr": {"键": 增量}`（单次与常驻模式均可直接写结果）；内置 `read-count` 改用原子自增，高并发浏览同一篇文章不再丢计数。
+- **`http` 权限真正生效**：宿主内置最小 HTTP/1.1 客户端 `crates/plugin/src/httpc.rs`（cookie 无、仅明文 `http://`，单次超时 5 秒，响应体上限 1MB，支持 chunked 与 IPv6，不跟随重定向；`https://` 明确报错并提示在插件进程内自行请求），常驻插件通过回调 `http_get` / `http_post` 使用。
+- **`assets` 权限真正生效**：内置插件 `share/plugins/<id>/assets/`、用户插件 `<data_dir>/plugins/<id>/assets/`，经 `/assets/plugins/<id>/<文件>` 访问，仅当插件已启用且声明 `assets` 时提供（压缩/ETag/缓存头沿用原有静态资源链路）。
+- **`cron` 权限真正生效**：`action.cron.daily` 现在要求插件同时声明 `cron` 权限（与 `admin.page` 需 `admin_page` 同一规则），未声明不触发。
+- **内置插件 `comment-guard`（评论广告过滤，默认不启用，不可删除）**：Rust 原生实现（`crates/plugin/src/comment_guard.rs` + `share/plugins/comment-guard/plugin.toml`），五类规则（链接数上限、短链/广告域名黑名单、关键词变体、疑似手机号、灌水）与 `reject` / `review` 两种处理方式，`admin.page` 后台扩展页展示累计拦截数、其中待审数、当前规则概要与最近 20 条拦截记录（统计用 `kv_incr` 原子自增，并发不丢计数；时间按站点时区）。后台插件页启用即可，无需上传、零子进程开销；同 id 不可重复安装，CLI 与后台均拒绝删除。
+- **命令行插件管理**：`pagella plugin install <zip>`（与后台上传等价，安装后默认未启用）、`pagella plugin remove <id>`（别名 `uninstall`，内置插件不可删除）、`pagella plugin list` 增加类型列（`内置原生` / `进程·常驻` / `进程`）。
+- **示例与文档**：`examples/plugin-demo` 升级为 `stream = true` 常驻模式并用回调 `kv_incr` 统计访问；`examples/plugin-comment-guard` 改为 Python 常驻写法参考（id 改为 `comment-guard-demo`，避免与内置冲突）；`docs/plugin-dev.md` 重写常驻模式、回调协议、`kv_incr`、权限现状、内置插件表、CLI 与 PHP / Node 示例；插件详情页与上传说明同步标注「进程插件·常驻」。
+- **测试**：`kv_incr` 50 并发自增断言；`process_plugin` 新增常驻插件复用同一进程（n=1→2）、回调 `kv_incr` 累加、超时杀进程后重建、并发两调用扩展池；`httpc` URL 解析与 chunked 解码；`comment_guard` 五规则变体与 MockHost 端到端；e2e 改为断言内置 `comment-guard` 默认未启用 → 启用拦截 → 统计 → 待审 → 停用 → 不可删除，并覆盖 CLI `install` / `remove` / 内置不可删与常驻插件回调计数。
+
+### Changed
+
+- 插件列表 `PluginInfo` 新增 `stream` 字段；`site_json` 新增 `site.timezone`；进程请求新增 `"stream"` 字段与 `PAGELLA_PLUGIN_STREAM` 环境变量（仅常驻模式）。
+- 后台插件列表「进程插件」徽标区分「进程插件·常驻」与「进程插件」；插件详情页「可运行」说明写明当前为常驻还是每次起子进程。
+
+### Notes
+
+- 无数据库迁移（schema 仍为 5），替换二进制或镜像重启即可；旧插件不写 `stream` 时行为与 0.7.2 完全一致。
+- 如实的边界：WASM 执行引擎仍未接入（`wit/pagella-plugin.wit` 接口已定，插件会被标为不可执行）；宿主内置 `http` 客户端未链接 TLS，仅支持明文 `http://`，HTTPS 请在插件进程内用脚本语言自带库；宿主 `mail_send` 仍只写插件 KV `outbox` 与日志，没有内置 SMTP 发信实现；单次模式（不写 `stream`）的旧插件仍每次调用起子进程，改成 `stream = true` 并循环逐行读写即可获得常驻复用。
+- 推荐：新写进程插件一律加 `stream = true`（示例 `examples/plugin-demo/plugin.py`）；评论过滤直接用内置 `comment-guard`。
+- WSL 下 `cargo test --workspace --offline` 全部通过；`scripts/e2e.sh` 全部通过（PASS=226 FAIL=0 SKIP=0）。
+
 ## [0.7.2] - 2026-12-18
 
 新增评论整条判定钩子 `filter.comment`，并附带示例插件「评论广告过滤（comment-guard）」，功能对标 WordPress Akismet / Typecho SmartSpam。无 schema 迁移；插件接口仍为 1，仅新增钩子（旧插件不受影响）。
