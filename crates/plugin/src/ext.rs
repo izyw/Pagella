@@ -1,4 +1,4 @@
-//! 插件扩展宿主回调（0.8.0）：`HostApi::extended` 与进程插件回调行 `{op, ...}` 的统一实现。
+//! 插件扩展宿主回调（0.8.1）：`HostApi::extended` 与进程插件回调行 `{op, ...}` 的统一实现。
 //!
 //! 所有操作都先校验插件清单声明的 capability，再在受限参数范围内访问站点数据：
 //! - `query_posts` / `get_post` / `list_terms` / `get_user`：只读查询（`content`）；

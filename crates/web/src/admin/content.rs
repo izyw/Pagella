@@ -775,7 +775,7 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
         ("category".to_string(), "分类".to_string(), true),
         ("tag".to_string(), "标签".to_string(), false),
     ];
-    for t in crate::site_ext::regs().taxonomies {
+    for t in crate::site_ext::regs().taxonomies.iter() {
         tax_list.push((t.name.clone(), t.label_or_name(), t.hierarchical));
     }
     let mut del_forms = String::new();

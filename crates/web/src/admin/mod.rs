@@ -1034,7 +1034,7 @@ async fn forgot_submit(a: &mut Actx) -> Response {
                     l = esc(&link)
                 );
             } else {
-                // 0.8.0：配置了 SMTP 时发重置邮件（标题带站点名，正文含 30 分钟有效的重置链接）
+                // 0.8.1：配置了 SMTP 时发重置邮件（标题带站点名，正文含 30 分钟有效的重置链接）
                 let subject = format!("[{site_name}] 重置密码", site_name = site.get_or("site_name", "Pagella"));
                 let mail_body = format!(
                     "你好 {name}：\n\n请在 30 分钟内打开以下链接重置密码：\n{link}\n\n如非本人操作，请忽略此邮件。\n",

@@ -1,48 +1,63 @@
-//! 0.8.0 站点扩展支撑：插件注册表内存镜像、主题数据后端（受控取数）、菜单与小工具渲染。
+//! 0.8.1 站点扩展支撑：插件注册表内存镜像、主题数据后端（受控取数）、菜单与小工具渲染。
 //!
 //! 主题模板只能通过白名单函数（`query_posts` / `get_post` / `query_terms` / `get_user` /
 //! `theme_region` / `widget_area` / `menu`）访问站点数据；这些函数经 `theme_backend` 注入的
 //! 宿主桥回到本模块，按只读公开口径查询（仅 `publish` 内容，不暴露草稿与用户邮箱）。
 
 use std::future::Future;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use serde_json::{json, Value};
 
 use pagella_core::models::{Content, Meta, User};
 use pagella_core::repo;
-use pagella_core::util::{now, tz_parse};
+use pagella_core::util::now;
 use pagella_plugin::registry::{ContentTypeDef, Registrations, TaxonomyDef};
 
 use crate::render_public;
-use crate::AppState;
+use crate::{AppState, SiteOptions};
 
 // ---------------------------------------------------------------------------
 // 注册表镜像（供无状态的 permalink() / 路由解析读取）
 // ---------------------------------------------------------------------------
 
-static REG: RwLock<Option<Registrations>> = RwLock::new(None);
+static REG: RwLock<Option<Arc<Registrations>>> = RwLock::new(None);
+/// 是否有插件注册了自定义类型/分类法/单篇路由：无注册时路由解析直接跳过（默认站点热路径零开销）。
+static HAS_CUSTOM_ROUTES: AtomicBool = AtomicBool::new(false);
 
 /// 从插件引擎刷新注册表内存镜像（启动与每次插件重载后调用）。
 pub fn refresh_registry(st: &AppState) {
-    let regs = st.plugins.registrations();
+    let regs = Arc::new(st.plugins.registrations());
+    HAS_CUSTOM_ROUTES.store(
+        !regs.content_types.is_empty() || !regs.taxonomies.is_empty(),
+        Ordering::Release,
+    );
     *REG.write().unwrap_or_else(|e| e.into_inner()) = Some(regs);
 }
 
-pub fn regs() -> Registrations {
-    REG.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+pub fn regs() -> Arc<Registrations> {
+    if let Some(r) = REG.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return r.clone();
+    }
+    static EMPTY: OnceLock<Arc<Registrations>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::new(Registrations::default())).clone()
+}
+
+pub fn has_custom_routes() -> bool {
+    HAS_CUSTOM_ROUTES.load(Ordering::Acquire)
 }
 
 pub fn type_def(kind: &str) -> Option<ContentTypeDef> {
-    regs().content_types.into_iter().find(|t| t.name == kind)
+    regs().content_types.iter().find(|t| t.name == kind).cloned()
 }
 
 pub fn type_base(kind: &str) -> Option<String> {
-    regs().content_types.into_iter().find(|t| t.name == kind).map(|t| t.base)
+    regs().content_types.iter().find(|t| t.name == kind).map(|t| t.base.clone())
 }
 
 pub fn type_by_base(base: &str) -> Option<ContentTypeDef> {
-    regs().content_types.into_iter().find(|t| t.base == base)
+    regs().content_types.iter().find(|t| t.base == base).cloned()
 }
 
 pub fn is_registered_type(kind: &str) -> bool {
@@ -50,7 +65,7 @@ pub fn is_registered_type(kind: &str) -> bool {
 }
 
 pub fn tax_def(tax: &str) -> Option<TaxonomyDef> {
-    regs().taxonomies.into_iter().find(|t| t.name == tax)
+    regs().taxonomies.iter().find(|t| t.name == tax).cloned()
 }
 
 pub fn tax_base(tax: &str) -> String {
@@ -62,7 +77,7 @@ pub fn tax_base(tax: &str) -> String {
 }
 
 pub fn tax_by_base(base: &str) -> Option<TaxonomyDef> {
-    regs().taxonomies.into_iter().find(|t| t.base == base)
+    regs().taxonomies.iter().find(|t| t.base == base).cloned()
 }
 
 /// 术语归档允许出现的内容类型（空数组 = 全部非页面类型）。
@@ -121,38 +136,98 @@ where
     }
 }
 
+const HOOK_FILTER_THEME_REGION: &str = "filter.theme_region";
+
 /// 构造注入到 ThemeEngine 的宿主桥（持弱引用避免 `state → themes → backend → state` 环）。
+/// 0.8.1：菜单与小工具区域（未挂插件区域钩子时）走同步快路径——直接读站点选项快照/版本缓存，
+/// 不再进入 `block_in_place` + 临时异步上下文，也不做 JSON 字符串往返。
 pub fn theme_backend(st: &Arc<AppState>) -> pagella_theme::ThemeBackend {
     let weak: Weak<AppState> = Arc::downgrade(st);
-    Arc::new(move |op: &str, args: &str| -> Result<String, String> {
+    Arc::new(move |op: &str, args: Value| -> Result<Value, String> {
         let Some(st) = weak.upgrade() else {
             return Err("应用状态已释放".to_string());
         };
-        let op_s = op.to_string();
-        let args_s = args.to_string();
-        match block_on_async(async move { theme_op(&st, &op_s, &args_s).await })? {
-            Ok(v) => Ok(v.to_string()),
-            Err(e) => Err(e),
+        match op {
+            "menu" => {
+                let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("main");
+                let site = st.site_opts();
+                Ok(Value::Array(site.menu_items(name)))
+            }
+            "widget_area" => {
+                let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                if !valid_widget_area(name) {
+                    return Ok(json!({"html": ""}));
+                }
+                let site = st.site_opts();
+                let has_plugin = st.plugins.has_hook(HOOK_FILTER_THEME_REGION);
+                if !has_plugin {
+                    let Some(_) = site.widget_area_cfg(name) else {
+                        return Ok(json!({"html": ""}));
+                    };
+                    if let Some(html) = cached_widget_html(&st, site.epoch(), name) {
+                        return Ok(json!({"html": html.as_ref()}));
+                    }
+                }
+                let name_s = name.to_string();
+                let st2 = st.clone();
+                let out = block_on_async(async move {
+                    let site = st2.site_opts();
+                    let mut html = widget_builtin_html(&st2, &site, &name_s).await;
+                    if st2.plugins.has_hook(HOOK_FILTER_THEME_REGION) {
+                        let extra = st2
+                            .plugins
+                            .run_theme_region(&st2.db, &format!("widget_area:{name_s}"), &json!({"area": name_s}))
+                            .await;
+                        html.push_str(&extra);
+                    }
+                    Ok::<String, String>(html)
+                })?;
+                match out {
+                    Ok(html) => Ok(json!({"html": html})),
+                    Err(e) => Err(e),
+                }
+            }
+            "theme_region" => {
+                if !st.plugins.has_hook(HOOK_FILTER_THEME_REGION) {
+                    return Ok(json!({"html": ""}));
+                }
+                let name = args.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let extra = args.get("args").cloned().unwrap_or(json!({}));
+                let st2 = st.clone();
+                match block_on_async(async move {
+                    Ok::<String, String>(st2.plugins.run_theme_region(&st2.db, &name, &extra).await)
+                })? {
+                    Ok(html) => Ok(json!({"html": html})),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => {
+                let op_s = op.to_string();
+                let st2 = st.clone();
+                match block_on_async(async move { theme_op(&st2, &op_s, &args).await })? {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err(e),
+                }
+            }
         }
     })
 }
 
-async fn theme_op(st: &Arc<AppState>, op: &str, args: &str) -> Result<Value, String> {
-    let a: Value = serde_json::from_str(args).unwrap_or(json!({}));
+async fn theme_op(st: &Arc<AppState>, op: &str, a: &Value) -> Result<Value, String> {
     match op {
-        "query_posts" => theme_query_posts(st, &a).await.map(|(posts, _)| Value::Array(posts)),
+        "query_posts" => theme_query_posts(st, a).await.map(|(posts, _)| Value::Array(posts)),
         "query_posts_page" => {
-            let (posts, total) = theme_query_posts(st, &a).await?;
+            let (posts, total) = theme_query_posts(st, a).await?;
             let page = a.get("page").and_then(|x| x.as_i64()).unwrap_or(1).max(1);
             let per = a.get("per_page").or_else(|| a.get("limit")).and_then(|x| x.as_i64()).unwrap_or(10).clamp(1, 50);
             Ok(json!({"posts": posts, "total": total, "page": page, "per_page": per, "total_pages": ((total + per - 1) / per).max(1)}))
         }
-        "get_post" => theme_get_post(st, &a).await,
-        "query_terms" => theme_query_terms(st, &a).await,
-        "get_user" => theme_get_user(st, &a).await,
+        "get_post" => theme_get_post(st, a).await,
+        "query_terms" => theme_query_terms(st, a).await,
+        "get_user" => theme_get_user(st, a).await,
         "menu" => {
             let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("main");
-            Ok(Value::Array(menu_items(st, name).await))
+            Ok(Value::Array(menu_items(st, name)))
         }
         "theme_region" => {
             let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
@@ -378,33 +453,10 @@ async fn theme_get_user(st: &Arc<AppState>, a: &Value) -> Result<Value, String> 
 // 菜单
 // ---------------------------------------------------------------------------
 
-/// 菜单项：读 options `menu.<name>`（每行 `名称 | 路径`）。主菜单为空时回退主题设置 `nav_links`。
-pub async fn menu_items(st: &AppState, name: &str) -> Vec<Value> {
-    let site = st.site_opts();
-    let parse = |raw: &str| -> Vec<Value> {
-        let mut out = Vec::new();
-        for line in raw.lines().take(30) {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let (label, url) = match line.split_once('|') {
-                Some((l, u)) => (l.trim(), u.trim()),
-                None => (line, "/"),
-            };
-            if label.is_empty() || !url.starts_with('/') && !url.starts_with("http://") && !url.starts_with("https://") {
-                continue;
-            }
-            out.push(json!({"label": label, "title": label, "url": url}));
-        }
-        out
-    };
-    let mut items = parse(&site.get(&format!("menu.{name}")));
-    if items.is_empty() && name == "main" {
-        let raw = site.get_or("theme.default.nav_links", "首页 | /");
-        items = parse(&raw);
-    }
-    items
+/// 菜单项：读预解析的站点选项快照（options `menu.<name>`，每行 `名称 | 路径`）。
+/// 主菜单为空时回退主题设置 `nav_links`；解析已在 `SiteOptions` 加载时完成，这里零查询。
+pub fn menu_items(st: &AppState, name: &str) -> Vec<Value> {
+    st.site_opts().menu_items(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -419,22 +471,51 @@ pub const WIDGET_IDS: &[(&str, &str)] = &[
     ("archives", "归档"),
 ];
 
-pub async fn render_widget_area(st: &Arc<AppState>, area: &str) -> String {
-    if area.is_empty() || !area.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-') {
-        return String::new();
+pub fn valid_widget_area(area: &str) -> bool {
+    !area.is_empty() && area.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn cached_widget_html(st: &AppState, epoch: i64, area: &str) -> Option<Arc<str>> {
+    let g = st.widget_html.read().unwrap_or_else(|e| e.into_inner());
+    if g.0 == epoch {
+        g.1.get(area).cloned()
+    } else {
+        None
     }
-    let site = st.site_opts();
-    let enabled: Vec<String> = site
-        .get(&format!("widgets.{area}"))
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+}
+
+/// 区域内置小工具 + 自定义 HTML（不含插件 `filter.theme_region` 追加部分）；按内容 epoch 缓存。
+/// options 未配置该区域时直接返回空串（不查库、不分配）。
+pub async fn widget_builtin_html(st: &Arc<AppState>, site: &SiteOptions, area: &str) -> String {
+    if let Some(html) = cached_widget_html(st, site.epoch(), area) {
+        return html.to_string();
+    }
+    let Some(cfg) = site.widget_area_cfg(area) else {
+        return String::new();
+    };
+    let html = build_widget_builtin(st, site, cfg).await;
+    let arc: Arc<str> = Arc::from(html.as_str());
+    {
+        let mut g = st.widget_html.write().unwrap_or_else(|e| e.into_inner());
+        let epoch = site.epoch();
+        if epoch >= g.0 {
+            if epoch != g.0 {
+                g.0 = epoch;
+                g.1.clear();
+            }
+            if g.1.len() >= 4096 {
+                g.1.clear();
+            }
+            g.1.insert(area.to_string(), arc);
+        }
+    }
+    html
+}
+
+async fn build_widget_builtin(st: &Arc<AppState>, site: &SiteOptions, cfg: &crate::WidgetAreaCfg) -> String {
     let mut html = String::new();
-    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
-    let _ = tz;
     let esc = pagella_render::escape_html;
-    for w in &enabled {
+    for w in &cfg.widgets {
         match w.as_str() {
             "search" => html.push_str(
                 "<section class=\"widget widget-search\"><h3 class=\"widget-title\">搜索</h3><form class=\"widget-search-form\" action=\"/search\" method=\"get\" role=\"search\"><input type=\"search\" name=\"q\" placeholder=\"搜索…\" aria-label=\"搜索关键词\"><button class=\"btn btn--sm\" type=\"submit\">搜索</button></form></section>",
@@ -445,7 +526,7 @@ pub async fn render_widget_area(st: &Arc<AppState>, area: &str) -> String {
                 let cats = repo::first_category_slugs(&st.db, &ids).await.unwrap_or_default();
                 let mut items = String::new();
                 for p in &recent {
-                    let u = render_public::permalink(p, &site, cats.get(&p.id).map(String::as_str).unwrap_or(""));
+                    let u = render_public::permalink(p, site, cats.get(&p.id).map(String::as_str).unwrap_or(""));
                     items.push_str(&format!("<li><a href=\"{}\">{}</a></li>", esc(&u), esc(&p.title)));
                 }
                 html.push_str(&format!(
@@ -493,18 +574,32 @@ pub async fn render_widget_area(st: &Arc<AppState>, area: &str) -> String {
             _ => {}
         }
     }
-    let custom = site.get(&format!("widget_html.{area}"));
-    if !custom.trim().is_empty() {
+    if !cfg.custom_html.trim().is_empty() {
         html.push_str("<div class=\"widget widget-html\">");
-        html.push_str(&custom);
+        html.push_str(&cfg.custom_html);
         html.push_str("</div>");
     }
-    let extra = st
-        .plugins
-        .run_theme_region(&st.db, &format!("widget_area:{area}"), &json!({"area": area}))
-        .await;
-    if !extra.trim().is_empty() {
-        html.push_str(&extra);
+    html
+}
+
+pub async fn render_widget_area(st: &Arc<AppState>, area: &str) -> String {
+    if !valid_widget_area(area) {
+        return String::new();
+    }
+    let site = st.site_opts();
+    let mut html = if site.widget_area_cfg(area).is_some() {
+        widget_builtin_html(st, &site, area).await
+    } else {
+        String::new()
+    };
+    if st.plugins.has_hook(HOOK_FILTER_THEME_REGION) {
+        let extra = st
+            .plugins
+            .run_theme_region(&st.db, &format!("widget_area:{area}"), &json!({"area": area}))
+            .await;
+        if !extra.trim().is_empty() {
+            html.push_str(&extra);
+        }
     }
     html
 }

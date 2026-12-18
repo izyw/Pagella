@@ -7,8 +7,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.8.0`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.8.0`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.8.1`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.8.1`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -116,7 +116,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.8.0
+  izyw/pagella:0.8.1
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -124,8 +124,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.8.0/pagella-0.8.0-linux-x86_64.tar.xz
-tar xJf pagella-0.8.0-linux-x86_64.tar.xz && cd pagella-0.8.0-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.8.1/pagella-0.8.1-linux-x86_64.tar.xz
+tar xJf pagella-0.8.1-linux-x86_64.tar.xz && cd pagella-0.8.1-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -194,7 +194,7 @@ docker compose up -d app
 
 插件放在 `usr/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
 
-0.8.0 把主题和插件扩展能力补齐了一块（仍然是单二进制、无 PHP，模板与插件只能通过受控接口访问数据）：
+0.8.1 把主题和插件扩展能力补齐了一块（仍然是单二进制、无 PHP，模板与插件只能通过受控接口访问数据）：
 
 - **主题**：模板里新增 `query_posts` / `get_post` / `query_terms` / `get_terms` / `get_user` / `menu` / `theme_region` / `widget_area` 数据函数；后台「外观」多了「菜单」「小工具」「内容类型」页——菜单按行填「标签 | 链接」，小工具可给首页顶部 / 底部、侧栏、页脚勾选搜索、最新文章、分类、标签、归档或自定义 HTML；插件还能通过 `filter.theme_region` 往主题插槽里注入内容。默认主题已接上菜单、小工具，并在 `<head>` 输出 Open Graph / Twitter Card / JSON-LD。
 - **插件**：新增 `filter.register`（声明自定义内容类型、字段、自定义分类法与周期任务）、`filter.admin_post_save`、`filter.theme_region`、`action.cron.task`、`api.route` 与 `lifecycle.install / upgrade / uninstall`，共 56 个钩子；新增 `api` 能力；常驻插件可回调宿主查询内容 / 术语 / 用户、读写术语与评论的扩展键值、安排计划任务以及发起 HTTPS 请求；卸载插件会先触发清理生命周期并删除其任务与选项。要让插件给内容加自定义类型，后台会自动出现「内容 → <类型名>」和 `/<base>/` 前台归档与单篇页。

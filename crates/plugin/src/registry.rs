@@ -1,4 +1,4 @@
-//! 插件注册表（schema 6 / 0.8.0）：`filter.register` 钩子的返回值解析与合并。
+//! 插件注册表（schema 6 / 0.8.1）：`filter.register` 钩子的返回值解析与合并。
 //!
 //! 插件在启用后可声明：
 //! - `content_types`：自定义内容类型（名称、显示名、URL 基础段 `base`、字段定义）；

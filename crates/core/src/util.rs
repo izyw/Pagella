@@ -14,7 +14,11 @@ type HmacSha256 = Hmac<Sha256>;
 type HmacSha1 = Hmac<sha1::Sha1>;
 
 pub fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    // 0.8.1：直接取 Unix 秒（不经过 chrono 的日期/时区换算）；热路径每请求多次调用。
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -110,11 +114,33 @@ pub fn slugify_anchor(input: &str) -> String {
 pub fn ip_prefix(ip: &str) -> String {
     let ip = ip.trim();
     if ip.contains(':') {
-        let parts: Vec<&str> = ip.split(':').filter(|s| !s.is_empty()).take(4).collect();
-        parts.join(":")
+        let mut out = String::with_capacity(ip.len().min(40));
+        let mut n = 0;
+        for part in ip.split(':').filter(|s| !s.is_empty()) {
+            if n > 0 {
+                out.push(':');
+            }
+            out.push_str(part);
+            n += 1;
+            if n >= 4 {
+                break;
+            }
+        }
+        out
     } else {
-        let parts: Vec<&str> = ip.split('.').take(2).collect();
-        parts.join(".")
+        // 0.8.1：常见 IPv4 直接拼接前两段，不再 split+collect+join 分配 Vec。
+        let mut it = ip.split('.');
+        match (it.next(), it.next()) {
+            (Some(a), Some(b)) => {
+                let mut out = String::with_capacity(a.len() + 1 + b.len());
+                out.push_str(a);
+                out.push('.');
+                out.push_str(b);
+                out
+            }
+            (Some(a), None) => a.to_string(),
+            _ => String::new(),
+        }
     }
 }
 

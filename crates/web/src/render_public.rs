@@ -1,6 +1,7 @@
 //! 公开站点渲染：路由解析、模板上下文、缓存键、Feed/Sitemap/Robots/Healthz。
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -11,7 +12,7 @@ use pagella_core::util::{fmt_rfc3339, fmt_rss, ip_prefix, now, tz_parse};
 use pagella_core::version::{APP_VERSION, RENDERER_VERSION};
 use pagella_theme::ThemeRuntime;
 
-use crate::cache::{CacheOutcome, CachedResponse};
+use crate::cache::{CacheOutcome, CachedResponse, KeyBuf};
 use crate::http_util::csp_with_nonce;
 use crate::site_ext;
 use crate::AppState;
@@ -56,9 +57,29 @@ fn parse_page_no(s: &str) -> Option<u32> {
 
 impl Route {
     /// 把路径解析成路由；`/search` 的 q 由调用方另行注入。
+    /// 0.8.1：零堆分配实现——不再为分段收集 `Vec<&str>`，按固定最多 5 段匹配。
     pub fn parse_path(path: &str) -> Option<Route> {
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let r = match segs.as_slice() {
+        let mut seg_buf = [""; 5];
+        let mut n = 0usize;
+        let mut overflow = false;
+        for s in path.split('/').filter(|s| !s.is_empty()) {
+            if n < seg_buf.len() {
+                seg_buf[n] = s;
+                n += 1;
+            } else {
+                overflow = true;
+                break;
+            }
+        }
+        if overflow {
+            // 超过 5 段：走到默认分支（动态路径 / 自定义链接按原路径索引）
+            return Some(Route::ByPath {
+                path: path.to_string(),
+                id: 0,
+            });
+        }
+        let segs = &seg_buf[..n];
+        let r = match segs {
             [] => Route::Home { page: 1 },
             ["feed"] | ["feed", "atom"] | ["sitemap.xml"] | ["robots.txt"] | ["healthz"] => return None,
             ["page", n] => Route::Home {
@@ -160,38 +181,92 @@ impl Route {
         Some(r)
     }
 
-    /// 规范路径（缓存键与静态落盘路径共用，不含 query）。
-    pub fn canonical_path(&self) -> String {
+    /// 规范路径直接写入目标缓冲（热路径缓存键构造复用同一缓冲，不再先分配临时 String）。
+    pub fn write_canonical_path(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
+        let page_into = |out: &mut dyn std::fmt::Write, base: &str, page: u32| -> std::fmt::Result {
+            if page <= 1 {
+                out.write_str(base)
+            } else {
+                write!(out, "{base}page/{page}/")
+            }
+        };
         match self {
-            Route::Home { page } => page_url("/", *page),
+            Route::Home { page } => {
+                if *page <= 1 {
+                    out.write_str("/")
+                } else {
+                    write!(out, "/page/{page}/")
+                }
+            }
             Route::PostById { id, slug } => match slug {
-                Some(s) => format!("/archives/{id}/{s}/"),
-                None => format!("/archives/{id}/"),
+                Some(s) => write!(out, "/archives/{id}/{s}/"),
+                None => write!(out, "/archives/{id}/"),
             },
-            Route::BySlug { slug } => format!("/{slug}/"),
-            Route::ByPath { path, .. } => path.clone(),
-            Route::Category { slug, page } => page_url(&format!("/category/{slug}/"), *page),
-            Route::Tag { slug, page } => page_url(&format!("/tag/{slug}/"), *page),
-            Route::Author { slug, page } => page_url(&format!("/author/{slug}/"), *page),
+            Route::BySlug { slug } => write!(out, "/{slug}/"),
+            Route::ByPath { path, .. } => out.write_str(path),
+            Route::Category { slug, page } => {
+                if *page <= 1 {
+                    write!(out, "/category/{slug}/")
+                } else {
+                    write!(out, "/category/{slug}/page/{page}/")
+                }
+            }
+            Route::Tag { slug, page } => {
+                if *page <= 1 {
+                    write!(out, "/tag/{slug}/")
+                } else {
+                    write!(out, "/tag/{slug}/page/{page}/")
+                }
+            }
+            Route::Author { slug, page } => {
+                if *page <= 1 {
+                    write!(out, "/author/{slug}/")
+                } else {
+                    write!(out, "/author/{slug}/page/{page}/")
+                }
+            }
             Route::TypeArchive { kind, page } => {
                 let base = site_ext::type_base(kind).unwrap_or_else(|| kind.clone());
-                page_url(&format!("/{base}/"), *page)
+                page_into(out, &format!("/{base}/"), *page)
             }
             Route::TaxTerm { tax, slug, page } => {
-                page_url(&format!("/{}/{slug}/", site_ext::tax_base(tax)), *page)
+                page_into(out, &format!("/{}/{slug}/", site_ext::tax_base(tax)), *page)
             }
             Route::Single { kind, slug } => {
                 let base = site_ext::type_base(kind).unwrap_or_else(|| kind.clone());
-                format!("/{base}/{slug}/")
+                write!(out, "/{base}/{slug}/")
             }
-            Route::Archives { page } => page_url("/archives/", *page),
-            Route::Year { year, page } => page_url(&format!("/archives/{year}/"), *page),
+            Route::Archives { page } => {
+                if *page <= 1 {
+                    out.write_str("/archives/")
+                } else {
+                    write!(out, "/archives/page/{page}/")
+                }
+            }
+            Route::Year { year, page } => {
+                if *page <= 1 {
+                    write!(out, "/archives/{year}/")
+                } else {
+                    write!(out, "/archives/{year}/page/{page}/")
+                }
+            }
             Route::Month { year, month, page } => {
-                page_url(&format!("/archives/{year}/{month:02}/"), *page)
+                if *page <= 1 {
+                    write!(out, "/archives/{year}/{month:02}/")
+                } else {
+                    write!(out, "/archives/{year}/{month:02}/page/{page}/")
+                }
             }
-            Route::Search { .. } => "/search".to_string(),
-            Route::NotFound => "/__404".to_string(),
+            Route::Search { .. } => out.write_str("/search"),
+            Route::NotFound => out.write_str("/__404"),
         }
+    }
+
+    /// 规范路径（缓存键与静态落盘路径共用，不含 query）。
+    pub fn canonical_path(&self) -> String {
+        let mut s = String::new();
+        let _ = self.write_canonical_path(&mut s);
+        s
     }
 
     /// Tier 0 落盘集合：文章页 / 独立页面 / `/` / 分类 / 标签 / 归档第 1 页。
@@ -270,13 +345,6 @@ fn parse_year(s: &str) -> Option<i32> {
     None
 }
 
-fn page_url(base: &str, page: u32) -> String {
-    if page <= 1 {
-        base.to_string()
-    } else {
-        format!("{}page/{page}/", base)
-    }
-}
 
 /// 渲染上下文（非缓存部分）。令牌与主题时区用 `Arc<str>`：热路径按引用计数克隆，不做字符串分配。
 pub struct RenderCtx {
@@ -342,7 +410,8 @@ pub fn permalink(c: &Content, site: &crate::SiteOptions, category_slug: &str) ->
         let base = site_ext::type_base(&c.r#type).unwrap_or_else(|| c.r#type.clone());
         return format!("/{}/{}/", base, c.slug.trim_matches('/'));
     }
-    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    // 0.8.1：时区与链接模板用选项快照预解析字段，列表页每张卡片不再重复 tz_parse 与 HashMap 查找。
+    let tz = site.tz();
     let spec = pagella_core::permalink::LinkSpec {
         id: c.id,
         r#type: &c.r#type,
@@ -350,7 +419,7 @@ pub fn permalink(c: &Content, site: &crate::SiteOptions, category_slug: &str) ->
         url_path: &c.url_path,
         created_at: c.created_at,
     };
-    pagella_core::permalink::permalink(&spec, &site.get_or("permalink_pattern", "/{slug}/"), tz, category_slug)
+    pagella_core::permalink::permalink(&spec, site.permalink_pattern(), tz, category_slug)
 }
 
 /// 构建「有效访问路径 → 内容 id」索引（仅已发布内容；同路径先到先得，列表按时间倒序）。
@@ -478,27 +547,6 @@ fn initial_of(s: &str, fallback: &str) -> String {
     }
 }
 
-fn site_json(site: &crate::SiteOptions) -> Value {
-    let name = site.get_or("site_name", "Pagella");
-    let desc = site.get_or("site_description", "");
-    let url = site.get_or("site_url", "").trim_end_matches('/').to_string();
-    let locale = site.get_or("locale", "zh-CN");
-    json!({
-        "name": name,
-        "title": name,
-        "initial": initial_of(&name, "纸"),
-        "description": desc,
-        "tagline": desc,
-        "keywords": site.get_or("site_keywords", ""),
-        "url": url,
-        "home_url": format!("{url}/"),
-        "locale": locale.clone(),
-        "language": locale,
-        "charset": "UTF-8",
-        "theme": site.theme(),
-        "rss_items": site.int("rss_items", 20),
-    })
-}
 
 /// 插件 `filter.head` / `filter.footer` 返回值 → 注入 HTML。
 /// 约定返回 `{"html": "..."}`；也兼容直接返回 HTML 字符串。未挂钩子（原样返回）时为空串。
@@ -586,14 +634,14 @@ fn flatten_comments(mut list: Vec<Comment>, content_author_id: i64) -> Vec<Value
     out
 }
 
-/// 缓存键的评论变体：评论只影响部分页面，不再全站 bump epoch。
+/// 缓存键的评论变体（直接写入键缓冲，不分配中间 String）：
 /// - 内容页：按该内容的评论版本号失效（版本号按 2 秒窗口去抖，评论增删审后最多滞后 2 秒生效）；
 /// - 列表页（首页/分类/标签/归档）：按 5 秒时间桶失效（卡片上的评论数最多滞后 5 秒，与静态页口径一致）；
 /// - 其它（如 404）：固定值（所有 404 共享同一个缓存键）。
-fn cache_variant(st: &AppState, route: &Route) -> String {
+fn write_cache_variant(st: &AppState, route: &Route, out: &mut impl std::fmt::Write) {
     match route {
         Route::ByPath { id, .. } | Route::PostById { id, .. } if *id > 0 => {
-            format!("c{}", st.comment_ver(*id))
+            let _ = write!(out, "c{}", st.comment_ver(*id));
         }
         Route::Home { .. }
         | Route::Category { .. }
@@ -603,8 +651,12 @@ fn cache_variant(st: &AppState, route: &Route) -> String {
         | Route::TaxTerm { .. }
         | Route::Archives { .. }
         | Route::Year { .. }
-        | Route::Month { .. } => format!("l{}", now() / 5),
-        _ => "c0".to_string(),
+        | Route::Month { .. } => {
+            let _ = write!(out, "l{}", now() / 5);
+        }
+        _ => {
+            let _ = out.write_str("c0");
+        }
     }
 }
 
@@ -639,36 +691,74 @@ pub async fn render_route(
     rc: &RenderCtx,
     allow_cache: bool,
 ) -> Result<(Arc<CachedResponse>, &'static str)> {
-    let site = st.site_opts();
+    render_route_inner(st, route, Some(rc), allow_cache).await
+}
+
+/// 匿名公开页入口：缓存命中路径不提前构造 nonce/CSRF/时区与 `RenderCtx`，
+/// 只有真正未命中需要渲染时才派生（按天令牌 + 时区快照）。
+pub async fn render_route_anon(
+    st: &Arc<AppState>,
+    route: &Route,
+    allow_cache: bool,
+) -> Result<(Arc<CachedResponse>, &'static str)> {
+    render_route_inner(st, route, None, allow_cache).await
+}
+
+fn clone_render_ctx(rc: &RenderCtx) -> RenderCtx {
+    RenderCtx {
+        nonce: rc.nonce.clone(),
+        csrf_token: rc.csrf_token.clone(),
+        tz: rc.tz.clone(),
+        user: rc.user.clone(),
+        count_view: rc.count_view,
+        br: rc.br,
+        now_ts: rc.now_ts,
+    }
+}
+
+async fn render_route_inner(
+    st: &Arc<AppState>,
+    route: &Route,
+    rc: Option<&RenderCtx>,
+    allow_cache: bool,
+) -> Result<(Arc<CachedResponse>, &'static str)> {
     if allow_cache && st.cfg.cache.html_cache {
-        let theme = site.theme();
-        let rc2 = RenderCtx {
-            nonce: rc.nonce.clone(),
-            csrf_token: rc.csrf_token.clone(),
-            tz: rc.tz.clone(),
-            user: rc.user.clone(),
-            count_view: rc.count_view,
-            br: rc.br,
-            now_ts: rc.now_ts,
-        };
+        // 0.8.1：缓存键直接写入栈上 KeyBuf（常见键不分配堆内存）；先 `peek` 查一次，
+        // 命中立即返回，不再克隆 Route / RenderCtx / AppState 或构造单飞闭包。
+        let mut kb = KeyBuf::new();
         if let Route::Search { q, page } = route {
             let qn = q.trim();
-            let qv = query_variant(st, route).await;
-            let key = format!(
-                "s:{}:{}:{}:{}:{}:{}{}",
-                site.epoch(),
-                RENDERER_VERSION,
-                theme,
-                page,
-                qn.chars().count(),
-                qn,
-                qv
-            );
+            let qv = if st.plugins.has_hook("filter.query_args") {
+                query_variant(st, route).await
+            } else {
+                String::new()
+            };
+            st.with_site(|site| {
+                let _ = write!(
+                    kb,
+                    "s:{}:{}:{}:{}:{}:{}{}",
+                    site.epoch(),
+                    RENDERER_VERSION,
+                    site.theme_str(),
+                    page,
+                    qn.chars().count(),
+                    qn,
+                    qv
+                );
+            });
+            if let Some(res) = st.cache.peek_search(kb.as_str()).await {
+                let status = note_cache_stat(st, CacheOutcome::Hit);
+                return Ok((res, status));
+            }
+            let rc2 = match rc {
+                Some(r) => clone_render_ctx(r),
+                None => crate::public::anonymous_render_ctx(st),
+            };
             let st2 = st.clone();
             let route2 = route.clone();
             let (res, outcome) = st
                 .cache
-                .get_or_try_search(&key, || async move {
+                .get_or_try_search(kb.as_str(), || async move {
                     let st3 = st2.clone();
                     render_uncached(&st3, &route2, &rc2, true)
                         .await
@@ -680,21 +770,29 @@ pub async fn render_route(
             return Ok((res, status));
         }
         if route.is_cacheable() {
-            let qv = query_variant(st, route).await;
-            let key = format!(
-                "p:{}:{}:{}:{}:-:{}{}",
-                site.epoch(),
-                RENDERER_VERSION,
-                theme,
-                route.canonical_path(),
-                cache_variant(st, route),
-                qv
-            );
+            st.with_site(|site| {
+                let _ = write!(kb, "p:{}:{}:{}:", site.epoch(), RENDERER_VERSION, site.theme_str());
+            });
+            let _ = route.write_canonical_path(&mut kb);
+            let _ = kb.write_str(":-:");
+            write_cache_variant(st, route, &mut kb);
+            if st.plugins.has_hook("filter.query_args") {
+                let qv = query_variant(st, route).await;
+                let _ = kb.write_str(&qv);
+            }
+            if let Some(res) = st.cache.peek(kb.as_str()).await {
+                let status = note_cache_stat(st, CacheOutcome::Hit);
+                return Ok((res, status));
+            }
+            let rc2 = match rc {
+                Some(r) => clone_render_ctx(r),
+                None => crate::public::anonymous_render_ctx(st),
+            };
             let st2 = st.clone();
             let route2 = route.clone();
             let (res, outcome) = st
                 .cache
-                .get_or_try(&key, || async move {
+                .get_or_try(kb.as_str(), || async move {
                     let st3 = st2.clone();
                     render_uncached(&st3, &route2, &rc2, true)
                         .await
@@ -706,7 +804,15 @@ pub async fn render_route(
             return Ok((res, status));
         }
     }
-    let c = render_uncached(st, route, rc, allow_cache).await?;
+    let rc_owned;
+    let rc_ref: &RenderCtx = match rc {
+        Some(r) => r,
+        None => {
+            rc_owned = crate::public::anonymous_render_ctx(st);
+            &rc_owned
+        }
+    };
+    let c = render_uncached(st, route, rc_ref, allow_cache).await?;
     Ok((Arc::new(c), "bypass"))
 }
 
@@ -748,7 +854,7 @@ async fn render_uncached(
         if out != input {
             if let Some(new_html) = pagella_plugin::filter_field(&out, "html") {
                 if new_html != html && new_html.len() <= 2 * 1024 * 1024 {
-                    c = CachedResponse::new(c.status, &c.content_type, new_html, c.headers.clone(), rc.br && st.cfg.cache.static_br);
+                    c = CachedResponse::rebuild_body(c.status, &c.content_type, new_html, c.headers.clone(), rc.br && st.cfg.cache.static_br);
                 }
             }
         }
@@ -773,7 +879,7 @@ async fn render_uncached(
 /// 评论增删不改 epoch 且不影响这些数据（卡片不展示评论数），30 秒 TTL 仅作兜底。
 const WIDGETS_TTL_SECS: i64 = 30;
 
-async fn widgets_snapshot(st: &Arc<AppState>, site: &crate::SiteOptions) -> Value {
+async fn widgets_snapshot(st: &Arc<AppState>, site: &crate::SiteOptions) -> Arc<Value> {
     let epoch = site.epoch();
     let t = now();
     {
@@ -787,7 +893,7 @@ async fn widgets_snapshot(st: &Arc<AppState>, site: &crate::SiteOptions) -> Valu
     let recent = repo::list_published(&st.db, "post", 5, 0).await.unwrap_or_default();
     let recent_ids: Vec<i64> = recent.iter().map(|p| p.id).collect();
     let recent_cats = repo::first_category_slugs(&st.db, &recent_ids).await.unwrap_or_default();
-    let widgets = json!({
+    let widgets = Arc::new(json!({
         "recent_posts": recent.iter().map(|p| json!({
             "id": p.id, "title": p.title,
             "url": permalink(p, site, recent_cats.get(&p.id).map(String::as_str).unwrap_or("")),
@@ -795,7 +901,7 @@ async fn widgets_snapshot(st: &Arc<AppState>, site: &crate::SiteOptions) -> Valu
         })).collect::<Vec<_>>(),
         "categories": repo::meta_list(&st.db, "category").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
         "tags": repo::meta_list(&st.db, "tag").await.unwrap_or_default().iter().map(meta_json).collect::<Vec<_>>(),
-    });
+    }));
     *st.widgets_cache.write().unwrap_or_else(|e| e.into_inner()) = Some((epoch, t, widgets.clone()));
     widgets
 }
@@ -803,7 +909,12 @@ async fn widgets_snapshot(st: &Arc<AppState>, site: &crate::SiteOptions) -> Valu
 async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx) -> Result<CachedResponse> {
     let site = st.site_opts();
     let rt = st.themes.runtime();
-    let tz = tz_parse(&rc.tz).unwrap_or(chrono_tz::UTC);
+    // 站点时区直接用选项快照预解析的 Tz；仅当调用方显式传入不同时区时才解析字符串。
+    let tz = if rc.tz.as_ref() == site.tz_name_str() {
+        site.tz()
+    } else {
+        tz_parse(&rc.tz).unwrap_or(chrono_tz::UTC)
+    };
     let tz_name = rc.tz.clone();
     let csp = csp_with_nonce(&rc.nonce);
     st.stats
@@ -838,8 +949,9 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         plugin_footer = plugin_inject(&foot_out, foot_in);
     }
 
-    // 主题小工具数据（侧栏可直接遍历，避免移植主题时另查库）：按 content_epoch 缓存 30 秒。
-    let widgets = widgets_snapshot(st, &site).await;
+    // 0.8.1：widgets 以 Arc 共享（读缓存不再深拷贝）；site / theme_settings 直接复用预解析 JSON；
+    // 时区名、站点 URL/描述等全部来自选项快照，不在每次渲染中重复解析字符串或查 HashMap。
+    let widgets: Arc<Value> = widgets_snapshot(st, &site).await;
     let user_ctx = match &rc.user {
         Some(u) => json!({
             "logged_in": true, "id": u.id, "name": u.name, "screen_name": u.screen_name,
@@ -847,21 +959,24 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         }),
         None => json!({"logged_in": false, "id": 0, "name": "", "role": "", "is_admin": false}),
     };
-    let site_url_trim = site.get_or("site_url", "").trim_end_matches('/').to_string();
-    let site_desc = site.get_or("site_description", "");
+    let site_url_trim = site.site_url_trimmed();
+    let site_desc = site.site_desc();
+    let site_json_val = site.site_json();
+    let theme_settings_val = &rt.settings_json;
+    let current_year = pagella_core::util::fmt_local(now(), tz, "%Y");
 
     let base_ctx = |page: Value, extra: Value| -> Value {
-        let mut m = serde_json::Map::new();
-        m.insert("site".into(), site_json(&site));
-        m.insert("page".into(), enrich_page(page, &site_url_trim, &site_desc));
+        let mut m = serde_json::Map::with_capacity(20);
+        m.insert("site".into(), site_json_val.clone());
+        m.insert("page".into(), enrich_page(page, site_url_trim, site_desc));
         m.insert("timezone".into(), json!(tz_name.as_ref()));
         m.insert("csp_nonce".into(), json!(rc.nonce.as_ref()));
         m.insert("csrf_token".into(), json!(rc.csrf_token.as_ref()));
-        m.insert("theme_settings".into(), json!(rt.settings));
-        m.insert("current_year".into(), json!(pagella_core::util::fmt_local(now(), tz, "%Y")));
+        m.insert("theme_settings".into(), theme_settings_val.clone());
+        m.insert("current_year".into(), json!(current_year.as_str()));
         m.insert("now_ts".into(), json!(rc.now_ts));
         m.insert("archive_groups".into(), json!([]));
-        m.insert("widgets".into(), widgets.clone());
+        m.insert("widgets".into(), (*widgets).clone());
         m.insert("user".into(), user_ctx.clone());
         m.insert("plugin_head".into(), json!(plugin_head));
         m.insert("plugin_footer".into(), json!(plugin_footer));
@@ -1555,6 +1670,182 @@ async fn render_listing(
     Ok(c)
 }
 
+/// 内容页稳定数据包（按站点选项 epoch 缓存；命中时校验 `modified_at`）。
+/// 分类/标签、作者名、永久链接、上一篇/下一篇、自定义字段、SEO 描述与 JSON-LD
+/// 均为内容版本内的稳定数据：同版本重渲染（评论失效、列表快照变化等）直接复用，
+/// 不再重复查库、解析时间字符串或重新序列化 JSON-LD。
+pub struct ContentBundle {
+    pub modified_at: i64,
+    pub author_name: String,
+    pub url: String,
+    pub fields_val: Value,
+    pub metas_val: Value,
+    pub categories_val: Value,
+    pub tags_val: Value,
+    pub prev_val: Value,
+    pub next_val: Value,
+    pub page_val: Value,
+    pub is_post: bool,
+    pub allow_comment: bool,
+    pub comment_open: bool,
+    pub cat_names: Vec<String>,
+    pub tag_names: Vec<String>,
+}
+
+async fn content_bundle(
+    st: &Arc<AppState>,
+    site: &crate::SiteOptions,
+    c: &Content,
+    tz: chrono_tz::Tz,
+) -> Result<Arc<ContentBundle>> {
+    let epoch = site.epoch();
+    {
+        let g = st.content_bundles.read().unwrap_or_else(|e| e.into_inner());
+        if g.0 == epoch {
+            if let Some(b) = g.1.get(&c.id) {
+                if b.modified_at == c.modified_at {
+                    return Ok(b.clone());
+                }
+            }
+        }
+    }
+    let b = Arc::new(build_content_bundle(st, site, c, tz).await?);
+    {
+        let mut g = st.content_bundles.write().unwrap_or_else(|e| e.into_inner());
+        if epoch >= g.0 {
+            if epoch != g.0 {
+                g.0 = epoch;
+                g.1.clear();
+            }
+            if g.1.len() >= 8192 {
+                g.1.clear();
+            }
+            g.1.insert(c.id, b.clone());
+        }
+    }
+    Ok(b)
+}
+
+async fn build_content_bundle(
+    st: &Arc<AppState>,
+    site: &crate::SiteOptions,
+    c: &Content,
+    tz: chrono_tz::Tz,
+) -> Result<ContentBundle> {
+    let metas = repo::rels_for_content(&st.db, c.id).await?;
+    let author_name = sqlx::query_scalar::<_, String>("SELECT COALESCE(NULLIF(screen_name, ''), name) FROM users WHERE id = ?")
+        .bind(c.author_id)
+        .fetch_optional(&st.db.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "站长".to_string());
+    let url = permalink(c, site, first_category_slug(&metas));
+    let is_post = c.r#type == "post";
+    let (prev_val, next_val) = if is_post {
+        let (prev, next) = repo::prev_next(&st.db, c.created_at, c.id).await?;
+        let pn_ids: Vec<i64> = prev.iter().chain(next.iter()).map(|p| p.id).collect();
+        let pn_cats = if pn_ids.is_empty() {
+            HashMap::new()
+        } else {
+            repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default()
+        };
+        let mk = |p: &Option<Content>| -> Value {
+            match p {
+                Some(p) => {
+                    let u = permalink(p, site, pn_cats.get(&p.id).map(String::as_str).unwrap_or(""));
+                    json!({"title": p.title, "url": u})
+                }
+                None => Value::Null,
+            }
+        };
+        (mk(&prev), mk(&next))
+    } else {
+        (Value::Null, Value::Null)
+    };
+    let cat_names: Vec<String> = metas.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
+    let tag_names: Vec<String> = metas.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
+    let mut fields_map = serde_json::Map::new();
+    for f in repo::fields_for_content(&st.db, c.id).await.unwrap_or_default() {
+        fields_map.insert(f.name, Value::String(f.value));
+    }
+    let fields_val = Value::Object(fields_map);
+    let metas_val = Value::Array(metas.iter().map(meta_json).collect());
+    let categories_val = Value::Array(metas.iter().filter(|m| m.r#type == "category").map(meta_json).collect());
+    let tags_val = Value::Array(metas.iter().filter(|m| m.r#type == "tag").map(meta_json).collect());
+    let seo_desc: String = {
+        let d = if c.excerpt.trim().is_empty() {
+            site.site_desc()
+        } else {
+            c.excerpt.as_str()
+        };
+        d.chars().take(300).collect()
+    };
+    let site_url = site.site_url_trimmed();
+    let cover_url = match c.cover_media_id {
+        Some(mid) if mid > 0 => repo::media_by_id(&st.db, mid)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| format!("{site_url}/media/{}", m.path)),
+        _ => None,
+    };
+    let ld_type = match c.r#type.as_str() {
+        "post" => "BlogPosting",
+        "page" => "WebPage",
+        _ => "Article",
+    };
+    let json_ld = serde_json::to_string(&json!({
+        "@context": "https://schema.org",
+        "@type": ld_type,
+        "headline": &c.title,
+        "description": &seo_desc,
+        "datePublished": fmt_rfc3339(c.created_at, tz),
+        "dateModified": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
+        "author": {"@type": "Person", "name": &author_name},
+        "publisher": {"@type": "Organization", "name": site.site_name()},
+        "mainEntityOfPage": format!("{site_url}{url}"),
+    }))
+    .unwrap_or_default()
+    .replace('<', "\\u003c");
+    let published_time = fmt_rfc3339(c.created_at, tz);
+    let modified_time = fmt_rfc3339(c.modified_at.max(c.created_at), tz);
+    let page_val = json!({
+        // 自定义内容类型的单篇页按文章处理（默认回退 post.html，og:type=article）；仅 page 为普通页面
+        "kind": if c.r#type == "page" { "page" } else { "post" },
+        "content_type": &c.r#type,
+        "title": &c.title,
+        "page_no": 1,
+        "base_url": &url,
+        "description": &seo_desc,
+        "lang": site.locale(),
+        "published_time": &published_time,
+        "modified_time": &modified_time,
+        "author_name": &author_name,
+        "image": &cover_url,
+        "json_ld": &json_ld,
+    });
+    let allow_comment = c.allow_comment != 0;
+    let comment_open = allow_comment && c.password.is_empty();
+    Ok(ContentBundle {
+        modified_at: c.modified_at,
+        author_name,
+        url,
+        fields_val,
+        metas_val,
+        categories_val,
+        tags_val,
+        prev_val,
+        next_val,
+        page_val,
+        is_post,
+        allow_comment,
+        comment_open,
+        cat_names,
+        tag_names,
+    })
+}
+
 async fn render_content(
     st: &Arc<AppState>,
     c: &Content,
@@ -1568,60 +1859,21 @@ async fn render_content(
 ) -> Result<CachedResponse> {
     let trace = trace_render_enabled();
     let t_all = std::time::Instant::now();
-    // 密码保护内容：仅支持纯密码 query `?pwd=` 的占位提示（当前实现简化）
-    let t_rels = std::time::Instant::now();
-    let metas = repo::rels_for_content(&st.db, c.id).await?;
-    let d_rels = t_rels.elapsed();
-    let t_author = std::time::Instant::now();
-    let author_name = sqlx::query_scalar::<_, String>("SELECT COALESCE(NULLIF(screen_name, ''), name) FROM users WHERE id = ?")
-        .bind(c.author_id)
-        .fetch_optional(&st.db.pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "站长".to_string());
-    let d_author = t_author.elapsed();
-    let url = permalink(c, site, first_category_slug(&metas));
+    let t_bundle = std::time::Instant::now();
+    let bundle = content_bundle(st, site, c, tz).await?;
+    let d_bundle = t_bundle.elapsed();
     let t_toc = std::time::Instant::now();
     // toc 从已入库 html 的锚点重建（按 (id, modified_at) 缓存，内容未变时不重复扫描整篇 HTML）
     let toc = toc_cached(st, c);
     let d_toc = t_toc.elapsed();
-    let t_prevnext = std::time::Instant::now();
-    let is_post = c.r#type == "post";
-    let (prev, next) = if is_post {
-        repo::prev_next(&st.db, c.created_at, c.id).await?
-    } else {
-        (None, None)
-    };
-    let pn_ids: Vec<i64> = prev.iter().chain(next.iter()).map(|p| p.id).collect();
-    let pn_cats = if pn_ids.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default()
-    };
-    let pn_url = |p: &Content| {
-        permalink(p, site, pn_cats.get(&p.id).map(String::as_str).unwrap_or(""))
-    };
-    let d_prevnext = t_prevnext.elapsed();
     let t_comments = std::time::Instant::now();
     let comments_limit = 200i64;
     let comments_raw = repo::comments_approved(&st.db, c.id, comments_limit, 0).await?;
     let comments = filter_comment_list(st, c.id, flatten_comments(comments_raw, c.author_id)).await;
     let d_comments = t_comments.elapsed();
-    let allow_comment = c.allow_comment != 0;
-    let comment_open = allow_comment && c.password.is_empty();
-    let cat_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
-    let tag_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
-    // 自定义字段：单篇/页面模板里通过 `post.fields.<name>`（或 `fields.<name>` / `fields["带-连字符"]`）读取。
-    let t_fields = std::time::Instant::now();
-    let fields_val = {
-        let mut m = serde_json::Map::new();
-        for f in repo::fields_for_content(&st.db, c.id).await.unwrap_or_default() {
-            m.insert(f.name, Value::String(f.value));
-        }
-        Value::Object(m)
-    };
-    let d_fields = t_fields.elapsed();
+    let is_post = bundle.is_post;
+    let comment_open = bundle.comment_open;
+    let allow_comment = bundle.allow_comment;
     // 模板上下文直接用 serde_json::Map 组装（不用 json! 包大对象）：
     // json! 对每个表达式执行 to_value(&expr)，会把已构造好的 String / Value 再整棵深拷贝一次。
     let t_render = std::time::Instant::now();
@@ -1634,8 +1886,8 @@ async fn render_content(
     pm.insert("post_title".into(), Value::String(c.title.clone()));
     pm.insert("slug".into(), Value::String(c.slug.clone()));
     pm.insert("post_name".into(), Value::String(c.slug.clone()));
-    pm.insert("url".into(), Value::String(url.clone()));
-    pm.insert("permalink".into(), Value::String(url.clone()));
+    pm.insert("url".into(), Value::String(bundle.url.clone()));
+    pm.insert("permalink".into(), Value::String(bundle.url.clone()));
     pm.insert("created_at".into(), json!(c.created_at));
     pm.insert("post_date".into(), json!(c.created_at));
     pm.insert("modified_at".into(), json!(c.modified_at));
@@ -1654,100 +1906,31 @@ async fn render_content(
     pm.insert("has_password".into(), json!(!c.password.is_empty()));
     pm.insert(
         "author".into(),
-        json!({"name": author_name, "initial": initial_of(&author_name, "作"), "url": ""}),
+        json!({"name": &bundle.author_name, "initial": initial_of(&bundle.author_name, "作"), "url": ""}),
     );
-    pm.insert("metas".into(), Value::Array(metas.iter().map(meta_json).collect()));
-    pm.insert(
-        "categories".into(),
-        Value::Array(metas.iter().filter(|m| m.r#type == "category").map(meta_json).collect()),
-    );
-    pm.insert(
-        "tags".into(),
-        Value::Array(metas.iter().filter(|m| m.r#type == "tag").map(meta_json).collect()),
-    );
+    pm.insert("metas".into(), bundle.metas_val.clone());
+    pm.insert("categories".into(), bundle.categories_val.clone());
+    pm.insert("tags".into(), bundle.tags_val.clone());
+    let fields_val = bundle.fields_val.clone();
     pm.insert("fields".into(), fields_val.clone());
     pm.insert("toc".into(), Value::Array(toc));
     pm.insert("sticky".into(), json!(c.sticky != 0));
-    pm.insert("type".into(), json!(c.r#type));
     let post_json = Value::Object(pm);
-    // SEO：摘要描述、文章时间、作者、封面图与 JSON-LD 结构化数据
-    let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
-    let seo_desc = {
-        let d = if c.excerpt.trim().is_empty() {
-            site.get_or("site_description", "")
-        } else {
-            c.excerpt.clone()
-        };
-        d.chars().take(300).collect::<String>()
-    };
-    let cover_url = match c.cover_media_id {
-        Some(mid) if mid > 0 => repo::media_by_id(&st.db, mid)
-            .await
-            .ok()
-            .flatten()
-            .map(|m| format!("{site_url}/media/{}", m.path)),
-        _ => None,
-    };
-    let ld_type = match c.r#type.as_str() {
-        "post" => "BlogPosting",
-        "page" => "WebPage",
-        _ => "Article",
-    };
-    let json_ld = serde_json::to_string(&json!({
-        "@context": "https://schema.org",
-        "@type": ld_type,
-        "headline": c.title,
-        "description": seo_desc,
-        "datePublished": fmt_rfc3339(c.created_at, tz),
-        "dateModified": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
-        "author": {"@type": "Person", "name": author_name},
-        "publisher": {"@type": "Organization", "name": site.get_or("site_name", "Pagella")},
-        "mainEntityOfPage": format!("{site_url}{url}"),
-    }))
-    .unwrap_or_default()
-    .replace('<', "\\u003c");
-    let page_val = json!({
-        // 自定义内容类型的单篇页按文章处理（默认回退 post.html，og:type=article）；仅 page 为普通页面
-        "kind": if c.r#type == "page" { "page" } else { "post" },
-        "content_type": c.r#type,
-        "title": c.title,
-        "page_no": 1,
-        "base_url": url,
-        "description": seo_desc,
-        "lang": site.get_or("locale", "zh-CN"),
-        "published_time": fmt_rfc3339(c.created_at, tz),
-        "modified_time": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
-        "author_name": author_name,
-        "image": cover_url,
-        "json_ld": json_ld,
-    });
     let mut em = serde_json::Map::with_capacity(17);
     // post 与 page_content 两个模板变量保存同一份内容：整棵 Value 树只在此处深拷贝一次，其余全部移动
     em.insert("post".into(), post_json.clone());
     em.insert("page_content".into(), post_json);
     em.insert("fields".into(), fields_val);
-    em.insert(
-        "prev".into(),
-        match prev.as_ref() {
-            Some(p) => json!({"title": p.title, "url": pn_url(p)}),
-            None => Value::Null,
-        },
-    );
-    em.insert(
-        "next".into(),
-        match next.as_ref() {
-            Some(p) => json!({"title": p.title, "url": pn_url(p)}),
-            None => Value::Null,
-        },
-    );
+    em.insert("prev".into(), bundle.prev_val.clone());
+    em.insert("next".into(), bundle.next_val.clone());
     em.insert("comments".into(), Value::Array(comments));
     em.insert("comment_open".into(), json!(comment_open));
     em.insert("comment_cid".into(), json!(c.id));
-    em.insert("metas".into(), Value::Array(metas.iter().map(meta_json).collect()));
+    em.insert("metas".into(), bundle.metas_val.clone());
     em.insert("posts".into(), Value::Array(Vec::new()));
     em.insert("pagination".into(), json!({"page":1,"total_pages":1,"total":0,"items":[]}));
     em.insert("query".into(), Value::String(String::new()));
-    let ctx = base_ctx(page_val, Value::Object(em));
+    let ctx = base_ctx(bundle.page_val.clone(), Value::Object(em));
     let template = if c.r#type == "page" {
         if c.template.trim().is_empty() { "page.html".to_string() } else { c.template.trim().to_string() }
     } else if c.r#type == "post" {
@@ -1765,12 +1948,12 @@ async fn render_content(
             target: "pagella::trace_render",
             kind = "content",
             id = c.id,
-            rels_us = d_rels.as_micros() as u64,
-            author_us = d_author.as_micros() as u64,
+            rels_us = d_bundle.as_micros() as u64,
+            author_us = 0u64,
             toc_us = d_toc.as_micros() as u64,
-            prevnext_us = d_prevnext.as_micros() as u64,
+            prevnext_us = 0u64,
             comments_us = d_comments.as_micros() as u64,
-            fields_us = d_fields.as_micros() as u64,
+            fields_us = 0u64,
             render_us = d_render.as_micros() as u64,
             total_us = t_all.elapsed().as_micros() as u64,
             "trace_render"
@@ -1788,15 +1971,14 @@ async fn render_content(
                 "slug": c.slug,
                 "author_id": c.author_id,
                 "created_at": c.created_at,
-                "categories": cat_names,
-                "tags": tag_names,
+                "categories": &bundle.cat_names,
+                "tags": &bundle.tag_names,
             });
             st.plugins
                 .run_action("action.post.view", &st.db, &view_info.to_string())
                 .await;
         }
     }
-    let _ = tz;
     Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
 }
 
@@ -1898,7 +2080,7 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
         .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
     let site = st.site_opts();
     let rt = st.themes.runtime();
-    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let tz = site.tz();
     let n = site.int("rss_items", 20).clamp(1, 100);
     let posts = repo::list_published(&st.db, "post", n, 0).await?;
     let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
@@ -1966,7 +2148,7 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
         }));
     }
     let ctx = json!({
-        "site": site_json(&site),
+        "site": site.site_json().clone(),
         "site_url": site_url,
         "posts": items,
         "last_build_rfc2822": fmt_rss(now(), tz),
@@ -2053,7 +2235,7 @@ pub async fn render_sitemap(st: &Arc<AppState>, nonce: &str) -> Result<CachedRes
         .map_err(|_| anyhow!("渲染并发闸门已关闭"))?;
     let site = st.site_opts();
     let rt = st.themes.runtime();
-    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let tz = site.tz();
     if !site.bool("sitemap_enabled", true) {
         return Ok(CachedResponse::new(
             404,
@@ -2094,7 +2276,7 @@ pub async fn render_sitemap(st: &Arc<AppState>, nonce: &str) -> Result<CachedRes
     for u in repo::list_public_authors(&st.db).await.unwrap_or_default() {
         urls.push(json!({"loc": format!("{site_url}/author/{}/", u.slug)}));
     }
-    let ctx = json!({"site": site_json(&site), "site_url": site_url, "urls": urls});
+    let ctx = json!({"site": site.site_json().clone(), "site_url": site_url, "urls": urls});
     let xml = rt.render_or("sitemap.xml.j2", SITEMAP_FALLBACK, &ctx)?;
     Ok(CachedResponse::new(
         200,
@@ -2123,7 +2305,7 @@ pub async fn render_robots(st: &Arc<AppState>, nonce: &str) -> Result<CachedResp
     let rt = st.themes.runtime();
     let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
     let sitemap_on = site.bool("sitemap_enabled", true);
-    let ctx = json!({"site": site_json(&site), "site_url": site_url, "sitemap_enabled": sitemap_on});
+    let ctx = json!({"site": site.site_json().clone(), "site_url": site_url, "sitemap_enabled": sitemap_on});
     let txt = rt.render_or("robots.txt.j2", ROBOTS_FALLBACK, &ctx)?;
     Ok(CachedResponse::new(
         200,

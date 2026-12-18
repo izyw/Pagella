@@ -212,7 +212,7 @@ async fn request_inner(method: &str, url: &str, body: Option<&str>) -> Result<St
 pub async fn request(method: &str, url: &str, body: Option<&str>) -> Result<String, String> {
     let u = url.trim();
     if u.to_ascii_lowercase().starts_with("https://") {
-        // 0.8.0：HTTPS 交给系统 curl（core::net），不再直接拒绝；仍不跟随 3xx。
+        // 0.8.1：HTTPS 交给系统 curl（core::net），不再直接拒绝；仍不跟随 3xx。
         let (status, body) = pagella_core::net::request(method, u, &[], body.as_deref().map(str::as_bytes), (HTTP_TIMEOUT.as_secs()).max(1))
             .await?;
         if (300..400).contains(&status) {

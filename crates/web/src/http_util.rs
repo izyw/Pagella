@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use axum::body::Body;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use crate::cache::CachedResponse;
 use pagella_core::util::{constant_time_eq, hmac_sha256_hex, sign_cookie, verify_cookie};
@@ -58,6 +58,52 @@ pub fn percent_decode(s: &str) -> String {
         .to_string()
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// 表单/查询串组件解码：`+` → 空格，`%XX` → 字节，非法转义原样保留，非法 UTF-8 用替换符。
+/// 0.8.1：单遍扫描，不再先 `replace('+', " ")` 再 percent_decode（每次省两次分配）。
+pub fn percent_decode_plus(s: &str) -> String {
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'%' || b == b'+') {
+        return s.to_string();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => match (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                (Some(h), Some(l)) => {
+                    out.push((h << 4) | l);
+                    i += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    i += 1;
+                }
+            },
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(v) => v,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
 /// 解析 `a=1&b=2` 形式的 query 或 urlencoded 表单。
 pub fn parse_pairs(s: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
@@ -69,13 +115,40 @@ pub fn parse_pairs(s: &str) -> HashMap<String, String> {
             Some((k, v)) => (k, v),
             None => (pair, ""),
         };
-        let key = percent_decode(&k.replace('+', " "));
-        let val = percent_decode(&v.replace('+', " "));
+        let key = percent_decode_plus(k);
+        let val = percent_decode_plus(v);
         if !key.is_empty() {
             out.insert(key, val);
         }
     }
     out
+}
+
+/// 搜索查询串专用解析：只取 `q` 与 `page`，不建 HashMap、不分配 page 字符串（搜索热路径每请求一次）。
+pub fn parse_search_query(s: &str) -> (String, u32) {
+    let mut q = String::new();
+    let mut page: u32 = 1;
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if k == "q" {
+            q = percent_decode_plus(v);
+        } else if k == "page" {
+            // page 通常是纯数字：无需解码时直接解析，省一次 String 分配（搜索热路径每请求一次）。
+            let n = if v.as_bytes().iter().any(|&b| b == b'%' || b == b'+') {
+                percent_decode_plus(v).parse::<u32>().ok().unwrap_or(1)
+            } else {
+                v.parse::<u32>().ok().unwrap_or(1)
+            };
+            page = n.max(1);
+        }
+    }
+    (q, page)
 }
 
 /// 把查询串编码成 `k=v&...`（值做严格 percent 编码）。
@@ -235,16 +308,29 @@ pub fn csp_base_header() -> &'static axum::http::HeaderValue {
     H.get_or_init(|| axum::http::HeaderValue::from_static(CSP_BASE))
 }
 
-/// 安全响应头（除 CSP/HSTS 外）：静态切片，避免每响应分配 Vec。
-pub fn security_headers() -> &'static [(&'static str, &'static str)] {
-    &[
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "strict-origin-when-cross-origin"),
-        ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
-        ("cross-origin-opener-policy", "same-origin"),
-        ("cross-origin-resource-policy", "same-origin"),
-        ("strict-transport-security", "max-age=31536000; includeSubDomains"),
-    ]
+/// 安全响应头（除 CSP/HSTS 外）：启动时一次性解析为 HeaderName/HeaderValue，
+/// 每响应只做引用计数克隆，避免反复校验/拷贝静态字符串。
+pub fn security_headers() -> &'static [(axum::http::HeaderName, axum::http::HeaderValue)] {
+    static H: std::sync::OnceLock<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>> =
+        std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        [
+            ("x-content-type-options", "nosniff"),
+            ("referrer-policy", "strict-origin-when-cross-origin"),
+            ("permissions-policy", "camera=(), microphone=(), geolocation=()"),
+            ("cross-origin-opener-policy", "same-origin"),
+            ("cross-origin-resource-policy", "same-origin"),
+            ("strict-transport-security", "max-age=31536000; includeSubDomains"),
+        ]
+        .iter()
+        .map(|(k, v)| {
+            (
+                axum::http::HeaderName::from_static(k),
+                axum::http::HeaderValue::from_static(v),
+            )
+        })
+        .collect()
+    })
 }
 
 /// 解析 Range: bytes=start-end（单区间）。返回 (start, end_inclusive)。
@@ -330,7 +416,22 @@ pub fn redirect_301(location: &str) -> Response {
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// 给缓存响应补齐安全头：缓存响应的头集合固定，构造 HeaderMap 时直接写入，
+/// 省去中间件每响应 6 次 `contains_key` 哈希查找。
+fn fill_cached_security_headers(hm: &mut HeaderMap) {
+    for (k, v) in security_headers() {
+        hm.insert(k.clone(), v.clone());
+    }
+    if !hm.contains_key(header::CONTENT_SECURITY_POLICY) {
+        hm.insert(
+            header::CONTENT_SECURITY_POLICY,
+            csp_base_header().clone(),
+        );
+    }
+}
+
 /// 用 `CachedResponse` 应答：处理 If-None-Match → 304 与 Accept-Encoding: br。
+/// 0.8.1：直接组装 `HeaderMap`（预解析的头名/头值引用计数克隆），不走 Response::builder 字符串解析。
 pub fn respond_cached(c: &CachedResponse, accept_encoding: &str, if_none_match: Option<&str>, cache_status: &'static str) -> Response {
     let mut etag_matches = false;
     if let Some(inm) = if_none_match {
@@ -344,41 +445,55 @@ pub fn respond_cached(c: &CachedResponse, accept_encoding: &str, if_none_match: 
         }
     }
     if etag_matches {
-        let mut b = Response::builder().status(StatusCode::NOT_MODIFIED);
-        b = b.header(header::ETAG, &c.etag);
+        let mut hm = HeaderMap::with_capacity(c.headers.len() + 3);
+        hm.insert(header::ETAG, c.etag_hv.clone());
         for (k, v) in &c.headers {
-            if !k.eq_ignore_ascii_case("content-type") {
-                b = b.header(k.as_str(), v.as_str());
+            if *k != header::CONTENT_TYPE {
+                hm.append(k.clone(), v.clone());
             }
         }
-        b = b.header(header::VARY, "Accept-Encoding");
-        let mut resp = b.body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
+        hm.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        fill_cached_security_headers(&mut hm);
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        *resp.headers_mut() = hm;
         resp.extensions_mut().insert(CacheStatus(cache_status));
+        resp.extensions_mut().insert(SecHeadersDone);
         return resp;
     }
-    let use_br = !c.body_br.is_empty() && accept_encoding.split(',').any(|e| e.trim().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("br"));
+    let use_br = !c.body_br.is_empty()
+        && accept_encoding
+            .split(',')
+            .any(|e| e.trim().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("br"));
     let body = if use_br { c.body_br.clone() } else { c.body_raw.clone() };
-    let mut b = Response::builder()
-        .status(StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK))
-        .header(header::CONTENT_TYPE, &c.content_type)
-        .header(header::ETAG, &c.etag);
+    let mut hm = HeaderMap::with_capacity(c.headers.len() + 6);
+    hm.insert(header::CONTENT_TYPE, c.content_type_hv.clone());
+    hm.insert(header::ETAG, c.etag_hv.clone());
     for (k, v) in &c.headers {
-        if !k.eq_ignore_ascii_case("etag") {
-            b = b.header(k.as_str(), v.as_str());
+        if *k != header::ETAG {
+            hm.append(k.clone(), v.clone());
         }
     }
     if use_br {
-        b = b.header(header::CONTENT_ENCODING, "br");
+        hm.insert(header::CONTENT_ENCODING, HeaderValue::from_static("br"));
     }
-    b = b.header(header::VARY, "Accept-Encoding");
-    let mut resp = b.body(Body::from(body)).unwrap_or_else(|_| Response::new(Body::empty()));
+    hm.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    fill_cached_security_headers(&mut hm);
+    let mut resp = Response::new(Body::from(body));
+    *resp.status_mut() = StatusCode::from_u16(c.status).unwrap_or(StatusCode::OK);
+    *resp.headers_mut() = hm;
     resp.extensions_mut().insert(CacheStatus(cache_status));
+    resp.extensions_mut().insert(SecHeadersDone);
     resp
 }
 
 /// 响应扩展：缓存状态（hit / miss / bypass），供访问日志读取。
 #[derive(Clone, Copy, Debug)]
 pub struct CacheStatus(pub &'static str);
+
+/// 响应扩展标记：安全头（含 CSP 兜底）已由缓存响应构造时写入，中间件无需再补。
+#[derive(Clone, Copy, Debug)]
+pub struct SecHeadersDone;
 
 #[cfg(test)]
 mod tests {

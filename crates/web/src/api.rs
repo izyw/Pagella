@@ -793,7 +793,7 @@ async fn post_revision_restore(c: &Ctx, id: i64, rid: i64) -> Response {
 }
 
 // ---------------------------------------------------------------------------
-// 0.8.0：评论 / 媒体 / 用户 / 选项 / 注册类型 / 分类法（层级 + 自定义）/ 插件扩展 API
+// 0.8.1：评论 / 媒体 / 用户 / 选项 / 注册类型 / 分类法（层级 + 自定义）/ 插件扩展 API
 // ---------------------------------------------------------------------------
 
 fn comment_json(m: &Comment) -> Value {
@@ -1578,8 +1578,8 @@ async fn metas_list(c: &Ctx) -> Response {
         None => {
             types.push("category".to_string());
             types.push("tag".to_string());
-            for t in crate::site_ext::regs().taxonomies {
-                types.push(t.name);
+            for t in crate::site_ext::regs().taxonomies.iter() {
+                types.push(t.name.clone());
             }
         }
     }

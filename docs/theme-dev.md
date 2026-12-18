@@ -1,6 +1,6 @@
 # 主题开发与 WordPress / Typecho 主题移植指南
 
-适用版本：Pagella 0.8.0（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
+适用版本：Pagella 0.8.1（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
 
 ## 1. 目录结构与 `theme.toml`
 
@@ -61,9 +61,9 @@ description = "说明（可选）"
 | `url` | `{{ '/tag/rust/'|url }}` | 拼站点 URL |
 | `json` | `{{ data|json }}` | 序列化为 JSON |
 
-函数：`theme_url()`、`site_url(path)`、`settings(key)`、`has_setting(key)`，以及 0.8.0 的受控数据函数 / 菜单 / 小工具 / 主题区域（见下）。
+函数：`theme_url()`、`site_url(path)`、`settings(key)`、`has_setting(key)`，以及 0.8.1 的受控数据函数 / 菜单 / 小工具 / 主题区域（见下）。
 
-### 数据函数、菜单、小工具与主题区域（0.8.0）
+### 数据函数、菜单、小工具与主题区域（0.8.1）
 
 模板内可直接调用下列只读数据函数（只返回已发布的公开内容；列表卡片不含正文大字段；结果随页面缓存 / 静态页缓存复用）：
 

@@ -2,6 +2,33 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.8.1] - 2026-12-19
+
+**性能优化版（无数据库迁移：schema 仍为 6，主题接口 1 / 插件接口 1 不变）**：面向「缓存命中热路径、缓存未命中渲染、评论写路径、访问日志与运行时」做系统性减负，全部为内部实现优化，页面、API、钩子与配置保持兼容。
+
+### 性能（缓存命中热路径）
+- 缓存键改用栈上 `KeyBuf`（常见键零堆分配）并改为先 `peek` 一次：命中即返回，不再克隆 `Route` / `RenderCtx` / `AppState` 或构造单飞闭包；未命中仍走原单飞合并（hit / miss / wait 口径不变）。
+- 匿名公开页按天派生的 nonce / CSRF 缓存在 `AppState`（同一天内零 HMAC 计算与字符串分配）；命中路径不再提前构造 `RenderCtx`，仅未命中真正渲染时才取按天令牌与时区。
+- 站点选项预解析热字段（`epoch / theme / tz / permalink_pattern / site_url / site_name / 描述 / locale / site_json / 菜单 / 小工具配置 / 维护模式`），免去每请求 HashMap 查找与 JSON 构造；菜单与小工具区域按选项版本预解析，内置小工具 HTML 按 epoch 缓存（`widgets_cache` / `widget_html`）。
+- 引入线程本地热快照：站点选项按「刷新代数」校验、访问路径索引按内容 epoch 校验，稳态命中路径只做一次原子读 + 线程本地借用（免每请求全局 RwLock 与 Arc 引用计数操作）；路径 → 内容 id 查询零锁。恢复备份等即使 epoch 未变的选项刷新也会使线程本地快照失效。
+- 内容页稳定数据（分类/标签、自定义字段、上一篇/下一篇、作者名、SEO/JSON-LD、评论开关等）按「内容 epoch + `modified_at`」缓存为 `ContentBundle`，重渲染免重复查询 rels 与拼装 JSON；评论提交用轻量 `CommentPostInfo` 缓存文章标题/跳转/是否可评论/静态路径，不再查正文与分类表。
+- `CachedResponse` 响应头在入缓存时一次性解析为 `HeaderName / HeaderValue`（含预生成 Content-Type、ETag 头值）；`respond_cached` 直接组装 `HeaderMap`，安全头与 CSP 兜底随缓存响应一并写入并标记，中间件不再逐响应 6 次 `contains_key`。`request_id` 改为栈上格式化（不再 `format!` 分配）。
+- `dispatch` 直接借用请求 Uri 的路径/查询串（仅插件 rewrite 时拥有 `String`）；`percent_decode_plus` 单遍扫描；`parse_search_query` 只取 `q` 与 `page` 且 `page` 免解码分配；`parse_pairs` 复用；`client_ip_prefix` 借用请求头；`now()` / `ip_prefix` 减少分配；`maintenance_mode`、`has_custom_routes` 走预解析/布尔快路径。
+
+### 性能（评论、访问日志与运行时）
+- 评论组提交：请求侧投递队列由写者线程合并批量入库（单写锁 / 单事务，多值 `INSERT ... RETURNING` + 按内容聚合更新 `comments_num`）；评论表单改为单遍解析 8 个已知字段（不建 HashMap、不为键分配）；限频键在栈上拼装，不再每请求 `format!`。
+- 访问日志（JSON 模式）直写：热路径自行拼装与 tracing JSON 层一致的日志行并投递到异步日志队列，绕过 tracing 事件分发与逐字段序列化；实测访问日志开销从约 8–10% 降到约 2.5%。
+- `server.workers` 配置真正生效（0=自动取 CPU 核数，>0 按配置构建 tokio 工作线程）；监听连接 accept 后设置 `TCP_NODELAY`；未启用 `cache.static_pages` 时评论/写路径不再入静态重建队列或唤醒静态线程；缓存清理同时清空搜索缓存（按 epoch 失效）。
+
+### 实测（同机同库 A/B 压测：0.8.0 vs 0.8.1，HTTP 1.1 keep-alive，多进程多连接）
+- 评论提交（POST /comment/<cid>，500 并发）：约 6,800–7,135 → 8,906–9,155 rps（**+28%~31%**），p50 75.2→58.3ms，p99 156→91–125ms，服务端 CPU 1.84→1.68 核。
+- 混合场景（页面/搜索/评论/资源/Feed/健康检查/滥用请求）：约 19.0k–20.0k → 22.6k–23.3k rps（**+9%~22%**，压测机后台波动较大），内存峰值 343–371MB→307–323MB。
+- 文章页（1000 并发）：约 29.0k–31.1k → 31.0k–33.2k rps（**+2.7%~7%**），p50 29.4→27.5ms，p99 78.5→52.4ms。
+- 搜索（1000 并发）：约 36.6k–37.0k → 37.3k–37.6k rps（**+0.4%~1%**），服务端 CPU 3.58→3.47 核（−3%）。
+- 首页（400 并发）：约 40.4k → 40.8k rps（**+0.8%~1%**，接近压测客户端上限）。
+- 以上数字受同机 Node 压测进程与系统后台负载影响，测试机 16 核上服务端约 3.5 核、客户端与内核各占约 4 核与 9 核；服务端 CPU 降幅（评论 −9%、搜索 −3%）在高并发下更稳定。
+- 回归：`cargo test --workspace --offline`（core/plugin/render/theme/web 单测 + router_smoke 7 项）与 e2e 全过；无 5xx、无 WARN/ERROR。
+
 ## [0.8.0] - 2026-12-19
 
 **扩展能力大版本（数据库 schema 6）**：在坚持「单二进制、无 PHP、不牺牲缓存与静态页性能」的前提下，用受控接口补齐 WordPress / Typecho 式的主题与插件扩展能力，并完成内容、媒体、SEO、评论、JSON API 五项功能缺口；新增简易扩展市场（目录索引 + 校验/验签 + 更新检查）。国际化为下一版本待办，多站点与商业插件生态不做。

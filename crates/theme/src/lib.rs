@@ -179,16 +179,21 @@ pub struct ThemeFile {
     pub editable: bool,
 }
 
-/// 主题宿主桥（0.8.0）：`(op, args_json) -> result_json`。
+/// 主题宿主桥（0.8.1）：`(op, args_value) -> result_value`。
 /// 由 Web 层注入（连接数据库与插件系统），主题模板里的数据函数经此受控取数：
-/// `query_posts` / `get_post` / `query_terms` / `get_user` / `theme_region` / `widget_area`。
-pub type ThemeBackend = std::sync::Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+/// `query_posts` / `get_post` / `query_terms` / `get_user` / `theme_region` / `widget_area` / `menu`。
+/// 0.8.1 起参数与返回值直接用 `serde_json::Value` 传递（免去每次调用 JSON 字符串序列化/解析往返）。
+pub type ThemeBackend = std::sync::Arc<
+    dyn Fn(&str, serde_json::Value) -> std::result::Result<serde_json::Value, String> + Send + Sync,
+>;
 
 /// 已构建好的主题运行时（模板环境 + 合并后的设置）。
 pub struct ThemeRuntime {
     pub slug: String,
     pub manifest: ThemeManifest,
     pub settings: HashMap<String, String>,
+    /// 合并设置的 JSON 对象，构建时预计算（渲染上下文直接复用，不再每次重新序列化 HashMap）。
+    pub settings_json: serde_json::Value,
     pub dirs: Vec<PathBuf>,
     env: Environment<'static>,
 }
@@ -261,6 +266,7 @@ impl ThemeEngine {
                     settings: Vec::new(),
                 },
                 settings: HashMap::new(),
+                settings_json: serde_json::Value::Object(serde_json::Map::new()),
                 dirs: Vec::new(),
                 env: Environment::new(),
             })),
@@ -586,10 +592,10 @@ impl ThemeEngine {
             env.add_function("has_setting", move |key: String| -> bool { keys.contains(&key) });
         }
 
-        // ---- 受控数据函数（0.8.0，经宿主桥查询，失败返回模板错误） ----
+        // ---- 受控数据函数（0.8.1，经宿主桥查询，失败返回模板错误） ----
         let make_backend_call = {
             let backend = self.backend.clone();
-            move |op: &'static str, args: String| -> Result<minijinja::Value, minijinja::Error> {
+            move |op: &'static str, args: serde_json::Value| -> Result<minijinja::Value, minijinja::Error> {
                 let b = backend
                     .read()
                     .unwrap_or_else(|e| e.into_inner())
@@ -600,24 +606,21 @@ impl ThemeEngine {
                             format!("主题函数 {op} 不可用：宿主未接入数据后端"),
                         )
                     })?;
-                let out = b(op, &args).map_err(|e| {
+                let v = b(op, args).map_err(|e| {
                     minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("{op} 失败: {e}"))
-                })?;
-                let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| {
-                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("{op} 返回非 JSON: {e}"))
                 })?;
                 Ok(minijinja::Value::from_serialize(&v))
             }
         };
-        let backend_value_args = |args: &minijinja::Value| -> String {
+        let backend_value_args = |args: &minijinja::Value| -> serde_json::Value {
             // 允许对象 / 关键字参数 / 数字 / 字符串 / 无参
             let js: serde_json::Value = serde_json::to_value(args).unwrap_or(serde_json::Value::Null);
             match js {
-                serde_json::Value::Object(_) => js.to_string(),
-                serde_json::Value::Number(n) => serde_json::json!({"id": n}).to_string(),
-                serde_json::Value::String(s) => serde_json::json!({"slug": s}).to_string(),
-                serde_json::Value::Null => "{}".to_string(),
-                other => other.to_string(),
+                serde_json::Value::Object(_) => js,
+                serde_json::Value::Number(n) => serde_json::json!({"id": n}),
+                serde_json::Value::String(s) => serde_json::json!({"slug": s}),
+                serde_json::Value::Null => serde_json::json!({}),
+                other => other,
             }
         };
         {
@@ -663,7 +666,7 @@ impl ThemeEngine {
                     _ => serde_json::Map::new(),
                 };
                 obj.insert("name".into(), serde_json::Value::String(name));
-                let v = call("theme_region", serde_json::Value::Object(obj).to_string())?;
+                let v = call("theme_region", serde_json::Value::Object(obj))?;
                 let html = v
                     .get_attr("html")
                     .ok()
@@ -675,7 +678,7 @@ impl ThemeEngine {
         {
             let call = make_backend_call.clone();
             env.add_function("widget_area", move |name: String| -> Result<minijinja::Value, minijinja::Error> {
-                let v = call("widget_area", serde_json::json!({"name": name}).to_string())?;
+                let v = call("widget_area", serde_json::json!({"name": name}))?;
                 let html = v
                     .get_attr("html")
                     .ok()
@@ -689,14 +692,17 @@ impl ThemeEngine {
             let call = make_backend_call.clone();
             env.add_function("menu", move |name: Option<String>| -> Result<minijinja::Value, minijinja::Error> {
                 let n = name.unwrap_or_else(|| "main".to_string());
-                call("menu", serde_json::json!({"name": n}).to_string())
+                call("menu", serde_json::json!({"name": n}))
             });
         }
 
+        let settings_json =
+            serde_json::to_value(&settings).unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new()));
         Ok(ThemeRuntime {
             slug: slug_owned,
             manifest,
             settings,
+            settings_json,
             dirs,
             env,
         })
@@ -875,6 +881,7 @@ impl ThemeEngine {
                     slug: String::new(),
                     manifest: manifest.clone(),
                     settings: HashMap::new(),
+                    settings_json: serde_json::Value::Object(serde_json::Map::new()),
                     dirs: Vec::new(),
                     env: Environment::new(),
                 })),

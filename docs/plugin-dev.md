@@ -1,6 +1,6 @@
 # 插件开发与 WordPress / Typecho 插件移植指南
 
-适用版本：Pagella 0.8.0（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
+适用版本：Pagella 0.8.1（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
 
 ## 1. 执行后端
 
@@ -83,7 +83,7 @@ description = "演示 settings 如何传给插件"
   "hook": "filter.content",
   "input": { "post_id": 1, "html": "<p><a href=\"https://a.example\">x</a></p>" },
   "settings": { "note": "示例插件已启用" },
-  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.8.0", "theme": "default", "timezone": "Asia/Shanghai" },
+  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.8.1", "theme": "default", "timezone": "Asia/Shanghai" },
   "kv": { "views:1": "7" },
   "stream": true
 }
@@ -179,7 +179,7 @@ description = "演示 settings 如何传给插件"
 | `filter.admin_menu` | `{user_id, role}` | `{"items":[{"label":"…","href":"/admin/ext/<plugin_id>/…","order":50}]}`（≤10 项，label ≤20 字，href 须指向 `/admin/ext/<插件 id>/…`；需 `admin_page` 权限） |
 | `filter.admin_post_form` | `{kind, content_id, status, fields:[{name,value}]}` | `{"html":"…"}`（≤32KB，过 ammonia 清洗，以折叠面板插在编辑页「自定义字段」之后；需 `admin_page` 权限） |
 | `filter.feed_item` | `{feed:"rss"\|"atom", kind, item:{title,url,published,updated,author,summary}}` | `{"item":{…同构…}}`（只采纳出现的键；title ≤500、summary ≤20000 字；url 须为 `/…` 或 `http(s)://…`） |
-| `filter.register` | `{}`（空对象；站点信息仍在随行的 `site` 字段） | `{"content_types":[{name,label,base,description,fields:[{key,label,type,required,options,default,description}]}],"taxonomies":[{name,label,base,hierarchical,content_types}],"crons":[{name,interval_sec}]}`（声明式注册表，启用/重载时调用一次，字段都可省略；详见下文「0.8.0 扩展能力」） |
+| `filter.register` | `{}`（空对象；站点信息仍在随行的 `site` 字段） | `{"content_types":[{name,label,base,description,fields:[{key,label,type,required,options,default,description}]}],"taxonomies":[{name,label,base,hierarchical,content_types}],"crons":[{name,interval_sec}]}`（声明式注册表，启用/重载时调用一次，字段都可省略；详见下文「0.8.1 扩展能力」） |
 | `filter.theme_region` | `{"name": "区域名", "args": {…}}`（主题 `theme_region()` 触发；小工具区插件扩展为 `widget_area:<区域>`） | `{"html": "…"}`（≤64KB，按插件 id 顺序拼接进模板） |
 | `filter.admin_post_save` | `{"post_id": 1, "type": "post", "status": "publish", "fields": {"键": "值"}}`（后台编辑页保存时，需 `admin_page` 权限） | `{"fields": {"键": "值"}}`（合并写入该内容的自定义字段；可不改任何字段） |
 
@@ -224,16 +224,16 @@ description = "演示 settings 如何传给插件"
 权限 `capabilities`（取值：`kv`、`http`、`assets`、`admin_page`、`cron`、`mail`、`content`、`content_write`、`api`），对进程插件的钩子与回调逐项检查：`action.cron.*`（含 `action.cron.task`）与任务调度需 `cron`；`admin.page` 与后台界面钩子（含 `filter.admin_post_save`）需 `admin_page`；`api.route` 需 `api`；其余宿主回调按下方操作表逐项校验，未声明即返回错误并记日志。
 
 - `kv`：KV 读写。单次模式用响应里的 `kv_set` / `kv_incr` / `kv_delete`；常驻模式另可回调 `kv_get` / `kv_set` / `kv_incr` / `kv_delete` / `kv_list`，以及 `entity_meta_*`（术语 / 用户 / 评论扩展键值）。
-- `http`：HTTP(S) 客户端（常驻模式回调 `http_get` / `http_post`，以及通用的 `http_request`）。0.8.0 起同时支持 `http://` 与 `https://`：单次请求超时 5 秒（`http_request` 可指定 1–30 秒）、响应体上限 1MB、不跟随重定向（3xx 按错误返回并提示 `Location`），由宿主调用系统 `curl` 完成（服务器需安装 `curl`；Docker 镜像已内置）。
+- `http`：HTTP(S) 客户端（常驻模式回调 `http_get` / `http_post`，以及通用的 `http_request`）。0.8.1 起同时支持 `http://` 与 `https://`：单次请求超时 5 秒（`http_request` 可指定 1–30 秒）、响应体上限 1MB、不跟随重定向（3xx 按错误返回并提示 `Location`），由宿主调用系统 `curl` 完成（服务器需安装 `curl`；Docker 镜像已内置）。
 - `assets`：静态资源。内置与用户插件同在 `usr/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
 - `admin_page`：`admin.page` 钩子、`/admin/ext/<id>/…` 扩展页，以及后台界面钩子 `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form` / `filter.admin_post_save`；未声明则不触发。
 - `cron`：`action.cron.daily`（每日）、`action.cron.hourly`（每小时）、`action.cron.task`（插件计划任务），以及回调 `task_schedule` / `task_cancel`；未声明则不触发 / 拒绝（与 `admin_page` 同一规则）。
-- `mail`：常驻模式回调 `mail_send`。0.8.0 起宿主内置 SMTP 发信（基于系统 `curl`，SMTPS / STARTTLS）：`config.toml` 的 `[mail] smtp_host` 非空且 `from` 合法时真实投递，发送失败回退写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志；未配置 SMTP 时只写 `outbox`。
+- `mail`：常驻模式回调 `mail_send`。0.8.1 起宿主内置 SMTP 发信（基于系统 `curl`，SMTPS / STARTTLS）：`config.toml` 的 `[mail] smtp_host` 非空且 `from` 合法时真实投递，发送失败回退写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志；未配置 SMTP 时只写 `outbox`。
 - `content`：只读查询回调 `query_posts` / `get_post` / `list_terms` / `get_user`（只返回已发布的公开内容，列表不含正文大字段）。
 - `content_write`：写入内容自定义字段回调 `post_fields_set`（只改 `fields`，不改状态、模板、缓存与 `modified_at`）。
 - `api`：开放插件自有 JSON API：`/api/v1/ext/<plugin_id>/<path>` 与 `api.route` 钩子。
 
-### 0.8.0 扩展能力：注册表、宿主回调、插件 API 与生命周期
+### 0.8.1 扩展能力：注册表、宿主回调、插件 API 与生命周期
 
 **`filter.register`（声明内容类型 / 分类法 / 周期任务）**：在 `plugin.toml` 的 `hooks` 里加上 `filter.register`，宿主在插件加载 / 启用 / 重载时以空对象 `{}` 调用一次，插件返回 JSON 对象（字段都可省略；合并进宿主注册表，同名项不覆盖已有声明）：
 
@@ -291,7 +291,7 @@ description = "演示 settings 如何传给插件"
 - 后台删除插件：先触发 `lifecycle.uninstall`（此刻插件仍启用，便于清理自己的数据），再删除 `usr/plugins/<id>/` 目录、清理 `plugin_tasks` 与 `plugin.<id>.*` 选项并重载。
 - 扩展页（`admin.page`）处理表单后，输出对象可带 `"redirect": "/admin/…"`（必须以 `/admin/` 开头且不含连续斜杠），宿主 303 跳转到该地址；否则按原有规则渲染 `body`。
 
-**宿主回调（常驻模式 `stream = true`，`{"call": {"id": 1, "op": "…", ...}}`）**：除既有 `kv_*` / `http_get` / `http_post` / `mail_send` 外，0.8.0 新增统一经宿主扩展接口执行的操作（逐项按能力校验；响应为 `{"call_result": {"id": 1, "ok": true, "value": …}}` 或 `ok: false, error`）：
+**宿主回调（常驻模式 `stream = true`，`{"call": {"id": 1, "op": "…", ...}}`）**：除既有 `kv_*` / `http_get` / `http_post` / `mail_send` 外，0.8.1 新增统一经宿主扩展接口执行的操作（逐项按能力校验；响应为 `{"call_result": {"id": 1, "ok": true, "value": …}}` 或 `ok: false, error`）：
 
 | op | 参数 | 需要能力 | 返回值 `value` |
 | --- | --- | --- | --- |

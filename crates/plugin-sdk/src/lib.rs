@@ -62,19 +62,19 @@ pub const HOOK_ACTION_THEME_DELETED: &str = "action.theme.deleted";
 pub const HOOK_ADMIN_PAGE: &str = "admin.page";
 pub const HOOK_LIFECYCLE_ACTIVATE: &str = "lifecycle.activate";
 pub const HOOK_LIFECYCLE_DEACTIVATE: &str = "lifecycle.deactivate";
-/// 注册钩子（0.8.0）：插件返回 `{content_types, taxonomies, crons}`，启用并在重载时由宿主合并。
+/// 注册钩子（0.8.1）：插件返回 `{content_types, taxonomies, crons}`，启用并在重载时由宿主合并。
 pub const HOOK_FILTER_REGISTER: &str = "filter.register";
-/// 主题区域注入（0.8.0）：主题调用 `{{ theme_region("名称") }}` 时按插件链拼接 HTML。
+/// 主题区域注入（0.8.1）：主题调用 `{{ theme_region("名称") }}` 时按插件链拼接 HTML。
 pub const HOOK_FILTER_THEME_REGION: &str = "filter.theme_region";
-/// 后台内容保存前收集插件元盒字段（0.8.0）：输入 `{post_id, type, status, extra}` → `{"fields": {…}}`。
+/// 后台内容保存前收集插件元盒字段（0.8.1）：输入 `{post_id, type, status, extra}` → `{"fields": {…}}`。
 pub const HOOK_FILTER_ADMIN_POST_SAVE: &str = "filter.admin_post_save";
-/// 自定义/单次任务触发（0.8.0）：由 `plugin_tasks` 到期调度，输入 `{name, payload, due_at}`。
+/// 自定义/单次任务触发（0.8.1）：由 `plugin_tasks` 到期调度，输入 `{name, payload, due_at}`。
 pub const HOOK_ACTION_CRON_TASK: &str = "action.cron.task";
-/// 插件生命周期（0.8.0）：首次启用 / 版本变化 / 删除前。
+/// 插件生命周期（0.8.1）：首次启用 / 版本变化 / 删除前。
 pub const HOOK_LIFECYCLE_INSTALL: &str = "lifecycle.install";
 pub const HOOK_LIFECYCLE_UPGRADE: &str = "lifecycle.upgrade";
 pub const HOOK_LIFECYCLE_UNINSTALL: &str = "lifecycle.uninstall";
-/// 插件自有 JSON API（0.8.0）：`/api/ext/<插件 id>/<path>`，需 `api` 权限与 Bearer 令牌。
+/// 插件自有 JSON API（0.8.1）：`/api/ext/<插件 id>/<path>`，需 `api` 权限与 Bearer 令牌。
 pub const HOOK_API_ROUTE: &str = "api.route";
 
 /// 全部合法钩子（plugin.toml 的 hooks 只能取自本表）。
@@ -183,7 +183,7 @@ pub trait HostApi: Send + Sync {
     fn site_info(&self) -> String;
     /// 清单是否声明了某项 capability（缺省全禁）。
     fn has_cap(&self, cap: &str) -> bool;
-    /// 扩展宿主回调（0.8.0）：参数为回调行 JSON（`op` 与各字段同层）。
+    /// 扩展宿主回调（0.8.1）：参数为回调行 JSON（`op` 与各字段同层）。
     /// 支持：query_posts / get_post / list_terms / get_user / entity_meta_get / entity_meta_set /
     /// entity_meta_delete / post_fields_set / task_schedule / task_cancel / http_request。
     /// 返回值为 JSON 字符串；未实现时返回错误。

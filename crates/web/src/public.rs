@@ -14,7 +14,7 @@ use pagella_core::util::{now, random_hex};
 use crate::cache::CachedResponse;
 use crate::http_util::*;
 use crate::render_public::{self, RenderCtx, Route};
-use crate::{client_ip_prefix, AppState};
+use crate::{client_ip_prefix, AppState, CommentPostInfo};
 
 /// 搜索限频：每个客户端 IP 在窗口内最多允许的搜索请求数。
 /// 2 字及以下查询走 `LIKE %q%` 全表扫，且不同查询词不会被结果缓存命中，高频刷会打满 CPU。
@@ -37,6 +37,14 @@ pub fn request_tokens(
     // 派生结果按天缓存在 AppState（见 public_day_tokens），热路径只做读锁 + 两次引用计数克隆。
     let (nonce, csrf) = st.public_day_tokens();
     (nonce, csrf, None)
+}
+
+/// 匿名公开页渲染上下文：只在实际需要渲染（缓存未命中 / filter.page 等）时构造；
+/// 按天令牌本身缓存在 AppState，时区从线程本地站点快照借用后转 Arc。
+pub fn anonymous_render_ctx(st: &AppState) -> RenderCtx {
+    let (nonce, csrf) = st.public_day_tokens();
+    let tz = st.with_site(|site| site.tz_name());
+    RenderCtx::anonymous(nonce, csrf, tz)
 }
 
 pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response {
@@ -147,12 +155,10 @@ async fn run_route_filter(st: &Arc<AppState>, method: &Method, path: &str, query
 /// 非后台路径统一入口。
 pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
-    let raw_query = req.uri().query().unwrap_or("").to_string();
 
     // 1) 评论提交（POST /comment/{cid}）
     if method == Method::POST {
-        if let Some(rest) = path.strip_prefix("/comment/") {
+        if let Some(rest) = req.uri().path().strip_prefix("/comment/") {
             let cid_str = rest.trim_matches('/');
             if let Ok(cid) = cid_str.parse::<i64>() {
                 return comment_post(st, req, cid).await;
@@ -163,9 +169,12 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     if method != Method::GET && method != Method::HEAD {
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "405 Method Not Allowed");
     }
+    // 0.8.1：路径/查询串直接借用请求 Uri（零分配）；仅插件 rewrite 时才拥有 String。
+    let raw_path = req.uri().path();
+    let raw_query = req.uri().query().unwrap_or("");
 
     // 2) 特殊路径
-    match path.as_str() {
+    match raw_path {
         "/healthz" => {
             let v = render_public::render_healthz(&st).await;
             return json_response(StatusCode::OK, &v);
@@ -178,27 +187,27 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     }
 
     // 3) 静态资源与媒体
-    if let Some(rel) = path.strip_prefix("/assets/") {
+    if let Some(rel) = raw_path.strip_prefix("/assets/") {
         return serve_share_file(&st, rel, req.headers()).await;
     }
-    if let Some(rel) = path.strip_prefix("/media/") {
+    if let Some(rel) = raw_path.strip_prefix("/media/") {
         return serve_media_file(&st, rel, req.headers()).await;
     }
 
     // 3.5) 插件路由裁决（filter.route）：非 /admin /api /assets /media /static /healthz
-    let path = if st.plugins.has_hook("filter.route") {
-        match run_route_filter(&st, &method, &path, &raw_query).await {
-            RouteDecision::Continue => path,
-            RouteDecision::Rewrite(p2) => p2,
+    let rewritten: Option<String> = if st.plugins.has_hook("filter.route") {
+        match run_route_filter(&st, &method, raw_path, raw_query).await {
+            RouteDecision::Continue => None,
+            RouteDecision::Rewrite(p2) => Some(p2),
             RouteDecision::Respond(resp) => return resp,
         }
     } else {
-        path
+        None
     };
+    let path: &str = rewritten.as_deref().unwrap_or(raw_path);
 
     // 4) 维护模式
-    let site = st.site_opts();
-    if site.bool("maintenance_mode", false) {
+    if st.with_site(|site| site.maintenance_mode()) {
         let nonce = random_hex(16);
         let c = render_public::render_maintenance(&st, &nonce);
         let resp = cached_to_response(&c, &req, "bypass");
@@ -209,10 +218,12 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     if path != "/" && !path.ends_with('/') {
         let last = path.rsplit('/').next().unwrap_or("");
         if !last.contains('.') {
-            let mut loc = format!("{path}/");
+            let mut loc = String::with_capacity(path.len() + 1 + raw_query.len() + 1);
+            loc.push_str(path);
+            loc.push('/');
             if !raw_query.is_empty() {
                 loc.push('?');
-                loc.push_str(&raw_query);
+                loc.push_str(raw_query);
             }
             return redirect_301(&loc);
         }
@@ -222,11 +233,10 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let route = if path == "/search" || path == "/search/" {
         // 搜索限频（按客户端 IP 每 60 秒最多 SEARCH_RATE_MAX 次）：2 字查询走 LIKE 全表扫，不同查询词不会命中结果缓存。
         let ip = client_ip_prefix(&st, req.headers());
-        if !st.rate_limit(&format!("search:{ip}"), SEARCH_RATE_MAX, SEARCH_RATE_WINDOW_SECS) {
+        if !st.rate_limit_with("search:", &ip, SEARCH_RATE_MAX, SEARCH_RATE_WINDOW_SECS) {
             return text_response(StatusCode::TOO_MANY_REQUESTS, "搜索太频繁，请稍后再试");
         }
-        let qmap = parse_pairs(&raw_query);
-        let q = qmap.get("q").cloned().unwrap_or_default();
+        let (q, page) = parse_search_query(raw_query);
         // 超长搜索词快速失败：既不进搜索缓存/渲染闸门，也不做 FTS/LIKE 查询（攻击性超长 q 的唯一开销就是这一次长度检查）
         if q.trim().chars().count() > render_public::SEARCH_Q_MAX_CHARS {
             return text_response(
@@ -234,12 +244,17 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
                 &format!("搜索词过长（最多 {} 个字符）", render_public::SEARCH_Q_MAX_CHARS),
             );
         }
-        let page = qmap.get("page").and_then(|p| p.parse::<u32>().ok()).unwrap_or(1).max(1);
         Route::Search { q, page }
     } else {
-        match Route::parse_path(&path) {
-            // 插件注册的自定义类型/分类法路由（`/<base>/…`）在解析后统一裁决。
-            Some(r) => render_public::resolve_registered_route(r),
+        match Route::parse_path(path) {
+            // 插件注册的自定义类型/分类法路由（`/<base>/…`）在解析后统一裁决；无注册时直接跳过查表。
+            Some(r) => {
+                if crate::site_ext::has_custom_routes() {
+                    render_public::resolve_registered_route(r)
+                } else {
+                    r
+                }
+            }
             None => Route::NotFound,
         }
     };
@@ -251,18 +266,14 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     }
     // 链接解析：任意路径按 url_path/模板生成的索引反查；单段 slug 路径兼容旧链接并 301 到规范链接
     let route = match route {
-        Route::ByPath { path, .. } => {
-            let idx = st.path_index().await;
-            match idx.get(&path) {
-                Some(cid) => Route::ByPath { path, id: *cid },
-                None => Route::NotFound,
-            }
-        }
+        Route::ByPath { path, .. } => match st.lookup_path(&path).await {
+            Some(cid) => Route::ByPath { path, id: cid },
+            None => Route::NotFound,
+        },
         Route::BySlug { slug } => {
             let p = format!("/{slug}/");
-            let idx = st.path_index().await;
-            if let Some(cid) = idx.get(&p) {
-                Route::ByPath { path: p, id: *cid }
+            if let Some(cid) = st.lookup_path(&p).await {
+                Route::ByPath { path: p, id: cid }
             } else {
                 let found = match repo::content_by_slug(&st.db, "post", &slug).await {
                     Ok(Some(c)) if c.status == "publish" => Some(c),
@@ -274,6 +285,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
                 match found {
                     Some(c) => {
                         let metas = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+                        let site = st.site_opts();
                         let target = render_public::permalink(&c, &site, render_public::first_category_slug(&metas));
                         if target != p {
                             return redirect_301(&target);
@@ -288,9 +300,8 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         r => r,
     };
 
-    let (nonce, csrf_token, set_cookie) = request_tokens(&st, req.headers(), false);
-    let rc = RenderCtx::anonymous(nonce, csrf_token, site.tz_name());
-    let (cached, status) = match render_public::render_route(&st, &route, &rc, true).await {
+    // 0.8.1：命中路径不提前派生 nonce/CSRF/RenderCtx（render_route_anon 仅在未命中需要渲染时构造）。
+    let (cached, status) = match render_public::render_route_anon(&st, &route, true).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!("渲染失败 {path}: {e:#}");
@@ -298,10 +309,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         }
     };
     let cc = html_cache_control(&route);
-    let mut resp = cached_to_response_with_cc(&cached, &req, status, cc);
-    if set_cookie.is_some() {
-        resp = attach_set_cookie(resp, set_cookie);
-    }
+    let resp = cached_to_response_with_cc(&cached, &req, status, cc);
     resp
 }
 
@@ -869,7 +877,7 @@ fn comment_static_paths(
     if content.r#type == "post" {
         out.push("/".to_string());
         out.push("/archives/".to_string());
-        let tz = pagella_core::util::tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+        let tz = site.tz();
         let y = pagella_core::util::fmt_local(content.created_at, tz, "%Y");
         let m = pagella_core::util::fmt_local(content.created_at, tz, "%m");
         out.push(format!("/archives/{y}/"));
@@ -887,18 +895,100 @@ fn comment_static_paths(
     out
 }
 
+/// 评论提交/后台审核共用的文章信息（按内容 epoch 缓存）：同一篇文章的高频评论提交
+/// 不再每请求读取整行正文/HTML 与分类关联，只做一次内存查表。
+async fn comment_post_info(
+    st: &Arc<AppState>,
+    site: &crate::SiteOptions,
+    cid: i64,
+) -> Option<Arc<CommentPostInfo>> {
+    let epoch = site.epoch();
+    {
+        let g = st.comment_posts.read().unwrap_or_else(|e| e.into_inner());
+        if g.0 == epoch {
+            if let Some(v) = g.1.get(&cid) {
+                return Some(v.clone());
+            }
+        }
+    }
+    let content = repo::content_by_id(&st.db, cid).await.ok().flatten()?;
+    let metas = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
+    let back = render_public::permalink(&content, site, render_public::first_category_slug(&metas));
+    let info = Arc::new(CommentPostInfo {
+        title: content.title.clone(),
+        back,
+        published: content.status == "publish",
+        allow_comment: content.allow_comment != 0,
+        static_paths: comment_static_paths(st, &content, &metas, site),
+    });
+    {
+        let mut g = st.comment_posts.write().unwrap_or_else(|e| e.into_inner());
+        if epoch >= g.0 {
+            if epoch != g.0 {
+                g.0 = epoch;
+                g.1.clear();
+            }
+            if g.1.len() >= 8192 {
+                g.1.clear();
+            }
+            g.1.insert(cid, info.clone());
+        }
+    }
+    Some(info)
+}
+
 /// 后台评论变动（审核 / 删除）后的局部失效：与公开提交评论（`comment_post`）同口径——
 /// 只让该内容页的 moka 缓存键失效，并把受影响的静态页入队攒 5 秒局部更新；
 /// 不再 bump 全站 epoch / 全量重建。
 pub async fn invalidate_after_comment_change(st: &Arc<AppState>, cid: i64) {
     st.bump_comment_ver(cid);
     let site = st.site_opts();
-    let Ok(Some(content)) = repo::content_by_id(&st.db, cid).await else {
-        st.spawn_static_rebuild();
-        return;
-    };
-    let metas = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
-    st.schedule_static_paths(comment_static_paths(st, &content, &metas, &site));
+    match comment_post_info(st, &site, cid).await {
+        Some(info) => st.schedule_static_paths(info.static_paths.iter().cloned()),
+        None => st.spawn_static_rebuild(),
+    }
+}
+
+/// 评论表单已知字段（0.8.1）：单遍解析，只对 8 个用到的字段做 percent 解码，
+/// 键名不分配、不建 HashMap、未知字段直接跳过（原实现每请求建 HashMap + 十余次 String 分配）。
+#[derive(Default)]
+struct CommentForm {
+    csrf_token: Option<String>,
+    ts: Option<String>,
+    hp: Option<String>,
+    author: Option<String>,
+    mail: Option<String>,
+    url: Option<String>,
+    text: Option<String>,
+    parent: Option<String>,
+}
+
+impl CommentForm {
+    fn parse(raw: &str) -> Self {
+        let mut f = CommentForm::default();
+        for pair in raw.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = match pair.split_once('=') {
+                Some((k, v)) => (k, v),
+                None => (pair, ""),
+            };
+            let slot = match k {
+                "csrf_token" => &mut f.csrf_token,
+                "_ts" => &mut f.ts,
+                "_hp" => &mut f.hp,
+                "author" => &mut f.author,
+                "mail" => &mut f.mail,
+                "url" => &mut f.url,
+                "text" => &mut f.text,
+                "parent" => &mut f.parent,
+                _ => continue,
+            };
+            *slot = Some(percent_decode_plus(v));
+        }
+        f
+    }
 }
 
 async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
@@ -922,31 +1012,30 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     let Ok(bytes) = axum::body::to_bytes(body, COMMENT_BODY_MAX).await else {
         return text_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大");
     };
-    let form = parse_pairs(&String::from_utf8_lossy(&bytes));
+    let form = CommentForm::parse(&String::from_utf8_lossy(&bytes));
 
     // 1) CSRF
-    let token = form.get("csrf_token").map(|s| s.as_str()).unwrap_or("");
+    let token = form.csrf_token.as_deref().unwrap_or("");
     if !verify_csrf_stateless(&st.cfg.security.secret_key, token, now()) {
         return text_response(StatusCode::FORBIDDEN, "CSRF 校验失败，请刷新页面后重试");
     }
 
-    // 2) 内容校验
-    let Some(mut content) = repo::content_by_id(&st.db, cid).await.ok().flatten() else {
+    // 2) 内容校验（轻量缓存：标题 / 跳转地址 / 是否可评论 / 静态重建路径；不读整行正文）
+    let site = st.site_opts();
+    let Some(info) = comment_post_info(&st, &site, cid).await else {
         return text_response(StatusCode::NOT_FOUND, "文章不存在");
     };
-    if content.status != "publish" || content.allow_comment == 0 {
+    if !info.published || !info.allow_comment {
         return text_response(StatusCode::FORBIDDEN, "该文章不允许评论");
     }
-    let site = st.site_opts();
-    let metas = repo::rels_for_content(&st.db, content.id).await.unwrap_or_default();
-    let back = render_public::permalink(&content, &site, render_public::first_category_slug(&metas));
+    let back = &info.back;
 
     // 3) 蜜罐与时间戳
-    let hp = form.get("_hp").map(|s| s.trim()).unwrap_or("");
+    let hp = form.hp.as_deref().map(|s| s.trim()).unwrap_or("");
     if !hp.is_empty() {
         return redirect(&back);
     }
-    let ts = form.get("_ts").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    let ts = form.ts.as_deref().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
     let t = now();
     if ts == 0 || t - ts < 3 {
         return text_response(StatusCode::BAD_REQUEST, "提交过快，请稍候几秒再试");
@@ -964,16 +1053,16 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
                 return text_response(StatusCode::TOO_MANY_REQUESTS, "评论太频繁，请稍后再试");
             }
         }
-        if !st.rate_limit(&format!("comment:{ip}"), 1, interval) {
+        if !st.rate_limit_with("comment:", &ip, 1, interval) {
             return text_response(StatusCode::TOO_MANY_REQUESTS, "评论太频繁，请稍后再试");
         }
     }
 
     // 5) 字段校验
-    let mut author = form.get("author").map(|s| s.trim().to_string()).unwrap_or_default();
-    let mut mail = form.get("mail").map(|s| s.trim().to_string()).unwrap_or_default();
-    let mut url = form.get("url").map(|s| s.trim().to_string()).unwrap_or_default();
-    let mut text = form.get("text").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut author = form.author.as_deref().map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut mail = form.mail.as_deref().map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut url = form.url.as_deref().map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut text = form.text.as_deref().map(|s| s.trim().to_string()).unwrap_or_default();
     let agent = headers
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
@@ -983,7 +1072,7 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         .collect::<String>();
     // 5.5) 插件改写评论者信息（filter.comment_meta）：改写后仍走下列格式校验
     if st.plugins.has_hook("filter.comment_meta") {
-        let parent_raw = form.get("parent").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+        let parent_raw = form.parent.as_deref().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
         let meta_in = serde_json::json!({
             "post_id": cid, "parent_id": parent_raw,
             "author": author, "mail": mail, "url": url,
@@ -1072,7 +1161,7 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     let link_limit = site.int("comment_link_limit", 5).max(0) as usize;
 
     // 8) 父评论
-    let mut parent_id = form.get("parent").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+    let mut parent_id = form.parent.as_deref().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
     if parent_id > 0 {
         match repo::comment_by_id(&st.db, parent_id).await {
             Ok(Some(p)) if p.cid == cid && p.status == "approved" => {}
@@ -1107,15 +1196,15 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     // 评论写路径不再 bump 全站 epoch / 全量重建：
     // 只让该内容页的 moka 键失效（comment_ver），受影响的静态页入队攒 5 秒局部更新（去重 + 单飞 + 独立线程）。
     st.bump_comment_ver(cid);
-    st.schedule_static_paths(comment_static_paths(&st, &content, &metas, &site));
-    // 0.8.0：配置了 SMTP 时按 [mail] notify_admin / notify_commenter 发通知（失败只记日志）
+    st.schedule_static_paths(info.static_paths.iter().cloned());
+    // 0.8.1：配置了 SMTP 时按 [mail] notify_admin / notify_commenter 发通知（失败只记日志）
     let pmail = if parent_id > 0 {
         repo::comment_by_id(&st.db, parent_id).await.ok().flatten().map(|p| p.mail)
     } else {
         None
     };
     crate::notify::comment_submitted(
-        &st, &content.title, &back, &author, &mail, &text, status, parent_id, pmail,
+        &st, &info.title, back, &author, &mail, &text, status, parent_id, pmail,
     )
     .await;
     if st.plugins.has_hook("action.comment.created") || st.plugins.has_hook("action.comment.approved") {
@@ -1130,7 +1219,7 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
             "text": text,
             "status": status,
             "created_at": now(),
-            "post_title": content.title,
+            "post_title": &info.title,
             "post_url": back,
         })
         .to_string();
@@ -1150,7 +1239,6 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         st.plugins.run_action("action.comment.status_changed", &st.db, &ev.to_string()).await;
     }
     if status == "approved" {
-        let _ = &mut content;
         redirect(&format!("{back}#comment-{new_id}"))
     } else {
         redirect(&format!("{back}?comment=waiting#respond"))

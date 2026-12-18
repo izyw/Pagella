@@ -258,7 +258,7 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
     for m in repo::meta_list(&st.db, "tag").await? {
         routes.push(Route::Tag { slug: m.slug, page: 1 });
     }
-    // 0.8.0：自定义内容类型归档、自定义分类法术语归档、作者归档
+    // 0.8.1：自定义内容类型归档、自定义分类法术语归档、作者归档
     let regs = crate::site_ext::regs();
     for t in &regs.content_types {
         routes.push(Route::TypeArchive { kind: t.name.clone(), page: 1 });

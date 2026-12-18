@@ -4,16 +4,76 @@ use std::future::Future;
 use std::sync::Arc;
 
 use axum::body::Bytes;
+use axum::http::{HeaderName, HeaderValue};
 use sha2::{Digest, Sha256};
 
+/// 栈上缓存键缓冲：热路径（缓存命中）构造键不再堆分配。
+/// 常见页面/搜索键 < 192 字节直接写入内联缓冲；超长键回退到 String（功能等价）。
+/// 键始终由合法 UTF-8 片段拼接，`as_str` 用安全 `from_utf8` 校验（项目禁非 FFI unsafe）。
+pub struct KeyBuf {
+    buf: [u8; 192],
+    len: usize,
+    heap: Option<String>,
+}
+
+impl KeyBuf {
+    pub fn new() -> Self {
+        KeyBuf { buf: [0u8; 192], len: 0, heap: None }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(s) => s.as_str(),
+            None => std::str::from_utf8(&self.buf[..self.len]).unwrap_or(""),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+        if let Some(s) = &mut self.heap {
+            s.clear();
+        }
+        self.heap = None;
+    }
+}
+
+impl Default for KeyBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Write for KeyBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if let Some(h) = &mut self.heap {
+            h.push_str(s);
+            return Ok(());
+        }
+        if self.len + s.len() <= self.buf.len() {
+            self.buf[self.len..self.len + s.len()].copy_from_slice(s.as_bytes());
+            self.len += s.len();
+            return Ok(());
+        }
+        let mut h = String::with_capacity(self.len + s.len() + 64);
+        h.push_str(std::str::from_utf8(&self.buf[..self.len]).unwrap_or(""));
+        h.push_str(s);
+        self.heap = Some(h);
+        Ok(())
+    }
+}
+
 /// 缓存单测可用的统一响应结构。
+/// 0.8.1：响应头在缓存条目创建时一次性解析为 `HeaderName/HeaderValue`（并预生成 Content-Type/ETag
+/// 的头值），命中路径每次应答只做引用计数克隆，不再逐请求解析/校验头部字符串。
 #[derive(Clone)]
 pub struct CachedResponse {
     pub status: u16,
     pub content_type: String,
+    pub content_type_hv: HeaderValue,
     pub etag: String,
-    /// 额外响应头（Cache-Control / CSP / Vary 等）。
-    pub headers: Vec<(String, String)>,
+    pub etag_hv: HeaderValue,
+    /// 额外响应头（Cache-Control / CSP 等）。
+    pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body_raw: Bytes,
     pub body_br: Bytes,
 }
@@ -26,6 +86,33 @@ impl CachedResponse {
         headers: Vec<(String, String)>,
         br_enabled: bool,
     ) -> Self {
+        let mut hs = Vec::with_capacity(headers.len());
+        for (k, v) in headers {
+            if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(&v)) {
+                hs.push((name, val));
+            }
+        }
+        Self::from_parsed(status, content_type, body, hs, br_enabled)
+    }
+
+    /// 使用已解析的响应头重建响应（filter.page 改写 HTML 时复用原头，不重新解析字符串）。
+    pub fn rebuild_body(
+        status: u16,
+        content_type: &str,
+        body: impl Into<Bytes>,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        br_enabled: bool,
+    ) -> Self {
+        Self::from_parsed(status, content_type, body, headers, br_enabled)
+    }
+
+    fn from_parsed(
+        status: u16,
+        content_type: &str,
+        body: impl Into<Bytes>,
+        headers: Vec<(HeaderName, HeaderValue)>,
+        br_enabled: bool,
+    ) -> Self {
         let body: Bytes = body.into();
         let etag = etag_of(&body);
         let body_br = if br_enabled && body.len() >= 256 {
@@ -33,10 +120,16 @@ impl CachedResponse {
         } else {
             Bytes::new()
         };
+        let content_type_hv = HeaderValue::from_str(content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("text/plain; charset=utf-8"));
+        let etag_hv = HeaderValue::from_str(&etag)
+            .unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
         CachedResponse {
             status,
             content_type: content_type.to_string(),
+            content_type_hv,
             etag,
+            etag_hv,
             headers,
             body_raw: body,
             body_br,
@@ -52,15 +145,17 @@ impl CachedResponse {
     }
 
     pub fn with_header(mut self, k: &str, v: &str) -> Self {
-        self.headers.push((k.to_string(), v.to_string()));
+        if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
+            self.headers.push((name, val));
+        }
         self
     }
 
     pub fn header(&self, k: &str) -> Option<&str> {
         self.headers
             .iter()
-            .find(|(hk, _)| hk.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.as_str())
+            .find(|(hk, _)| hk.as_str().eq_ignore_ascii_case(k))
+            .and_then(|(_, v)| v.to_str().ok())
     }
 }
 
@@ -192,7 +287,11 @@ where
 /// 旧实现只计 `body_raw + body_br + 64`，漏掉 key（含 epoch/主题/查询串）、响应头（CSP 等）与
 /// Vec/HashMap 桶开销；攻击者用大量不同查询串/路径时实际内存可明显超出 64MB 上限。
 pub fn cache_entry_weight(key: &str, v: &CachedResponse) -> u32 {
-    let header_bytes: usize = v.headers.iter().map(|(a, b)| a.len() + b.len() + 2).sum();
+    let header_bytes: usize = v
+        .headers
+        .iter()
+        .map(|(a, b)| a.as_str().len() + b.as_bytes().len() + 2)
+        .sum();
     let total = std::mem::size_of::<CachedResponse>()
         + key.len()
         + v.content_type.len()
@@ -218,6 +317,16 @@ impl PageCache {
             .time_to_live(SEARCH_CACHE_TTL)
             .build();
         PageCache { inner, search, max_bytes: mb }
+    }
+
+    /// 热路径快速命中检查：只做一次 moka 读取，不创建未命中初始化闭包。
+    /// 调用方命中时免去 Route/RenderCtx/AppState 的克隆；未命中再走 `get_or_try` 单飞。
+    pub async fn peek(&self, key: &str) -> Option<Arc<CachedResponse>> {
+        self.inner.get(key).await
+    }
+
+    pub async fn peek_search(&self, key: &str) -> Option<Arc<CachedResponse>> {
+        self.search.get(key).await
     }
 
     /// 页面缓存单飞：同 key 并发只执行一次 `init`。返回 (值, 来源: hit / miss / wait)。
@@ -346,7 +455,10 @@ mod tests {
             headers: {
                 let mut h = c.headers.clone();
                 for i in 0..10 {
-                    h.push((format!("x-test-{i}"), "v".repeat(100)));
+                    h.push((
+                        HeaderName::from_bytes(format!("x-test-{i}").as_bytes()).unwrap(),
+                        HeaderValue::from_str(&"v".repeat(100)).unwrap(),
+                    ));
                 }
                 h
             },
@@ -363,6 +475,21 @@ mod tests {
         assert_eq!(lgwin_for(128 * 1024), 18);
         assert_eq!(lgwin_for(512 * 1024), 20);
         assert_eq!(lgwin_for(4 * 1024 * 1024), 22);
+    }
+
+    #[test]
+    fn keybuf_inline_and_overflow() {
+        use std::fmt::Write;
+        let mut k = KeyBuf::new();
+        write!(k, "p:{}:{}:{}", 12, 1, "default").unwrap();
+        assert_eq!(k.as_str(), "p:12:1:default");
+        let mut big = KeyBuf::new();
+        let long = "x".repeat(300);
+        write!(big, "s:{long}").unwrap();
+        assert_eq!(big.as_str().len(), 302);
+        assert!(big.as_str().ends_with(&long));
+        big.clear();
+        assert_eq!(big.as_str(), "");
     }
 
     #[test]

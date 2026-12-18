@@ -18,8 +18,9 @@ pub mod site_ext;
 pub mod static_pages;
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::any;
+use axum::serve::ListenerExt;
 use axum::Router;
 
 use pagella_core::config::Config;
@@ -39,29 +41,69 @@ use pagella_core::util::now;
 use pagella_plugin::PluginEngine;
 use pagella_theme::ThemeEngine;
 
+use serde_json::{json, Value};
+
 use crate::cache::PageCache;
-use crate::http_util::{CacheStatus, security_headers, SID_COOKIE};
+use crate::http_util::{CacheStatus, SecHeadersDone, security_headers, SID_COOKIE};
+
+/// 某个小工具区域的配置（从 options 的 `widgets.<area>` / `widget_html.<area>` 解析）。
+#[derive(Clone, Default)]
+pub struct WidgetAreaCfg {
+    pub widgets: Vec<String>,
+    pub custom_html: String,
+}
 
 /// 站点配置项内存快照（options 表）。写路径变更后必须调用 `refresh_site`。
-/// `map` 是唯一真源；`epoch / theme / tz_name` 是加载时预解析的热字段（只读），
-/// 免去每请求 HashMap 查找、String 克隆与整数解析。
+/// `map` 是唯一真源；`epoch / theme / tz_name` 与 0.8.1 起预解析的 SEO/菜单/小工具配置
+/// 都是加载时的只读热字段，免去每请求 HashMap 查找、字符串解析与 JSON 构造。
 #[derive(Clone)]
 pub struct SiteOptions {
     pub map: HashMap<String, String>,
     epoch: i64,
     theme: Arc<str>,
     tz_name: Arc<str>,
+    tz: chrono_tz::Tz,
+    permalink_pattern: Arc<str>,
+    site_url_trim: Arc<str>,
+    site_name: Arc<str>,
+    site_desc: Arc<str>,
+    locale: Arc<str>,
+    site_json: Arc<Value>,
+    menus: Arc<HashMap<String, Vec<Value>>>,
+    widget_areas: Arc<HashMap<String, WidgetAreaCfg>>,
+    maintenance_mode: bool,
 }
 
 impl Default for SiteOptions {
     fn default() -> Self {
-        SiteOptions {
-            map: HashMap::new(),
-            epoch: 1,
-            theme: Arc::from("default"),
-            tz_name: Arc::from("Asia/Shanghai"),
-        }
+        SiteOptions::from_map(HashMap::new())
     }
+}
+
+fn initial_of_str(s: &str, fallback: &str) -> String {
+    match s.trim().chars().next() {
+        Some(ch) => ch.to_uppercase().collect(),
+        None => fallback.to_string(),
+    }
+}
+
+fn parse_menu_lines(raw: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    for line in raw.lines().take(30) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (label, url) = match line.split_once('|') {
+            Some((l, u)) => (l.trim(), u.trim()),
+            None => (line, "/"),
+        };
+        if label.is_empty() || !url.starts_with('/') && !url.starts_with("http://") && !url.starts_with("https://") {
+            continue;
+        }
+        out.push(json!({"label": label, "title": label, "url": url}));
+    }
+    out
 }
 
 impl SiteOptions {
@@ -86,7 +128,143 @@ impl SiteOptions {
                 .map(String::as_str)
                 .unwrap_or("Asia/Shanghai"),
         );
-        SiteOptions { map, epoch, theme, tz_name }
+        let tz = pagella_core::util::tz_parse(&tz_name).unwrap_or(chrono_tz::UTC);
+        let opt_or = |k: &str, def: &str| -> String {
+            map.get(k)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| def.to_string())
+        };
+        let permalink_pattern: Arc<str> = Arc::from(opt_or("permalink_pattern", "/{slug}/"));
+        let site_url_trim: Arc<str> = Arc::from(opt_or("site_url", "").trim_end_matches('/'));
+        let site_name: Arc<str> = Arc::from(opt_or("site_name", "Pagella"));
+        let site_desc: Arc<str> = Arc::from(opt_or("site_description", ""));
+        let locale: Arc<str> = Arc::from(opt_or("locale", "zh-CN"));
+        let site_keywords: Arc<str> = Arc::from(opt_or("site_keywords", ""));
+        let rss_items = map
+            .get("rss_items")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(20);
+        let site_json = Arc::new(json!({
+            "name": site_name.as_ref(),
+            "title": site_name.as_ref(),
+            "initial": initial_of_str(&site_name, "纸"),
+            "description": site_desc.as_ref(),
+            "tagline": site_desc.as_ref(),
+            "keywords": site_keywords.as_ref(),
+            "url": site_url_trim.as_ref(),
+            "home_url": format!("{}/", site_url_trim.as_ref()),
+            "locale": locale.as_ref(),
+            "language": locale.as_ref(),
+            "charset": "UTF-8",
+            "theme": theme.as_ref(),
+            "rss_items": rss_items,
+        }));
+
+        // 菜单：纯 options 派生，按选项版本预解析；主菜单为空时回退主题设置 nav_links。
+        let mut menus: HashMap<String, Vec<Value>> = HashMap::new();
+        for (k, v) in &map {
+            if let Some(name) = k.strip_prefix("menu.") {
+                if !name.is_empty() {
+                    menus.insert(name.to_string(), parse_menu_lines(v));
+                }
+            }
+        }
+        if menus.get("main").map(|v| v.is_empty()).unwrap_or(true) {
+            let raw = map
+                .get("theme.default.nav_links")
+                .filter(|v| !v.is_empty())
+                .map(String::as_str)
+                .unwrap_or("首页 | /");
+            menus.insert("main".to_string(), parse_menu_lines(raw));
+        }
+
+        // 小工具区域配置：纯 options 派生。
+        let mut widget_areas: HashMap<String, WidgetAreaCfg> = HashMap::new();
+        for (k, v) in &map {
+            if let Some(area) = k.strip_prefix("widgets.") {
+                if area.is_empty() {
+                    continue;
+                }
+                let list: Vec<String> = v
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    widget_areas.entry(area.to_string()).or_default().widgets = list;
+                }
+            } else if let Some(area) = k.strip_prefix("widget_html.") {
+                if !area.is_empty() && !v.trim().is_empty() {
+                    widget_areas.entry(area.to_string()).or_default().custom_html = v.clone();
+                }
+            }
+        }
+
+        let maintenance_mode = matches!(
+            map.get("maintenance_mode").map(|s| s.trim()),
+            Some("1") | Some("true") | Some("TRUE") | Some("True")
+        );
+
+        SiteOptions {
+            map,
+            epoch,
+            theme,
+            tz_name,
+            tz,
+            permalink_pattern,
+            site_url_trim,
+            site_name,
+            site_desc,
+            locale,
+            site_json,
+            menus: Arc::new(menus),
+            widget_areas: Arc::new(widget_areas),
+            maintenance_mode,
+        }
+    }
+
+    /// 维护模式开关（预解析，热路径免每请求 HashMap 查找）。
+    pub fn maintenance_mode(&self) -> bool {
+        self.maintenance_mode
+    }
+
+    pub fn tz(&self) -> chrono_tz::Tz {
+        self.tz
+    }
+
+    pub fn permalink_pattern(&self) -> &str {
+        &self.permalink_pattern
+    }
+
+    pub fn site_url_trimmed(&self) -> &str {
+        &self.site_url_trim
+    }
+
+    pub fn site_name(&self) -> &str {
+        &self.site_name
+    }
+
+    pub fn site_desc(&self) -> &str {
+        &self.site_desc
+    }
+
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
+
+    pub fn site_json(&self) -> &Value {
+        &self.site_json
+    }
+
+    /// 预解析的菜单项（按名字取；未知菜单为空）。
+    pub fn menu_items(&self, name: &str) -> Vec<Value> {
+        self.menus.get(name).cloned().unwrap_or_default()
+    }
+
+    /// 该区域在 options 中的小工具配置；无配置返回 None。
+    pub fn widget_area_cfg(&self, area: &str) -> Option<&WidgetAreaCfg> {
+        self.widget_areas.get(area)
     }
 
     pub fn get(&self, k: &str) -> String {
@@ -124,8 +302,18 @@ impl SiteOptions {
         self.theme.clone()
     }
 
+    /// 主题 slug 借用（缓存键拼装等热路径免引用计数增减）。
+    pub fn theme_str(&self) -> &str {
+        &self.theme
+    }
+
     pub fn tz_name(&self) -> Arc<str> {
         self.tz_name.clone()
+    }
+
+    /// 站点时区名（借用，热路径比较/格式化不再增加引用计数）。
+    pub fn tz_name_str(&self) -> &str {
+        &self.tz_name
     }
 }
 
@@ -210,6 +398,16 @@ pub struct MemState {
     pub pending_2fa: HashMap<i64, String>,
 }
 
+/// 评论提交所需的最小文章信息（不随评论变动，按内容 epoch 失效）：
+/// 标题、跳转地址、是否已发布/允许评论，以及提交后需要局部重建的静态页路径。
+pub struct CommentPostInfo {
+    pub title: String,
+    pub back: String,
+    pub published: bool,
+    pub allow_comment: bool,
+    pub static_paths: Vec<String>,
+}
+
 /// 评论写入队列任务：请求侧投递 `CommentInput` + 一次性回执通道，由 `comment_writer_loop` 组提交落库。
 pub struct CommentJob {
     pub input: repo::CommentInput,
@@ -274,6 +472,16 @@ fn migrate_legacy_usr(legacy: &std::path::Path, dest: &std::path::Path) {
     let _ = std::fs::remove_dir(legacy);
 }
 
+// 线程本地热快照：站点选项（按选项 epoch 校验）与访问路径索引（按内容 epoch 校验）。
+// 稳态下命中路径只做一次原子读 + 线程本地借用，避免每请求全局 RwLock 读写与 Arc 引用计数操作
+// （高并发 16 核下这些共享缓存行会跨核来回失效，是缓存命中路径的主要隐性成本）。
+thread_local! {
+    static TLS_SITE: std::cell::RefCell<Option<(u64, Arc<SiteOptions>)>> =
+        std::cell::RefCell::new(None);
+    static TLS_PATH_INDEX: std::cell::RefCell<Option<(i64, Arc<HashMap<String, i64>>)>> =
+        std::cell::RefCell::new(None);
+}
+
 pub struct AppState {
     /// 评论写入队列（组提交：并发提交时由 `comment_writer_loop` 合并为一个事务落库）。
     pub comment_tx: tokio::sync::mpsc::Sender<CommentJob>,
@@ -295,13 +503,26 @@ pub struct AppState {
     pub backups_dir: PathBuf,
     /// 站点选项快照：`Arc` 共享，`site_opts()` 只做原子引用计数自增，不再每请求深拷贝 HashMap。
     pub site: RwLock<Arc<SiteOptions>>,
+    /// 站点选项 epoch 的原子镜像（`refresh_site` 写入新快照后同步更新）：
+    /// 线程本地路径索引用原子读校验版本，热路径不再进入全局 RwLock。
+    pub site_epoch_fast: AtomicI64,
+    /// 站点选项快照的刷新代数：每次 `refresh_site` 都递增（即使 epoch 未变，如恢复备份），
+    /// 线程本地站点快照以它校验，保证与 `site_opts()` 语义一致（不会读到旧配置）。
+    pub site_gen: AtomicU64,
     /// 启动时确定的 schema 版本（迁移后不再变化，`/healthz` 直接读快照，省一次 `PRAGMA user_version`）。
     pub schema_version: u32,
     /// 公开页按天派生的 (day, nonce, csrf_token) 缓存：同一天内所有匿名请求复用，
     /// 避免每请求两次 HMAC-SHA256 + hex 分配；`Arc<str>` 使每请求只做引用计数克隆。
     pub day_tokens: RwLock<(i64, Arc<str>, Arc<str>)>,
-    /// 侧栏小工具数据快照：(content_epoch, 构建时间, widgets JSON)。
-    pub widgets_cache: RwLock<Option<(i64, i64, serde_json::Value)>>,
+    /// 侧栏小工具数据快照：(content_epoch, 构建时间, widgets JSON)；Value 以 Arc 共享，渲染时不再深拷贝。
+    pub widgets_cache: RwLock<Option<(i64, i64, Arc<Value>)>>,
+    /// 小工具区域渲染结果缓存（按 epoch 版本；内置小工具 + 自定义 HTML，不含插件区域输出）。
+    pub widget_html: RwLock<(i64, HashMap<String, Arc<str>>)>,
+    /// 内容页数据包缓存（按 epoch；key = 内容 id，包内含 modified_at 校验）：
+    /// 分类/标签、自定义字段、上一篇/下一篇、SEO/JSON-LD 等稳定数据，每次重渲染免重复查询与计算。
+    pub content_bundles: RwLock<(i64, HashMap<i64, Arc<render_public::ContentBundle>>)>,
+    /// 评论提交用的文章信息缓存（按 epoch；id → 标题/跳转地址/是否可评论）：评论提交不查内容与分类表。
+    pub comment_posts: RwLock<(i64, HashMap<i64, Arc<CommentPostInfo>>)>,
     /// 文章目录（TOC）缓存：`(content_id, modified_at)` → 解析结果；内容不变时免去每次渲染扫描整篇 HTML。
     pub toc_cache: RwLock<HashMap<(i64, i64), Arc<Vec<serde_json::Value>>>>,
     /// 文章浏览计数内存缓冲：内容 id → 尚未落盘的增量（由维护任务周期批量写库，渲染路径不再拿写锁）。
@@ -358,6 +579,7 @@ impl AppState {
         tracing::info!("数据库就绪：{}（schema {}）", db_path.display(), schema);
         repo::opt_ensure_defaults(&db).await?;
         let site = SiteOptions::load(&db).await?;
+        let site_epoch_init = site.epoch();
         let public_base = if !site.get("site_url").trim().is_empty() {
             site.get("site_url").trim().to_string()
         } else {
@@ -398,10 +620,15 @@ impl AppState {
             themes_dir,
             plugins_dir,
             backups_dir,
+            site_epoch_fast: AtomicI64::new(site_epoch_init),
+            site_gen: AtomicU64::new(0),
             site: RwLock::new(Arc::new(site)),
             schema_version: schema,
             day_tokens: RwLock::new((0, Arc::from(""), Arc::from(""))),
             widgets_cache: RwLock::new(None),
+            widget_html: RwLock::new((0, HashMap::new())),
+            content_bundles: RwLock::new((0, HashMap::new())),
+            comment_posts: RwLock::new((0, HashMap::new())),
             toc_cache: RwLock::new(HashMap::new()),
             views_pending: Mutex::new(HashMap::new()),
             permalink_index: RwLock::new(None),
@@ -422,6 +649,35 @@ impl AppState {
 
     pub fn site_opts(&self) -> Arc<SiteOptions> {
         self.site.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 借用当前线程缓存的站点选项快照：选项 epoch 未变时零锁、零引用计数操作；
+    /// 选项刷新后各线程按需重新加载一次。闭包内只能读取字段（不得再次刷新站点选项）。
+    pub fn with_site<R>(&self, f: impl FnOnce(&SiteOptions) -> R) -> R {
+        let g = self.site_gen.load(Ordering::Acquire);
+        let fresh = TLS_SITE.with(|c| matches!(c.borrow().as_ref(), Some((tg, _)) if *tg == g));
+        if !fresh {
+            // 先读代数再读快照：即使期间发生刷新，旧代数标签也只会让下次重建，不会把新代数贴到旧快照上。
+            let arc = self
+                .site
+                .read()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone();
+            TLS_SITE.with(|c| {
+                *c.borrow_mut() = Some((g, arc));
+            });
+        }
+        TLS_SITE.with(|c| {
+            let b = c.borrow();
+            match b.as_ref() {
+                Some((_, s)) => f(s),
+                None => {
+                    // 上面已写入快照；此处仅为不依赖 unwrap/expect 的安全兜底。
+                    let arc = self.site.read().unwrap_or_else(|err| err.into_inner());
+                    f(&arc)
+                }
+            }
+        })
     }
 
     /// 公开页按天派生的 nonce 与 CSRF 令牌（同一天内缓存于内存，每请求零 HMAC 计算，
@@ -488,11 +744,15 @@ impl AppState {
 
     /// 有效访问路径 → 内容 id 索引（自定义链接、日期式、`.html` 后缀统一在此解析）。
     pub async fn path_index(&self) -> Arc<HashMap<String, i64>> {
-        let site = self.site_opts();
-        let epoch = site.epoch();
+        self.path_index_versioned().await.1
+    }
+
+    /// 带 epoch 的路径索引：供线程本地缓存与调用方按 epoch 校验。
+    pub async fn path_index_versioned(&self) -> (i64, Arc<HashMap<String, i64>>) {
+        let epoch = self.with_site(|site| site.epoch());
         if let Some((e, idx)) = self.permalink_index.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if *e == epoch {
-                return idx.clone();
+                return (*e, idx.clone());
             }
         }
         let built = Arc::new(render_public::build_path_index(self).await);
@@ -506,7 +766,29 @@ impl AppState {
                 *g = Some((epoch, built.clone()));
             }
         }
-        built
+        (epoch, built)
+    }
+
+    /// 路径 → 内容 id 查询（公开页路由热路径）：稳态直接查线程本地索引快照，
+    /// 零全局锁、零 Arc 克隆；epoch 变化后首个请求重建/刷新本线程快照。
+    pub async fn lookup_path(&self, path: &str) -> Option<i64> {
+        let e = self.site_epoch_fast.load(Ordering::Acquire);
+        let hit = TLS_PATH_INDEX.with(|c| {
+            let b = c.borrow();
+            match b.as_ref() {
+                Some((te, idx)) if *te == e => Some(idx.get(path).copied()),
+                _ => None,
+            }
+        });
+        if let Some(v) = hit {
+            return v;
+        }
+        let (e2, idx) = self.path_index_versioned().await;
+        let out = idx.get(path).copied();
+        TLS_PATH_INDEX.with(|c| {
+            *c.borrow_mut() = Some((e2, idx));
+        });
+        out
     }
 
     /// 重新读取 options；仅当主题或其覆盖项变化时才重建主题运行时。
@@ -521,7 +803,11 @@ impl AppState {
         let new_slug = s.theme();
         let need_theme = old_slug != new_slug
             || collect_theme_overrides(&old, &old_slug) != collect_theme_overrides(&s, &new_slug);
+        let new_epoch = s.epoch();
         *self.site.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(s.clone());
+        // 先写快照再发布 epoch/代数（Release）：读到新版本的线程必然看到新快照。
+        self.site_epoch_fast.store(new_epoch, Ordering::Release);
+        self.site_gen.fetch_add(1, Ordering::AcqRel);
         if need_theme {
             let _ = self.reload_theme();
         }
@@ -689,6 +975,10 @@ impl AppState {
     /// 入队后台静态重建任务：`full` 为全量，否则增量路径集合；`delay` 为防抖窗口。
     /// 只入队不等待，同一时刻最多一个 worker（独立线程），触发方不会阻塞在渲染/压缩上。
     fn enqueue_rebuild(self: &Arc<Self>, full: bool, paths: Vec<String>, delay: Duration) {
+        // 未启用静态落盘时，写入路径无需入队/起线程（原实现仍会每批评论唤醒静态线程再空转）。
+        if !self.cfg.cache.static_pages {
+            return;
+        }
         let need_spawn = {
             let mut q = self.rebuild_q.lock().unwrap_or_else(|e| e.into_inner());
             let due = Instant::now() + delay;
@@ -727,11 +1017,23 @@ impl AppState {
 
     /// 局部重建指定规范路径（评论变动等只影响少数页面的写路径用；攒 5 秒合并处理）。
     pub fn schedule_static_paths(self: &Arc<Self>, paths: impl IntoIterator<Item = String>) {
+        if !self.cfg.cache.static_pages {
+            return;
+        }
         let paths: Vec<String> = paths.into_iter().filter(|p| !p.is_empty()).collect();
         if paths.is_empty() {
             return;
         }
         self.enqueue_rebuild(false, paths, static_pages::PATH_REBUILD_DEBOUNCE);
+    }
+
+    /// 限频接口的前缀 + 键版本：在栈上拼键（常见键不分配堆内存），避免每请求 `format!`。
+    pub fn rate_limit_with(&self, prefix: &str, key: &str, max: usize, window_sec: i64) -> bool {
+        use std::fmt::Write as _;
+        let mut kb = crate::cache::KeyBuf::new();
+        let _ = kb.write_str(prefix);
+        let _ = kb.write_str(key);
+        self.rate_limit(kb.as_str(), max, window_sec)
     }
 
     /// 固定窗口限频：window_sec 内最多 max 次。返回 true 表示放行。
@@ -807,40 +1109,171 @@ pub fn session_id_hash(sid: &str) -> String {
 }
 
 /// 读取请求的客户端 IP（仅用于生成 ip_prefix；信任代理时取 X-Forwarded-For 第一段）。
+/// 0.8.1：全程借用请求头字符串，仅在最后生成一次前缀（搜索/评论热路径每请求少 2 次字符串分配）。
 pub fn client_ip_prefix(st: &AppState, headers: &axum::http::HeaderMap) -> String {
-    let raw = if st.cfg.server.trust_proxy {
-        headers
+    let mut raw: &str = "";
+    if st.cfg.server.trust_proxy {
+        if let Some(s) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').next())
-            .map(|s| s.trim().to_string())
-            .or_else(|| {
-                headers
-                    .get("x-real-ip")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.trim().to_string())
-            })
-    } else {
-        None
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            raw = s;
+        } else if let Some(s) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            raw = s;
+        }
     }
-    .unwrap_or_default();
     if raw.is_empty() {
         "0.0.0".to_string()
     } else {
-        pagella_core::util::ip_prefix(&raw)
+        pagella_core::util::ip_prefix(raw)
     }
+}
+
+/// 访问日志快速直写（JSON 模式）：热路径自己拼出与 tracing JSON 层一致的单行 JSON，
+/// 直接投递给异步日志线程，绕过 tracing 的事件分发与逐字段序列化（压测中访问日志约占服务端 30% CPU）。
+static ACCESS_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<Vec<u8>>> = std::sync::OnceLock::new();
+
+/// 由 CLI 日志初始化注入访问日志的异步写队列。
+pub fn set_access_sink(tx: std::sync::mpsc::SyncSender<Vec<u8>>) {
+    let _ = ACCESS_TX.set(tx);
+}
+
+pub fn access_sink_ready() -> bool {
+    ACCESS_TX.get().is_some()
+}
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// 公历日期换算（Howard Hinnant 算法）：unix 天数 → (年, 月, 日)。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn push_utc_timestamp(out: &mut String) {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = d.as_secs() as i64;
+    let micros = d.subsec_micros();
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, day) = civil_from_days(days);
+    let _ = write!(
+        out,
+        "{y:04}-{m:02}-{day:02}T{:02}:{:02}:{:02}.{micros:06}Z",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    );
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let b = c as u32;
+                out.push_str("\\u00");
+                out.push(HEX_LOWER[((b >> 4) & 0xf) as usize] as char);
+                out.push(HEX_LOWER[(b & 0xf) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// 输出一行访问日志（与 tracing JSON 订阅器字段一致）。
+fn emit_access_json(req_id: &str, method: &str, path: &str, status: u16, dur_ms: u64, cache: &str) {
+    let Some(tx) = ACCESS_TX.get() else {
+        return;
+    };
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"timestamp\":\"");
+    push_utc_timestamp(&mut out);
+    out.push_str("\",\"level\":\"INFO\",\"fields\":{\"message\":\"http\",\"req_id\":\"");
+    out.push_str(req_id);
+    out.push_str("\",\"method\":");
+    push_json_escaped(&mut out, method);
+    out.push_str(",\"path\":");
+    push_json_escaped(&mut out, path);
+    let _ = write!(
+        out,
+        ",\"status\":{status},\"dur_ms\":{dur_ms},\"cache\":\"{cache}\"}},\"target\":\"pagella::http\"}}\n"
+    );
+    let _ = tx.try_send(out.into_bytes());
+}
+
+/// 把 req_id（`{秒:x}{计数:08x}`，与原 `format!` 输出逐字节一致）写入栈上缓冲，
+/// 热路径不再为请求 ID 做一次 String 堆分配。
+fn write_req_id(out: &mut [u8; 32], secs: u64, n: u32) -> usize {
+    let mut tmp = [0u8; 16];
+    let mut len = 0usize;
+    let mut v = secs;
+    loop {
+        tmp[len] = HEX_LOWER[(v & 0xf) as usize];
+        len += 1;
+        v >>= 4;
+        if v == 0 {
+            break;
+        }
+    }
+    let mut pos = 0usize;
+    for i in (0..len).rev() {
+        if pos < out.len() {
+            out[pos] = tmp[i];
+            pos += 1;
+        }
+    }
+    for i in (0..8).rev() {
+        if pos < out.len() {
+            out[pos] = HEX_LOWER[((n >> (i * 4)) & 0xf) as usize];
+            pos += 1;
+        }
+    }
+    pos
 }
 
 /// 可观测性中间件：req_id → 日志/安全头。
 async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let start = Instant::now();
     let n = st.req_counter.fetch_add(1, Ordering::Relaxed);
-    let req_id = format!("{:x}{:08x}", now() as u64, n as u32);
+    let mut rid_buf = [0u8; 32];
+    let rid_len = write_req_id(&mut rid_buf, now() as u64, n as u32);
+    let req_id = match std::str::from_utf8(&rid_buf[..rid_len]) {
+        Ok(s) => s,
+        Err(_) => "",
+    };
     let log_access = st.cfg.log.access;
-    let (method, path) = if log_access {
-        (req.method().clone(), req.uri().path().to_string())
+    // 仅按需克隆轻量的 Method / Uri（Uri 内部为引用计数缓冲，避免每请求 String 分配）。
+    let logged = if log_access {
+        Some((req.method().clone(), req.uri().clone()))
     } else {
-        (axum::http::Method::GET, String::new())
+        None
     };
     let mut resp = next.run(req).await;
     let dur_ms = start.elapsed().as_millis() as u64;
@@ -851,41 +1284,55 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
         .map(|c| c.0)
         .unwrap_or("bypass");
 
-    let h = resp.headers_mut();
-    for &(k, v) in security_headers() {
-        if !h.contains_key(k) {
-            h.insert(header::HeaderName::from_static(k), HeaderValue::from_static(v));
+    // 缓存响应在 respond_cached 里已直接带齐安全头并打上标记（省 6 次 contains_key 哈希查找）。
+    if resp.extensions().get::<SecHeadersDone>().is_none() {
+        let h = resp.headers_mut();
+        for (k, v) in security_headers() {
+            if !h.contains_key(k) {
+                h.insert(k.clone(), v.clone());
+            }
+        }
+        if !h.contains_key("content-security-policy") {
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                crate::http_util::csp_base_header().clone(),
+            );
         }
     }
-    if !h.contains_key("content-security-policy") {
-        h.insert(
-            header::HeaderName::from_static("content-security-policy"),
-            crate::http_util::csp_base_header().clone(),
-        );
+    if let Ok(v) = HeaderValue::from_bytes(&rid_buf[..rid_len]) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-request-id"), v);
     }
-    if let Ok(v) = HeaderValue::from_str(&req_id) {
-        h.insert(header::HeaderName::from_static("x-request-id"), v);
-    }
-    if log_access {
-        tracing::info!(
-            target: "pagella::http",
-            req_id = %req_id,
-            method = %method,
-            path = %path,
-            status = status.as_u16(),
-            dur_ms,
-            cache = cache_status,
-            "http"
-        );
+    if let Some((method, uri)) = logged {
+        let status_u16 = status.as_u16();
+        if st.cfg.log.json
+            && access_sink_ready()
+            && tracing::enabled!(target: "pagella::http", tracing::Level::INFO)
+        {
+            emit_access_json(&req_id, method.as_str(), uri.path(), status_u16, dur_ms, cache_status);
+        } else {
+            tracing::info!(
+                target: "pagella::http",
+                req_id = %req_id,
+                method = %method,
+                path = %uri.path(),
+                status = status_u16,
+                dur_ms,
+                cache = cache_status,
+                "http"
+            );
+        }
     }
     resp
 }
 
 async fn root_dispatch(State(st): State<Arc<AppState>>, req: Request) -> Response {
-    let path = req.uri().path().to_string();
-    if path == "/admin" || path.starts_with("/admin/") {
+    let path = req.uri().path();
+    let is_admin = path == "/admin" || path.starts_with("/admin/");
+    let is_api = path == "/api" || path.starts_with("/api/");
+    if is_admin {
         admin::dispatch(st, req).await
-    } else if path == "/api" || path.starts_with("/api/") {
+    } else if is_api {
         api::dispatch(st, req).await
     } else {
         public::dispatch(st, req).await
@@ -906,6 +1353,10 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("监听 {bind} 失败"))?;
+    // 小响应（缓存命中页/304）禁用 Nagle 延迟确认，降低高并发往返延迟；axum 默认不设置。
+    let listener = listener.tap_io(|s| {
+        let _ = s.set_nodelay(true);
+    });
     tracing::info!(
         "Pagella {} 已启动：http://{}（static_pages={}）",
         pagella_core::version::APP_VERSION,

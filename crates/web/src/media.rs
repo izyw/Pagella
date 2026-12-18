@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use pagella_core::repo;
-use pagella_core::util::{fmt_local, now, sha256_hex, tz_parse};
+use pagella_core::util::{fmt_local, now, sha256_hex};
 
 use crate::AppState;
 
@@ -81,7 +81,7 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
         bail!("AVIF 暂不支持（当前构建未链接 libvips/ravif）");
     }
     let site = st.site_opts();
-    let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let tz = site.tz();
     let t = now();
     let yyyy = fmt_local(t, tz, "%Y");
     let mm = fmt_local(t, tz, "%m");

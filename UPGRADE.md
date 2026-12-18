@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.8.0 → 0.8.1：性能优化版（无数据库迁移 / 无配置变化）
+
+数据库 schema 仍为 6、主题接口 1、插件接口 1、目录结构与配置字段完全不变；`pagella --version` 为 `0.8.1`。属于普通 PATCH 升级，按上文「PATCH 升级」替换二进制或镜像并重启即可，建议升级前照例 `pagella backup`。
+
+- **无需迁移 / 无需改配置**：首启不会执行新迁移脚本；`config.toml` 旧配置原样可用。
+- **`server.workers` 现在真正生效**：默认 `0` 仍为自动（CPU 核数），行为与旧版一致；若此前显式写过 `workers > 0`，升级后将按该值创建 tokio 工作线程（旧版忽略了它）。
+- **性能与行为**：缓存、页面、API、插件钩子、评论提交与访问日志格式保持不变；评论表单解析、内容页数据包缓存、线程本地站点/路径快照与访问日志直写均为内部实现优化。恢复旧备份后选项快照会自动刷新。
+- **Docker**：换镜像 `izyw/pagella:0.8.1` 后重建容器即可。
+- **裸机**：替换 `/opt/pagella/bin/pagella` 后 `sudo systemctl restart pagella`。
+
 ## 0.7.6 → 0.8.0：扩展能力大版本（schema 6，自动迁移）
 
 数据库 schema 从 5 升到 6：首次启动（Docker）或 `pagella migrate`（裸机）时先把 `blog.db` 备份为 `blog.db.bak`，再执行 `migrations/0006_extension_model.sql`。升级后的库不能被 0.7.6 及更早二进制打开（schema 6 > 5 会拒绝启动），回滚请恢复升级前的 `blog.db.bak`。

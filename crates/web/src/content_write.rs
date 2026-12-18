@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use pagella_core::repo;
-use pagella_core::util::{now, slugify_ascii, tz_parse};
+use pagella_core::util::{now, slugify_ascii};
 use pagella_render::{excerpt_from_html, html_hash, render_markdown};
 use serde_json::json;
 
@@ -273,7 +273,7 @@ pub async fn content_write(
     let hh = html_hash(&text, &plugin_ids);
     let t = d.modified_at;
     let site = st.site_opts();
-    let tz_perm = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
+    let tz_perm = site.tz();
     let pattern_cur = site.get_or("permalink_pattern", "/{slug}/");
     // 分类与标签先落元数据：链接冲突校验要先知道本篇首个分类（按 sort_order, id 最小）的 slug。
     let mut meta_ids: Vec<i64> = Vec::new();

@@ -303,6 +303,7 @@ const LOG_QUEUE_CAP: usize = 16384;
 fn init_tracing(cfg: &Config) {
     let level = std::env::var("RUST_LOG").unwrap_or_else(|_| cfg.log.level.clone());
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(LOG_QUEUE_CAP);
+    pagella_web::set_access_sink(tx.clone());
     let _ = std::thread::Builder::new().name("pagella-log".into()).spawn(move || {
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         while let Ok(first) = rx.recv() {
@@ -1157,10 +1158,28 @@ async fn cmd_import(cfg: &Config, args: ImportArgs) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let cfg_path = resolve_config(&cli.config);
+    // `server.workers`（0=自动=CPU 核数）真正生效：按配置构建多线程运行时，而不是恒用默认核数。
+    let workers = if let Cmd::Serve { .. } = &cli.cmd {
+        Config::load_lenient(&cfg_path).map(|c| c.server.workers).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("pagella-worker");
+    if workers > 0 {
+        builder.worker_threads(workers);
+    }
+    let rt = match builder.build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("错误：创建异步运行时失败：{e}");
+            std::process::exit(1);
+        }
+    };
+    rt.block_on(async move {
     let result: Result<()> = async {
         match cli.cmd {
             Cmd::Install(args) => cmd_install(args, &cfg_path).await,
@@ -1219,4 +1238,5 @@ async fn main() {
         eprintln!("错误：{e:#}");
         std::process::exit(1);
     }
+    });
 }

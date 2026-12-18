@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 裸机在线一键安装脚本（版本 0.8.0；不使用 Docker）
+# Pagella 裸机在线一键安装脚本（版本 0.8.1；不使用 Docker）
 #
 # 用法（一条命令，运行后在终端逐项询问域名、邮箱、管理员账号密码等）：
 #   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
@@ -15,7 +15,7 @@
 #     --admin-user / --admin-pass / --timezone / --http-only / --acme-staging / --reconfigure，见 -h）。
 #
 # 环境变量（可选）：
-#   PAGELLA_VERSION=0.8.0          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
+#   PAGELLA_VERSION=0.8.1          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
 #   PAGELLA_DRY_RUN=1              只下载、校验、解压并打印结果，不执行安装
 #   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>）
 #   PAGELLA_SHA256=<hex>           直接指定发布包的 SHA256（优先于 SHA256SUMS，测试用）
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO="izyw/pagella"
-DEFAULT_VERSION="0.8.0"
+DEFAULT_VERSION="0.8.1"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
 

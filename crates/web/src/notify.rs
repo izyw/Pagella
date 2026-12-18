@@ -1,4 +1,4 @@
-//! 0.8.0 邮件通知：配置了 `[mail] smtp_host` 时经系统 curl SMTP 发送
+//! 0.8.1 邮件通知：配置了 `[mail] smtp_host` 时经系统 curl SMTP 发送
 //! （评论通知管理员 / 回复通知被回复者；失败只记日志，不影响请求结果）。
 
 use std::sync::Arc;
