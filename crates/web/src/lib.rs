@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod api;
+pub mod builtin;
 pub mod cache;
 pub mod content_write;
 pub mod http_util;
@@ -247,6 +248,30 @@ async fn comment_writer_loop(db: Db, mut rx: tokio::sync::mpsc::Receiver<Comment
     }
 }
 
+/// 把旧布局（`<数据目录>/themes|plugins/<slug>`）里的自定义主题/插件迁入 `usr/`。
+/// 目标已存在同名目录时保留目标、不覆盖；迁完移除空的旧目录。
+fn migrate_legacy_usr(legacy: &std::path::Path, dest: &std::path::Path) {
+    if !legacy.is_dir() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(legacy) else { return };
+    for ent in rd.flatten() {
+        let src = ent.path();
+        let Some(name) = src.file_name() else { continue };
+        if !src.is_dir() {
+            continue;
+        }
+        let to = dest.join(name);
+        if to.exists() {
+            continue;
+        }
+        if std::fs::rename(&src, &to).is_err() {
+            tracing::warn!("迁移旧目录失败（保留原位）：{}", src.display());
+        }
+    }
+    let _ = std::fs::remove_dir(legacy);
+}
+
 pub struct AppState {
     /// 评论写入队列（组提交：并发提交时由 `comment_writer_loop` 合并为一个事务落库）。
     pub comment_tx: tokio::sync::mpsc::Sender<CommentJob>,
@@ -255,12 +280,16 @@ pub struct AppState {
     pub cache: PageCache,
     pub themes: ThemeEngine,
     pub plugins: PluginEngine,
-    pub share_dir: PathBuf,
+    /// 安装根 `/opt/pagella`（数据目录 `var` 的上一级）。
+    pub root_dir: PathBuf,
+    /// 资源目录：`<root>/usr` —— 默认主题与用户主题同在 `themes/`，内置插件与用户插件同在 `plugins/`。
+    pub usr_dir: PathBuf,
+    /// 数据目录：`<root>/var`（数据库、static、media、cache、backups 均在其下）。
     pub data_dir: PathBuf,
     pub static_dir: PathBuf,
     pub media_dir: PathBuf,
-    pub themes_user_dir: PathBuf,
-    pub plugins_user_dir: PathBuf,
+    pub themes_dir: PathBuf,
+    pub plugins_dir: PathBuf,
     pub backups_dir: PathBuf,
     /// 站点选项快照：`Arc` 共享，`site_opts()` 只做原子引用计数自增，不再每请求深拷贝 HashMap。
     pub site: RwLock<Arc<SiteOptions>>,
@@ -292,31 +321,36 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 启动装配：建目录、连库迁移、加载选项/主题/插件/缓存。
-    pub async fn bootstrap(cfg: Config, share_dir: PathBuf) -> Result<Arc<AppState>> {
+    /// 启动装配：建目录（释放内嵌默认主题/内置插件）、连库迁移、加载选项/主题/插件/缓存。
+    pub async fn bootstrap(cfg: Config) -> Result<Arc<AppState>> {
         let db_path = PathBuf::from(&cfg.database.path);
-        let data_dir = db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let data_dir = cfg.data_dir();
+        let root_dir = cfg.root_dir();
         let static_dir = PathBuf::from(&cfg.cache.static_dir);
         let media_dir = PathBuf::from(&cfg.media.dir);
-        let themes_user_dir = data_dir.join("themes");
-        let plugins_user_dir = data_dir.join("plugins");
+        let usr_dir = cfg.usr_dir();
+        let themes_dir = usr_dir.join("themes");
+        let plugins_dir = usr_dir.join("plugins");
         let backups_dir = data_dir.join("backups");
         for d in [
             &data_dir,
             &static_dir,
             &media_dir,
-            &themes_user_dir,
-            &plugins_user_dir,
+            &usr_dir,
+            &themes_dir,
+            &plugins_dir,
             &backups_dir,
             &backups_dir.join("theme"),
             &data_dir.join("cache").join("plugin-logs"),
         ] {
             std::fs::create_dir_all(d).with_context(|| format!("创建目录失败: {}", d.display()))?;
         }
+        // 0.7.3 及更早版本把用户主题/插件放在数据目录下（var/themes、var/plugins）；
+        // 0.7.4 起因内置与用户同处 `usr/`，旧目录里的自定义主题/插件搬进 usr/（同 id 保留 usr 现有版本）。
+        migrate_legacy_usr(&data_dir.join("themes"), &themes_dir);
+        migrate_legacy_usr(&data_dir.join("plugins"), &plugins_dir);
+        // 释放内嵌的默认主题 default 与内置插件（用户改过的文件不覆盖）
+        builtin::ensure_builtin_usr(&usr_dir)?;
         let db = Db::connect(std::path::Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
         let schema = db.migrate().await?;
         tracing::info!("数据库就绪：{}（schema {}）", db_path.display(), schema);
@@ -331,8 +365,7 @@ impl AppState {
         let active_theme = site.theme();
         let theme_overrides = collect_theme_overrides(&site, &active_theme);
         let themes = ThemeEngine::load(
-            share_dir.join("themes"),
-            themes_user_dir.clone(),
+            themes_dir.clone(),
             backups_dir.join("theme"),
             &active_theme,
             &public_base,
@@ -340,7 +373,7 @@ impl AppState {
             &theme_overrides,
         )
         .with_context(|| format!("加载主题失败（激活主题 {active_theme}）"))?;
-        let plugins = PluginEngine::new(share_dir.join("plugins"), plugins_user_dir.clone(), data_dir.clone());
+        let plugins = PluginEngine::new(plugins_dir.clone(), data_dir.clone());
         let enabled = plugins.reload(&db).await?;
         tracing::info!("插件：已启用且可执行 {enabled} 个");
         let cache = PageCache::new(cfg.cache.cache_max_bytes);
@@ -354,12 +387,13 @@ impl AppState {
             cache,
             themes,
             plugins,
-            share_dir,
+            root_dir,
+            usr_dir,
             data_dir,
             static_dir,
             media_dir,
-            themes_user_dir,
-            plugins_user_dir,
+            themes_dir,
+            plugins_dir,
             backups_dir,
             site: RwLock::new(Arc::new(site)),
             schema_version: schema,

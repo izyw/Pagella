@@ -505,17 +505,29 @@ struct PluginSet {
 }
 
 pub struct PluginEngine {
-    builtin_dir: PathBuf,
-    user_dir: PathBuf,
+    /// 安装根的 `usr/plugins`：内置原生插件与用户安装的进程插件同处一个目录。
+    plugins_dir: PathBuf,
     data_dir: PathBuf,
     state: RwLock<Arc<PluginSet>>,
 }
 
+/// 钩子→所需 capability；无特殊要求返回 None。
+pub fn hook_required_cap(hook: &str) -> Option<&'static str> {
+    match hook {
+        sdk::HOOK_ACTION_CRON_DAILY | sdk::HOOK_ACTION_CRON_HOURLY => Some("cron"),
+        sdk::HOOK_ADMIN_PAGE
+        | sdk::HOOK_FILTER_ADMIN_HEAD
+        | sdk::HOOK_FILTER_ADMIN_FOOTER
+        | sdk::HOOK_FILTER_ADMIN_MENU
+        | sdk::HOOK_FILTER_ADMIN_POST_FORM => Some("admin_page"),
+        _ => None,
+    }
+}
+
 impl PluginEngine {
-    pub fn new(builtin_dir: PathBuf, user_dir: PathBuf, data_dir: PathBuf) -> Self {
+    pub fn new(plugins_dir: PathBuf, data_dir: PathBuf) -> Self {
         PluginEngine {
-            builtin_dir,
-            user_dir,
+            plugins_dir,
             data_dir,
             state: RwLock::new(Arc::new(PluginSet { entries: Vec::new(), hooks: HashSet::new() })),
         }
@@ -526,9 +538,10 @@ impl PluginEngine {
         let opts = repo::opt_all(db).await.unwrap_or_default();
         let mut entries: Vec<Arc<PluginEntry>> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for (root, builtin) in [(&self.builtin_dir, true), (&self.user_dir, false)] {
-            let Ok(rd) = fs::read_dir(root) else { continue };
-            let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        {
+            let mut subdirs: Vec<PathBuf> = fs::read_dir(&self.plugins_dir)
+                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
+                .unwrap_or_default();
             subdirs.sort();
             for dir in subdirs {
                 let mpath = dir.join("plugin.toml");
@@ -543,6 +556,9 @@ impl PluginEngine {
                 if !seen.insert(manifest.id.clone()) {
                     continue;
                 }
+                // 内置插件按 id 判定（原生实现随二进制提供，清单由内嵌 usr 释放到 usr/plugins）
+                let native = builtin_handler(&manifest.id);
+                let builtin = native.is_some();
                 let enabled = opts
                     .get(&format!("plugin.{}.enabled", manifest.id))
                     .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -554,15 +570,8 @@ impl PluginEngine {
                     }
                 }
                 let caps: HashSet<String> = manifest.capabilities.iter().cloned().collect();
-                let (handler, runtime, reason) = if builtin {
-                    match builtin_handler(&manifest.id) {
-                        Some(h) => (Some(h), "native".to_string(), String::new()),
-                        None => (
-                            None,
-                            "native".to_string(),
-                            "内置目录中的插件没有对应原生实现".to_string(),
-                        ),
-                    }
+                let (handler, runtime, reason) = if let Some(h) = native {
+                    (Some(h), "native".to_string(), String::new())
                 } else {
                     match process::build_handler(&dir, &manifest) {
                         Ok(h) => (Some(h), "process".to_string(), String::new()),
@@ -627,16 +636,15 @@ impl PluginEngine {
             .collect()
     }
 
-    /// 已启用且可执行、并声明了 `assets` 权限的插件资源目录（内置：`share/plugins/<id>/assets`；
-    /// 用户插件：`<数据目录>/plugins/<id>/assets`）。未启用或未声明 `assets` 返回 None。
+    /// 已启用且可执行、并声明了 `assets` 权限的插件资源目录（`usr/plugins/<id>/assets`）。
+    /// 未启用或未声明 `assets` 返回 None。
     pub fn asset_dir(&self, id: &str) -> Option<PathBuf> {
         let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
         let e = set
             .entries
             .iter()
             .find(|e| e.manifest.id == id && e.enabled && e.handler.is_some() && e.caps.contains("assets"))?;
-        let base = if e.builtin { &self.builtin_dir } else { &self.user_dir };
-        Some(base.join(id).join("assets"))
+        Some(self.plugins_dir.join(&e.manifest.id).join("assets"))
     }
 
     /// 是否有已启用且可执行的插件挂载了指定钩子。热路径先问这一句，无插件时直接跳过
@@ -683,9 +691,9 @@ impl PluginEngine {
     /// 导入用户插件 zip（根目录或唯一子目录内含 plugin.toml），返回插件 id。
     /// 与内置插件或已安装插件同 id 时拒绝；解压走 `extract_zip_safe`（禁符号链接/路径穿越）。
     pub fn import_zip(&self, bytes: &[u8]) -> Result<String> {
-        fs::create_dir_all(&self.user_dir)?;
+        fs::create_dir_all(&self.plugins_dir)?;
         let staging = self
-            .user_dir
+            .plugins_dir
             .join(format!(".staging-{}", random_hex(6)));
         fs::create_dir_all(&staging)?;
         let res = (|| -> Result<String> {
@@ -706,16 +714,16 @@ impl PluginEngine {
             let text = fs::read_to_string(root.join("plugin.toml"))?;
             let manifest = PluginManifest::parse(&text)?;
             let id = manifest.id.clone();
-            if self.builtin_dir.join(&id).is_dir() {
+            if builtin_handler(&id).is_some() {
                 bail!("插件 id 与内置插件冲突: {id}");
             }
-            if self.user_dir.join(&id).is_dir() {
+            if self.plugins_dir.join(&id).is_dir() {
                 bail!("插件 {id} 已存在，请先删除或更换 id");
             }
             if !manifest.entry.trim().is_empty() && !root.join(manifest.entry.trim()).is_file() {
                 bail!("插件声明了 entry = \"{}\"，但 zip 内没有该文件", manifest.entry);
             }
-            let dest = self.user_dir.join(&id);
+            let dest = self.plugins_dir.join(&id);
             fs::rename(&root, &dest).with_context(|| format!("移动到 {} 失败", dest.display()))?;
             Ok(id)
         })();
@@ -728,10 +736,10 @@ impl PluginEngine {
         if !is_valid_id(id) {
             bail!("非法插件 id: {id}");
         }
-        if self.builtin_dir.join(id).is_dir() {
+        if builtin_handler(id).is_some() {
             bail!("内置插件不可删除: {id}");
         }
-        let dir = self.user_dir.join(id);
+        let dir = self.plugins_dir.join(id);
         if !dir.is_dir() {
             bail!("插件不存在: {id}");
         }
@@ -794,9 +802,11 @@ impl PluginEngine {
         if !e.manifest.hooks.iter().any(|h| h == hook) {
             return None;
         }
-        // 定时钩子需要同时声明 cron 权限（与 admin.page 需 admin_page 权限同一规则）
-        if hook == sdk::HOOK_ACTION_CRON_DAILY && !e.caps.contains("cron") {
-            return None;
+        // 钩子与权限对应关系：定时钩子需 cron；后台界面类钩子需 admin_page
+        if let Some(cap) = hook_required_cap(hook) {
+            if !e.caps.contains(cap) {
+                return None;
+            }
         }
         if now() < e.open_until.load(Ordering::Relaxed) {
             return None;

@@ -20,7 +20,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser, Debug)]
 #[command(name = "pagella", version, about = "Pagella —— 单机极致性能动态博客")]
 struct Cli {
-    /// 配置文件路径（默认取 PAGELLA_CONFIG，其次 /etc/pagella/config.toml，再退到 ./config.toml）
+    /// 配置文件路径（默认取 PAGELLA_CONFIG，其次 /opt/pagella/config/config.toml，再退到 ./config.toml）
     #[arg(long, global = true, env = "PAGELLA_CONFIG")]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -204,7 +204,7 @@ struct InstallArgs {
     admin_pass: Option<String>,
     #[arg(long)]
     timezone: Option<String>,
-    /// 数据目录（默认 /var/lib/pagella）；给出时据此推导 database/cache/media 路径
+    /// 数据目录（默认 /opt/pagella/var）；给出时据此推导 database/static/media 路径（资源目录取上一级的 usr/）
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// 非交互模式（缺参数直接报错而不是提示）
@@ -254,7 +254,7 @@ fn default_config_path() -> PathBuf {
             return PathBuf::from(p);
         }
     }
-    let sys = PathBuf::from("/etc/pagella/config.toml");
+    let sys = PathBuf::from("/opt/pagella/config/config.toml");
     if sys.exists() {
         return sys;
     }
@@ -267,32 +267,6 @@ fn default_config_path() -> PathBuf {
 
 fn resolve_config(arg: &Option<PathBuf>) -> PathBuf {
     arg.clone().unwrap_or_else(default_config_path)
-}
-
-/// share 目录：PAGELLA_SHARE_DIR > 可执行文件同级 ../share > /opt/pagella/share > ./share
-fn resolve_share_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("PAGELLA_SHARE_DIR") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("../share");
-            if cand.is_dir() {
-                return cand.canonicalize().unwrap_or(cand);
-            }
-            let cand2 = dir.join("share");
-            if cand2.is_dir() {
-                return cand2;
-            }
-        }
-    }
-    let opt = PathBuf::from("/opt/pagella/share");
-    if opt.is_dir() {
-        return opt;
-    }
-    PathBuf::from("share")
 }
 
 /// 非阻塞日志 writer：每条事件格式化后的字节经有界 channel 交给独立 OS 线程写 stdout。
@@ -574,7 +548,6 @@ async fn cmd_serve(cfg: Config, bind: Option<String>) -> Result<()> {
     }
     cfg.validate()?;
     init_tracing(&cfg);
-    let share_dir = resolve_share_dir();
     let mut cfg = cfg;
     if let Some(b) = bind {
         cfg.server.bind = b;
@@ -583,7 +556,7 @@ async fn cmd_serve(cfg: Config, bind: Option<String>) -> Result<()> {
     let workers = cfg.server.workers;
     let data_dir = cfg.data_dir();
     let static_dir = cfg.cache.static_dir.clone();
-    let state = pagella_web::AppState::bootstrap(cfg, share_dir).await?;
+    let state = pagella_web::AppState::bootstrap(cfg).await?;
 
     // 冷启动预热静态页（Tier 0 默认开；目录为空时在后台补建）
     if state.cfg.cache.static_pages && state.cfg.cache.html_cache {
@@ -610,7 +583,7 @@ async fn cmd_backup(cfg: &Config) -> Result<()> {
     let tz_name = repo::opt_get(&db, "site_timezone").await?.unwrap_or_else(|| "Asia/Shanghai".into());
     let tz = tz_parse(&tz_name).unwrap_or_else(|_| tz_parse("Asia/Shanghai").unwrap());
     let stamp = pagella_core::util::fmt_local(now(), tz, "%Y%m%d-%H%M%S");
-    let dir = cfg.data_dir().join("backup");
+    let dir = cfg.data_dir().join("backups");
     std::fs::create_dir_all(&dir).with_context(|| format!("创建备份目录失败：{}", dir.display()))?;
     let name = format!("blog-{APP_VERSION}-{stamp}.db");
     let mut path = dir.join(&name);
@@ -634,8 +607,7 @@ async fn cmd_cache(cfg: &Config, op: CacheCmd) -> Result<()> {
             Ok(())
         }
         CacheCmd::Rebuild => {
-            let share_dir = resolve_share_dir();
-            let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+            let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
             state.cache.clear();
             let n = pagella_web::static_pages::rebuild_all(&state).await?;
             println!("✓ 已重建静态页：{n} 个");
@@ -937,8 +909,7 @@ async fn cmd_user(cfg: &Config, op: UserCmd) -> Result<()> {
 }
 
 async fn cmd_theme(cfg: &Config, op: ThemeCmd) -> Result<()> {
-    let share_dir = resolve_share_dir();
-    let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+    let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
     let active = state.site_opts().theme();
     match op {
         ThemeCmd::List => {
@@ -971,8 +942,7 @@ async fn cmd_theme(cfg: &Config, op: ThemeCmd) -> Result<()> {
 }
 
 async fn cmd_plugin(cfg: &Config, op: PluginCmd) -> Result<()> {
-    let share_dir = resolve_share_dir();
-    let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+    let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
     match op {
         PluginCmd::List => {
             for p in state.plugins.list() {
@@ -1144,8 +1114,7 @@ async fn cmd_import(cfg: &Config, args: ImportArgs) -> Result<()> {
     if !path.exists() {
         bail!("路径不存在：{}", path.display());
     }
-    let share_dir = resolve_share_dir();
-    let state = pagella_web::AppState::bootstrap(cfg.clone(), share_dir).await?;
+    let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
     let tz_name = state.site_opts().tz_name();
     let tz = tz_parse(&tz_name).map_err(|e| anyhow::anyhow!("站点时区非法：{tz_name}（{e}）"))?;
     let t0 = std::time::Instant::now();

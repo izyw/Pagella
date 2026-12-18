@@ -32,6 +32,33 @@ pub const HOOK_ACTION_USER_LOGIN: &str = "action.user.login";
 pub const HOOK_ACTION_MEDIA_UPLOADED: &str = "action.media.uploaded";
 pub const HOOK_ACTION_THEME_ACTIVATED: &str = "action.theme.activated";
 pub const HOOK_ACTION_CRON_DAILY: &str = "action.cron.daily";
+pub const HOOK_FILTER_POST_INPUT: &str = "filter.post_input";
+pub const HOOK_FILTER_PAGE: &str = "filter.page";
+pub const HOOK_FILTER_ROUTE: &str = "filter.route";
+pub const HOOK_FILTER_QUERY_ARGS: &str = "filter.query_args";
+pub const HOOK_FILTER_COMMENT_META: &str = "filter.comment_meta";
+pub const HOOK_FILTER_COMMENT_LIST: &str = "filter.comment_list";
+pub const HOOK_FILTER_LOGIN: &str = "filter.login";
+pub const HOOK_FILTER_ADMIN_HEAD: &str = "filter.admin_head";
+pub const HOOK_FILTER_ADMIN_FOOTER: &str = "filter.admin_footer";
+pub const HOOK_FILTER_ADMIN_MENU: &str = "filter.admin_menu";
+pub const HOOK_FILTER_ADMIN_POST_FORM: &str = "filter.admin_post_form";
+pub const HOOK_FILTER_FEED_ITEM: &str = "filter.feed_item";
+pub const HOOK_ACTION_POST_STATUS_CHANGED: &str = "action.post.status_changed";
+pub const HOOK_ACTION_COMMENT_DELETED: &str = "action.comment.deleted";
+pub const HOOK_ACTION_COMMENT_STATUS_CHANGED: &str = "action.comment.status_changed";
+pub const HOOK_ACTION_USER_LOGIN_FAILED: &str = "action.user.login_failed";
+pub const HOOK_ACTION_USER_LOGOUT: &str = "action.user.logout";
+pub const HOOK_ACTION_USER_CREATED: &str = "action.user.created";
+pub const HOOK_ACTION_USER_UPDATED: &str = "action.user.updated";
+pub const HOOK_ACTION_USER_DELETED: &str = "action.user.deleted";
+pub const HOOK_ACTION_META_CREATED: &str = "action.meta.created";
+pub const HOOK_ACTION_META_UPDATED: &str = "action.meta.updated";
+pub const HOOK_ACTION_META_DELETED: &str = "action.meta.deleted";
+pub const HOOK_ACTION_MEDIA_DELETED: &str = "action.media.deleted";
+pub const HOOK_ACTION_CRON_HOURLY: &str = "action.cron.hourly";
+pub const HOOK_ACTION_THEME_INSTALLED: &str = "action.theme.installed";
+pub const HOOK_ACTION_THEME_DELETED: &str = "action.theme.deleted";
 pub const HOOK_ADMIN_PAGE: &str = "admin.page";
 pub const HOOK_LIFECYCLE_ACTIVATE: &str = "lifecycle.activate";
 pub const HOOK_LIFECYCLE_DEACTIVATE: &str = "lifecycle.deactivate";
@@ -46,6 +73,33 @@ pub const HOOKS: &[&str] = &[
     HOOK_FILTER_HEAD,
     HOOK_FILTER_FOOTER,
     HOOK_FILTER_FEED,
+    HOOK_FILTER_POST_INPUT,
+    HOOK_FILTER_PAGE,
+    HOOK_FILTER_ROUTE,
+    HOOK_FILTER_QUERY_ARGS,
+    HOOK_FILTER_COMMENT_META,
+    HOOK_FILTER_COMMENT_LIST,
+    HOOK_FILTER_LOGIN,
+    HOOK_FILTER_ADMIN_HEAD,
+    HOOK_FILTER_ADMIN_FOOTER,
+    HOOK_FILTER_ADMIN_MENU,
+    HOOK_FILTER_ADMIN_POST_FORM,
+    HOOK_FILTER_FEED_ITEM,
+    HOOK_ACTION_POST_STATUS_CHANGED,
+    HOOK_ACTION_COMMENT_DELETED,
+    HOOK_ACTION_COMMENT_STATUS_CHANGED,
+    HOOK_ACTION_USER_LOGIN_FAILED,
+    HOOK_ACTION_USER_LOGOUT,
+    HOOK_ACTION_USER_CREATED,
+    HOOK_ACTION_USER_UPDATED,
+    HOOK_ACTION_USER_DELETED,
+    HOOK_ACTION_META_CREATED,
+    HOOK_ACTION_META_UPDATED,
+    HOOK_ACTION_META_DELETED,
+    HOOK_ACTION_MEDIA_DELETED,
+    HOOK_ACTION_CRON_HOURLY,
+    HOOK_ACTION_THEME_INSTALLED,
+    HOOK_ACTION_THEME_DELETED,
     HOOK_ACTION_POST_PUBLISHED,
     HOOK_ACTION_POST_UPDATED,
     HOOK_ACTION_POST_DELETED,

@@ -381,18 +381,15 @@ pub async fn maintain_share_cache() {
 
 async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
     let rel_raw = percent_decode(rel.trim_start_matches('/'));
-    // URL → 磁盘映射：
-    //   /assets/admin/x         → share/admin-assets/x
-    //   /assets/plugins/<id>/x  → 内置插件 share/plugins/<id>/assets/x；用户插件 <数据目录>/plugins/<id>/assets/x
+    // URL → 位置映射：
+    //   /assets/admin/x         → 内嵌后台静态资源（admin.css / admin.js）
+    //   /assets/plugins/<id>/x  → usr/plugins/<id>/assets/x
     //                             （仅已启用且声明 assets 权限的插件可访问，否则 404）
-    //   /assets/themes/<slug>/x → share/themes/<slug>/x
-    let (rel, p) = if let Some(rest) = rel_raw.strip_prefix("admin/") {
-        let rel = format!("admin-assets/{rest}");
-        let Some(p) = pagella_core::util::safe_join(&st.share_dir, &rel) else {
-            return text_response(StatusCode::NOT_FOUND, "404");
-        };
-        (rel, p)
-    } else if let Some(rest) = rel_raw.strip_prefix("plugins/") {
+    //   /assets/themes/<slug>/x → usr/themes/<slug>/x（默认主题与用户主题同在此目录）
+    if let Some(name) = rel_raw.strip_prefix("admin/") {
+        return serve_admin_asset(name, headers).await;
+    }
+    let (rel, p) = if let Some(rest) = rel_raw.strip_prefix("plugins/") {
         let mut it = rest.splitn(2, '/');
         let id = it.next().unwrap_or("");
         let f = it.next().unwrap_or("");
@@ -403,12 +400,13 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) ->
             return text_response(StatusCode::NOT_FOUND, "404");
         };
         (format!("plugins/{id}/assets/{f}"), p)
-    } else {
-        let rel = rel_raw.clone();
-        let Some(p) = pagella_core::util::safe_join(&st.share_dir, &rel) else {
+    } else if let Some(rest) = rel_raw.strip_prefix("themes/") {
+        let Some(p) = pagella_core::util::safe_join(&st.themes_dir, rest) else {
             return text_response(StatusCode::NOT_FOUND, "404");
         };
-        (rel, p)
+        (format!("themes/{rest}"), p)
+    } else {
+        return text_response(StatusCode::NOT_FOUND, "404");
     };
     let Ok(meta) = tokio::fs::metadata(&p).await else {
         return text_response(StatusCode::NOT_FOUND, "404");
@@ -458,10 +456,53 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) ->
             Ok::<Arc<ShareAsset>, String>(Arc::new(ShareAsset { enc: enc_used, body: Bytes::from(body), etag }))
         })
         .await;
-    let asset = match asset {
-        Ok(a) => a,
-        Err(_) => return text_response(StatusCode::NOT_FOUND, "404"),
+    match asset {
+        Ok(a) => asset_response(&a, &rel_raw, headers),
+        Err(_) => text_response(StatusCode::NOT_FOUND, "404"),
+    }
+}
+
+/// 内嵌后台静态资源（不读盘）：按名字 + 版本号进缓存，同样做 br/gzip 与 ETag。
+async fn serve_admin_asset(name: &str, headers: &HeaderMap) -> Response {
+    let Some(bytes) = crate::builtin::admin_asset(name) else {
+        return text_response(StatusCode::NOT_FOUND, "404");
     };
+    let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let enc = pick_encoding(ae);
+    let key = format!("admin/{name}|{}|{enc}", pagella_core::version::APP_VERSION);
+    let asset = share_cache()
+        .try_get_with(key, async move {
+            let mut enc_used: &'static str = "";
+            let body: Vec<u8> = if enc == "br" {
+                let c = crate::cache::compress_br(bytes, 5);
+                if c.is_empty() {
+                    bytes.to_vec()
+                } else {
+                    enc_used = "br";
+                    c
+                }
+            } else if enc == "gzip" {
+                let c = gzip_bytes(bytes);
+                if c.is_empty() {
+                    bytes.to_vec()
+                } else {
+                    enc_used = "gzip";
+                    c
+                }
+            } else {
+                bytes.to_vec()
+            };
+            let etag = crate::cache::etag_of(&body);
+            Ok::<Arc<ShareAsset>, String>(Arc::new(ShareAsset { enc: enc_used, body: Bytes::from(body), etag }))
+        })
+        .await;
+    match asset {
+        Ok(a) => asset_response(&a, name, headers),
+        Err(_) => text_response(StatusCode::NOT_FOUND, "404"),
+    }
+}
+
+fn asset_response(asset: &ShareAsset, ext_path: &str, headers: &HeaderMap) -> Response {
     // 直连渲染进程（无 nginx 时）也能获得一周回访免校验的宽限期。
     let cache_ctl = "public, max-age=3600, stale-while-revalidate=604800";
     if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
@@ -481,7 +522,7 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) ->
     }
     let mut b = Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, mime_by_ext(&rel_raw))
+        .header(header::CONTENT_TYPE, mime_by_ext(ext_path))
         .header(header::CACHE_CONTROL, cache_ctl)
         .header(header::ETAG, &asset.etag)
         .header(header::VARY, "Accept-Encoding")

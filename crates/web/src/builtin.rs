@@ -1,0 +1,63 @@
+//! 内嵌资源：后台静态资源（admin.css/admin.js）与随程序发布的默认主题/内置插件（`usr/`）。
+//!
+//! 安装根只有一个 `usr/`（默认主题与用户主题、内置插件与用户插件同处其中）；
+//! 内置文件在启动时释放到 `<安装根>/usr/`，并按 `.builtin.sha256` 判断是否被用户改过：
+//! - 用户没改过 → 用当前版本覆盖（程序升级时默认主题/内置插件跟着更新）
+//! - 用户改过 → 保留用户版本
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use pagella_core::util::sha256_hex;
+
+include!(concat!(env!("OUT_DIR"), "/builtin_usr.rs"));
+
+const ADMIN_CSS: &[u8] = include_bytes!("../assets/admin.css");
+const ADMIN_JS: &[u8] = include_bytes!("../assets/admin.js");
+
+/// 后台静态资源（`/assets/admin/<name>`）。
+pub fn admin_asset(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "admin.css" => Some(ADMIN_CSS),
+        "admin.js" => Some(ADMIN_JS),
+        _ => None,
+    }
+}
+
+/// 释放内嵌的默认主题与内置插件到 `usr_dir`（幂等）。
+pub fn ensure_builtin_usr(usr_dir: &Path) -> Result<()> {
+    let state_path = usr_dir.join(".builtin.sha256");
+    let mut prev: HashMap<String, String> = HashMap::new();
+    if let Ok(text) = std::fs::read_to_string(&state_path) {
+        for line in text.lines() {
+            if let Some((hash, rel)) = line.split_once("  ") {
+                prev.insert(rel.to_string(), hash.to_string());
+            }
+        }
+    }
+    let mut next = String::new();
+    for &(rel, bytes) in BUILTIN_USR {
+        let target = usr_dir.join(rel);
+        let embedded_hash = sha256_hex(bytes);
+        let keep_user = match std::fs::read(&target) {
+            Ok(cur) => {
+                let cur_hash = sha256_hex(&cur);
+                cur_hash != embedded_hash && prev.get(rel).is_some_and(|h| *h != cur_hash)
+            }
+            Err(_) => false,
+        };
+        if !keep_user {
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("创建目录失败：{}", parent.display()))?;
+            }
+            std::fs::write(&target, bytes)
+                .with_context(|| format!("写入内置文件失败：{}", target.display()))?;
+        }
+        next.push_str(&format!("{embedded_hash}  {rel}\n"));
+    }
+    std::fs::write(&state_path, next)
+        .with_context(|| format!("写入内置文件清单失败：{}", state_path.display()))?;
+    Ok(())
+}

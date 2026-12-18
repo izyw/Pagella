@@ -217,9 +217,9 @@ impl ThemeRuntime {
 }
 
 /// 主题引擎：管理发现、激活校验、在线编辑与运行时快照。
+/// `themes_dir` 即安装根的 `usr/themes`：默认主题 `default` 与用户上传的主题同处一个目录。
 pub struct ThemeEngine {
-    builtin_dir: PathBuf,
-    user_dir: PathBuf,
+    themes_dir: PathBuf,
     backup_dir: PathBuf,
     site_url_base: String,
     site_tz: String,
@@ -229,8 +229,7 @@ pub struct ThemeEngine {
 impl ThemeEngine {
     /// 启动加载：`active_slug` 失败时回退 `default`。
     pub fn load(
-        builtin_dir: PathBuf,
-        user_dir: PathBuf,
+        themes_dir: PathBuf,
         backup_dir: PathBuf,
         active_slug: &str,
         site_url_base: &str,
@@ -238,8 +237,7 @@ impl ThemeEngine {
         overrides: &HashMap<String, String>,
     ) -> Result<Self> {
         let engine = ThemeEngine {
-            builtin_dir,
-            user_dir,
+            themes_dir,
             backup_dir,
             site_url_base: site_url_base.trim_end_matches('/').to_string(),
             site_tz: site_tz.to_string(),
@@ -298,28 +296,20 @@ impl ThemeEngine {
         Ok(())
     }
 
-    /// slug 的目录链（就近优先）：用户目录 → 内置目录 → 父主题链（仅一层）。
+    /// slug 的目录链（就近优先）：自身目录 → 父主题目录（仅一层）。
     pub fn dirs_for(&self, slug: &str) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
-        let user = self.user_dir.join(slug);
-        let builtin = self.builtin_dir.join(slug);
-        if user.is_dir() {
-            dirs.push(user);
-        }
-        if builtin.is_dir() {
-            dirs.push(builtin);
+        let own = self.themes_dir.join(slug);
+        if own.is_dir() {
+            dirs.push(own);
         }
         // 父主题：从清单所在目录读取
         if let Some(m) = self.manifest_in_dirs(&dirs) {
             if let Some(parent) = m.parent {
                 if parent != slug && is_valid_slug(&parent) {
-                    let pu = self.user_dir.join(&parent);
-                    let pb = self.builtin_dir.join(&parent);
-                    if pu.is_dir() {
-                        dirs.push(pu);
-                    }
-                    if pb.is_dir() {
-                        dirs.push(pb);
+                    let pd = self.themes_dir.join(&parent);
+                    if pd.is_dir() {
+                        dirs.push(pd);
                     }
                 }
             }
@@ -351,46 +341,43 @@ impl ThemeEngine {
             .ok_or_else(|| anyhow!("主题 {slug} 的 theme.toml 缺失或非法"))
     }
 
+    /// 随程序发布的默认主题（`default`）。
     pub fn is_builtin(&self, slug: &str) -> bool {
-        self.builtin_dir.join(slug).is_dir() && !self.user_dir.join(slug).is_dir()
+        slug == "default" && self.themes_dir.join("default").is_dir()
     }
 
     pub fn exists(&self, slug: &str) -> bool {
-        is_valid_slug(slug)
-            && (self.user_dir.join(slug).join("theme.toml").is_file()
-                || self.builtin_dir.join(slug).join("theme.toml").is_file())
+        is_valid_slug(slug) && self.themes_dir.join(slug).join("theme.toml").is_file()
     }
 
-    /// 发现全部主题（用户目录 + 内置目录）。
+    /// 发现 `usr/themes` 下的全部主题（默认主题 + 用户主题）。
     pub fn discover(&self, active_slug: &str) -> Vec<ThemeInfo> {
         let mut out: Vec<ThemeInfo> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for (root, builtin) in [(&self.builtin_dir, true), (&self.user_dir, false)] {
-            let Ok(rd) = fs::read_dir(root) else { continue };
-            for ent in rd.flatten() {
-                let dir = ent.path();
-                if !dir.is_dir() {
-                    continue;
-                }
-                let Ok(slug) = ent.file_name().into_string() else { continue };
-                if !is_valid_slug(&slug) || !seen.insert(slug.clone()) {
-                    continue;
-                }
-                let Ok(text) = fs::read_to_string(dir.join("theme.toml")) else { continue };
-                let Ok(m) = ThemeManifest::parse(&text) else { continue };
-                out.push(ThemeInfo {
-                    slug: m.slug.clone(),
-                    name: m.name,
-                    version: m.version,
-                    api: m.api,
-                    author: m.author,
-                    description: m.description,
-                    parent: m.parent,
-                    builtin,
-                    active: m.slug == active_slug,
-                    editable: true,
-                });
+        let Ok(rd) = fs::read_dir(&self.themes_dir) else { return out };
+        for ent in rd.flatten() {
+            let dir = ent.path();
+            if !dir.is_dir() {
+                continue;
             }
+            let Ok(slug) = ent.file_name().into_string() else { continue };
+            if !is_valid_slug(&slug) || !seen.insert(slug.clone()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(dir.join("theme.toml")) else { continue };
+            let Ok(m) = ThemeManifest::parse(&text) else { continue };
+            out.push(ThemeInfo {
+                slug: m.slug.clone(),
+                name: m.name,
+                version: m.version,
+                api: m.api,
+                author: m.author,
+                description: m.description,
+                parent: m.parent,
+                builtin: slug == "default",
+                active: m.slug == active_slug,
+                editable: true,
+            });
         }
         out.sort_by(|a, b| b.active.cmp(&a.active).then(a.slug.cmp(&b.slug)));
         out
@@ -462,7 +449,7 @@ impl ThemeEngine {
     ) -> Result<ThemeRuntime> {
         if !self.exists(slug) {
             if slug == "default" {
-                bail!("内置主题 default 缺失: {}", self.builtin_dir.join("default").display());
+                bail!("内置主题 default 缺失: {}", self.themes_dir.join("default").display());
             }
             bail!("主题不存在: {slug}");
         }
@@ -653,7 +640,7 @@ impl ThemeEngine {
             .into_iter()
             .map(|d| d.join(rel))
             .find(|p| p.is_file());
-        let target = safe_join(&self.user_dir.join(slug), rel)
+        let target = safe_join(&self.themes_dir.join(slug), rel)
             .ok_or_else(|| anyhow!("非法相对路径: {rel}"))?;
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
@@ -682,18 +669,18 @@ impl ThemeEngine {
         if slug == active_slug {
             bail!("当前启用的主题不可删除");
         }
-        let dir = self.user_dir.join(slug);
+        let dir = self.themes_dir.join(slug);
         if !dir.is_dir() {
-            bail!("主题 {slug} 不存在或为内置主题（不可删除）");
+            bail!("主题 {slug} 不存在");
         }
         fs::remove_dir_all(&dir).with_context(|| format!("删除 {} 失败", dir.display()))?;
         Ok(())
     }
 
-    /// 导入主题 zip，返回 slug。成功后位于 `<user_dir>/<slug>`。
+    /// 导入主题 zip，返回 slug。成功后位于 `<安装根>/usr/themes/<slug>`。
     pub fn import_zip(&self, bytes: &[u8]) -> Result<String> {
-        fs::create_dir_all(&self.user_dir)?;
-        let staging = self.user_dir.join(format!(".staging-{}", random_hex(6)));
+        fs::create_dir_all(&self.themes_dir)?;
+        let staging = self.themes_dir.join(format!(".staging-{}", random_hex(6)));
         fs::create_dir_all(&staging)?;
         let res = (|| -> Result<String> {
             extract_zip_safe(bytes, &staging)?;
@@ -731,7 +718,7 @@ impl ThemeEngine {
                     bail!("主题 {slug} 的 parent 非法: {parent}");
                 }
                 let mut pdirs: Vec<PathBuf> = Vec::new();
-                for base in [&self.user_dir, &self.builtin_dir] {
+                for base in [&self.themes_dir] {
                     let pd = base.join(parent);
                     if pd.is_dir() {
                         pdirs.push(pd);
@@ -756,12 +743,11 @@ impl ThemeEngine {
                     bail!("主题缺少必需模板: {req}（子主题未覆盖时需在父主题中存在）");
                 }
             }
-            let dest = self.user_dir.join(&slug);
+            let dest = self.themes_dir.join(&slug);
             fs::rename(&root, &dest).with_context(|| format!("移动到 {} 失败", dest.display()))?;
             // 校验可编译
             let engine = ThemeEngine {
-                builtin_dir: self.builtin_dir.clone(),
-                user_dir: self.user_dir.clone(),
+                themes_dir: self.themes_dir.clone(),
                 backup_dir: self.backup_dir.clone(),
                 site_url_base: self.site_url_base.clone(),
                 site_tz: self.site_tz.clone(),
@@ -914,13 +900,11 @@ mod tests {
     #[test]
     fn engine_loads_renders_and_saves_with_backup() {
         let root = tmp_dir("load");
-        let builtin = root.join("builtin");
-        let user = root.join("user");
+        let themes = root.join("themes");
         let backups = root.join("backups");
-        write_min_theme(&builtin.join("default"), "default");
+        write_min_theme(&themes.join("default"), "default");
         let eng = ThemeEngine::load(
-            builtin.clone(),
-            user.clone(),
+            themes.clone(),
             backups.clone(),
             "default",
             "https://example.com",
@@ -933,9 +917,9 @@ mod tests {
             .render("index.html", &minijinja::context! { posts => vec![1, 2, 3] })
             .unwrap();
         assert!(out.contains('3'));
-        // 写时复制保存 + 备份
+        // 原地保存 + 旧文件备份
         let saved = eng.save_file("default", "index.html", "{% extends \"layout.html\" %}{% block content %}patched{% endblock %}").unwrap();
-        assert!(saved.starts_with(&user));
+        assert!(saved.starts_with(&themes));
         eng.reload("default", &HashMap::new()).unwrap();
         let out2 = eng.runtime().render("index.html", &minijinja::context! { posts => Vec::<i32>::new() }).unwrap();
         assert!(out2.contains("patched"));
@@ -955,17 +939,16 @@ mod tests {
     #[test]
     fn date_filter_and_settings() {
         let root = tmp_dir("date");
-        let builtin = root.join("builtin");
-        let user = root.join("user");
+        let themes = root.join("themes");
         let backups = root.join("backups");
-        write_min_theme(&builtin.join("default"), "default");
+        write_min_theme(&themes.join("default"), "default");
         fs::write(
-            builtin.join("default/theme.toml"),
+            themes.join("default/theme.toml"),
             "slug=\"default\"\napi=1\nsettings=[{key=\"accent\",type=\"color\",default=\"#b23\"}]",
         )
         .unwrap();
-        fs::write(builtin.join("default/index.html"), "{% extends \"layout.html\" %}{% block content %}{{ 0|date(\"%Y-%m-%d %H:%M\", \"Asia/Shanghai\") }}|{{ settings(\"accent\") }}|{% if has_setting(\"nope\") %}yes{% else %}no{% endif %}{% endblock %}").unwrap();
-        let eng = ThemeEngine::load(builtin, user, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        fs::write(themes.join("default/index.html"), "{% extends \"layout.html\" %}{% block content %}{{ 0|date(\"%Y-%m-%d %H:%M\", \"Asia/Shanghai\") }}|{{ settings(\"accent\") }}|{% if has_setting(\"nope\") %}yes{% else %}no{% endif %}{% endblock %}").unwrap();
+        let eng = ThemeEngine::load(themes, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
         let out = eng.runtime().render("index.html", &minijinja::context! {}).unwrap();
         assert!(out.contains("1970-01-01 08:00"), "out={out}");
         assert!(out.contains("#b23"));
@@ -976,16 +959,15 @@ mod tests {
     #[test]
     fn html_formatter_keeps_slash_and_escapes_dangerous() {
         let root = tmp_dir("fmt");
-        let builtin = root.join("builtin");
-        let user = root.join("user");
+        let themes = root.join("themes");
         let backups = root.join("backups");
-        write_min_theme(&builtin.join("default"), "default");
+        write_min_theme(&themes.join("default"), "default");
         fs::write(
-            builtin.join("default/index.html"),
+            themes.join("default/index.html"),
             "{% extends \"layout.html\" %}{% block content %}<a href=\"{{ u }}\">{{ t }}</a>|{{ s }}{% endblock %}",
         )
         .unwrap();
-        let eng = ThemeEngine::load(builtin, user, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        let eng = ThemeEngine::load(themes, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
         let out = eng
             .runtime()
             .render(

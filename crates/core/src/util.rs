@@ -180,7 +180,7 @@ pub fn password_verify(hash: &str, pw: &str) -> bool {
     }
 }
 
-const WEAK_PASSWORDS: &str = include_str!("../../../share/weak-passwords.txt");
+const WEAK_PASSWORDS: &str = include_str!("weak-passwords.txt");
 
 pub fn password_is_weak(pw: &str) -> bool {
     if pw.chars().count() < 10 {

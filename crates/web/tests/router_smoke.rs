@@ -41,17 +41,13 @@ impl Drop for TempDir {
 fn test_config(root: &std::path::Path) -> Config {
     let mut cfg = Config::default();
     cfg.server.public_url = "http://127.0.0.1:18787".to_string();
-    cfg.database.path = root.join("data").join("blog.db").to_string_lossy().into_owned();
-    cfg.cache.static_dir = root.join("data").join("static").to_string_lossy().into_owned();
-    cfg.media.dir = root.join("data").join("media").to_string_lossy().into_owned();
+    cfg.database.path = root.join("var").join("blog.db").to_string_lossy().into_owned();
+    cfg.cache.static_dir = root.join("var").join("static").to_string_lossy().into_owned();
+    cfg.media.dir = root.join("var").join("media").to_string_lossy().into_owned();
     cfg.cache.static_pages = true;
     cfg.security.secret_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_string();
     cfg.log.level = "warn".to_string();
     cfg
-}
-
-fn share_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("share")
 }
 
 async fn body_text(resp: axum::response::Response) -> String {
@@ -67,7 +63,7 @@ async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Respons
 async fn public_routes_etag_304_br_and_tier0_static() {
     let tmp = TempDir::new("pub");
     let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg.clone(), share_dir()).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg.clone()).await.expect("bootstrap");
     let app = build_router(st.clone());
 
     // 1) /healthz
@@ -127,8 +123,8 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     // 5) Tier 0 静态页落盘：static/index.html 与 index.html.br
     //    落盘/压缩由独立静态重建线程执行（不在 HTTP 请求路径同步做 q=11 压缩），这里直接触发同一重建流程验证。
     pagella_web::static_pages::rebuild_all(&st).await.expect("重建静态页失败");
-    let static_index = tmp.0.join("data").join("static").join("index.html");
-    let static_br = tmp.0.join("data").join("static").join("index.html.br");
+    let static_index = tmp.0.join("var").join("static").join("index.html");
+    let static_br = tmp.0.join("var").join("static").join("index.html.br");
     assert!(static_index.is_file(), "Tier 0 未落盘：{}", static_index.display());
     assert!(static_br.is_file(), "Tier 0 未落盘 .br：{}", static_br.display());
     let saved = std::fs::read(&static_index).unwrap();
@@ -140,7 +136,7 @@ async fn permalink_templates_custom_urls_and_file_style_static() {
     use pagella_core::repo;
     let tmp = TempDir::new("perma");
     let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg).await.expect("bootstrap");
     let app = build_router(st.clone());
 
     let opt = |k: &str, v: &str| (k.to_string(), v.to_string());
@@ -219,7 +215,7 @@ async fn permalink_templates_custom_urls_and_file_style_static() {
     st.bump_epoch().await.unwrap();
     let built = pagella_web::static_pages::rebuild_all(&st).await.expect("静态重建");
     assert!(built >= 3, "静态页数量异常：{built}");
-    let sd = tmp.0.join("data").join("static");
+    let sd = tmp.0.join("var").join("static");
     assert!(sd.join("tech").join("post-two.html").is_file(), "未落盘文件式静态页");
     assert!(sd.join("tech").join("post-two.html.br").is_file(), "未落盘文件式 .br");
     assert!(sd.join("notes").join("go.html").is_file(), "未落盘自定义链接静态页");
@@ -231,7 +227,7 @@ async fn permalink_templates_custom_urls_and_file_style_static() {
 async fn admin_login_page_and_csrf_gate() {
     let tmp = TempDir::new("adm");
     let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg).await.expect("bootstrap");
     let app = build_router(st);
 
     // 1) 未登录访问后台 → 303 /admin/login
@@ -316,7 +312,7 @@ async fn api_v1_token_auth_crud_permissions_and_limits() {
     use pagella_core::repo;
     let tmp = TempDir::new("api");
     let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg).await.expect("bootstrap");
     let app = build_router(st.clone());
     let admin = repo::user_create(&st.db, "Admin", "admin", "a@example.com", "x", "admin", "UTC").await.unwrap();
     let author = repo::user_create(&st.db, "Writer", "writer", "w@example.com", "x", "author", "UTC").await.unwrap();
@@ -462,7 +458,7 @@ async fn import_wxr_dry_run_dedupe_and_comment_threads() {
     use pagella_core::repo;
     let tmp = TempDir::new("imp");
     let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg).await.expect("bootstrap");
     let admin = repo::user_create(&st.db, "Admin", "admin", "a@example.com", "x", "admin", "UTC").await.unwrap();
 
     let wxr = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -571,7 +567,7 @@ async fn api_fields_revisions_restore_and_json_import_roundtrip() {
     use pagella_core::repo;
     let tmp = TempDir::new("fields");
     let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg, share_dir()).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg).await.expect("bootstrap");
     let app = build_router(st.clone());
     let admin = repo::user_create(&st.db, "Admin", "admin", "a@example.com", "x", "admin", "UTC").await.unwrap();
     let (tok, _) = issue_token(&st.db, admin, "字段测试", 0).await;
@@ -691,36 +687,22 @@ async fn api_fields_revisions_restore_and_json_import_roundtrip() {
     assert_eq!(repo::revisions_count(&st.db, id).await.unwrap(), 0);
 }
 
-fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {
-    std::fs::create_dir_all(dst).expect("创建目录");
-    for entry in std::fs::read_dir(src).expect("读目录") {
-        let entry = entry.expect("目录项");
-        let ty = entry.file_type().expect("文件类型");
-        let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_all(&entry.path(), &to);
-        } else {
-            std::fs::copy(entry.path(), &to).expect("复制文件");
-        }
-    }
-}
-
 #[tokio::test]
 async fn template_reads_post_fields() {
     use pagella_core::repo;
     let tmp = TempDir::new("fields-tpl");
-    // share 拷到临时目录并改一份 post.html，验证前台模板能读到 post.fields（含中文键、连字符键与顶层 fields）
-    let share = tmp.0.join("share");
-    copy_dir_all(&share_dir(), &share);
-    let post_tpl = share.join("themes").join("default").join("post.html");
+    // 先启动一次释放内嵌默认主题到 <root>/usr/themes/default，再改 post.html（视为用户修改），
+    // 第二次启动应保留用户改过的文件并加载它；验证前台模板能读到 post.fields（含中文键、连字符键与顶层 fields）
+    let cfg = test_config(&tmp.0);
+    let _ = AppState::bootstrap(cfg.clone()).await.expect("bootstrap");
+    let post_tpl = tmp.0.join("usr").join("themes").join("default").join("post.html");
     let src = std::fs::read_to_string(&post_tpl).expect("读 post.html");
     let marker = "<p id=\"f-tpl\">{{ post.fields.subtitle }}|{{ post.fields[\"中文键\"] }}|{{ post.fields[\"x-y\"] }}|{{ fields.mood }}</p>\n{% endblock %}\n{% block scripts %}";
     let patched = src.replacen("{% endblock %}\n{% block scripts %}", marker, 1);
     assert_ne!(src, patched, "post.html 未找到插入点（模板结构变了？）");
     std::fs::write(&post_tpl, &patched).expect("写 post.html");
 
-    let cfg = test_config(&tmp.0);
-    let st = AppState::bootstrap(cfg, share).await.expect("bootstrap");
+    let st = AppState::bootstrap(cfg).await.expect("bootstrap");
     let app = build_router(st.clone());
     let admin = repo::user_create(&st.db, "Admin", "admin", "admin@example.com", "x", "admin", "UTC").await.unwrap();
     let (tok, _) = issue_token(&st.db, admin, "模板字段", 0).await;

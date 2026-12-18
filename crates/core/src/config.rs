@@ -125,7 +125,7 @@ impl Default for ServerConfig {
 }
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        Self { path: "/var/lib/pagella/blog.db".into(), busy_timeout_ms: 5000 }
+        Self { path: "/opt/pagella/var/blog.db".into(), busy_timeout_ms: 5000 }
     }
 }
 impl Default for CacheConfig {
@@ -135,14 +135,14 @@ impl Default for CacheConfig {
             html_cache: true,
             static_br: true,
             static_pages: true,
-            static_dir: "/var/lib/pagella/static".into(),
+            static_dir: "/opt/pagella/var/static".into(),
         }
     }
 }
 impl Default for MediaConfig {
     fn default() -> Self {
         Self {
-            dir: "/var/lib/pagella/media".into(),
+            dir: "/opt/pagella/var/media".into(),
             max_upload_mb: 10,
             sizes: vec![320, 640, 960, 1280, 1920],
             avif_quality: 55,
@@ -265,14 +265,52 @@ impl Config {
         self.server.public_url.starts_with("https://")
     }
 
+    /// 数据目录（`var/`）：数据库文件所在目录（static/media/cache/backups 均在其下）。
     pub fn data_dir(&self) -> std::path::PathBuf {
-        Path::new(&self.database.path)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| std::path::PathBuf::from("."))
+        match Path::new(&self.database.path).parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        }
+    }
+
+    /// 安装根目录（默认 `/opt/pagella`）：数据目录 `var/` 的上一级。
+    pub fn root_dir(&self) -> std::path::PathBuf {
+        let data = self.data_dir();
+        match data.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => std::path::PathBuf::from("."),
+        }
+    }
+
+    /// 资源目录：`<安装根>/usr` —— 默认主题与用户主题同在 `usr/themes`，
+    /// 内置插件与用户插件同在 `usr/plugins`。
+    pub fn usr_dir(&self) -> std::path::PathBuf {
+        self.root_dir().join("usr")
     }
 
     pub fn to_toml(&self) -> Result<String> {
         Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_paths_live_under_single_root() {
+        let cfg = Config::default();
+        assert_eq!(cfg.database.path, "/opt/pagella/var/blog.db");
+        assert_eq!(cfg.data_dir(), Path::new("/opt/pagella/var"));
+        assert_eq!(cfg.root_dir(), Path::new("/opt/pagella"));
+        assert_eq!(cfg.usr_dir(), Path::new("/opt/pagella/usr"));
+    }
+
+    #[test]
+    fn root_and_usr_derive_from_data_dir() {
+        let mut cfg = Config::default();
+        cfg.database.path = "/srv/blog/var/blog.db".into();
+        assert_eq!(cfg.root_dir(), Path::new("/srv/blog"));
+        assert_eq!(cfg.usr_dir(), Path::new("/srv/blog/usr"));
     }
 }
