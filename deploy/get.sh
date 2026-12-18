@@ -15,7 +15,7 @@
 #     无需手动下载、解压或上传任何文件。
 #
 # 环境变量（可选）：
-#   PAGELLA_VERSION=0.7.1          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
+#   PAGELLA_VERSION=0.7.2          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
 #   PAGELLA_INSTALL_DIR=/opt/pagella-docker   安装目录（存放 docker-compose.yml 与 .env，需长期保留）
 #   PAGELLA_DRY_RUN=1              只下载、校验、解压并打印结果，不移动目录、不执行 setup.sh
 #   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>；测试用）
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO="izyw/pagella"
-DEFAULT_VERSION="0.7.1"
+DEFAULT_VERSION="0.7.2"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
 DEFAULT_INSTALL_DIR="/opt/pagella-docker"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"

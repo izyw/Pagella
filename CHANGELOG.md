@@ -2,6 +2,28 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.7.2] - 2026-12-18
+
+新增评论整条判定钩子 `filter.comment`，并附带示例插件「评论广告过滤（comment-guard）」，功能对标 WordPress Akismet / Typecho SmartSpam。无 schema 迁移；插件接口仍为 1，仅新增钩子（旧插件不受影响）。
+
+### Added
+
+- **插件钩子 `filter.comment`**：评论提交热路径中、写库之前调用（在 `filter.comment_text` 之后），入参 `{"post_id","comment_id","author","mail","url","text","ip_prefix","user_agent"}`，约定输出 `{"action":"allow|review|reject","reason":"…","text":"…"}`（字段均可省略）：
+  - `reject`：评论不入库，向评论者返回 400 与「评论未能提交：<reason>」（`reason` 取前 100 字符、换行压为空格；为空时用默认提示「评论未能提交：疑似广告或垃圾内容」）；
+  - `review`：评论入库为待审（`waiting`），后台「评论 → 待审」可见；
+  - `text`：可选改写正文；改写后重新校验长度 1–5000，并按改写后的文本重算链接数（仍受站点设置「单条评论最多链接数」约束）；
+  - 按插件 id 字典序链式执行；无插件挂该钩子时零开销（预计算 `has_hook` O(1) 跳过）；插件超时、报错或输出非 JSON 对象一律放行。
+- **示例插件 `examples/plugin-comment-guard/`**（一个 `plugin.toml` + 一个 `plugin.py`，仅 Python 3 标准库，无第三方依赖）：五条规则——单条评论链接数超过上限、黑名单域名（短链/广告站，含正文裸域名）、广告关键词（全角转半角、去空格与符号、忽略大小写，可识别「加 微 信」类变体）、疑似大陆手机号、灌水（同字符连续重复 6 次以上）。命中后按设置 `reject`（默认，直接拒绝）或 `review`（转入待审）；`admin.page` 后台扩展页展示累计拦截数、其中待审数、当前规则概要与最近 20 条拦截记录（存插件 KV）。设置项：`action`、`max_links`、`keywords`、`blocked_domains`、`check_author`。
+- **插件开发文档 `docs/plugin-dev.md`**：钩子表与说明新增 `filter.comment`，与 WordPress `pre_comment_approved`（Akismet / Typecho SmartSpam）对照。
+- **e2e 新增 comment-guard 全流程断言**：上传 → 启用 → 正常评论通过 → 关键词/多链接/网址栏短链拒绝（400 带原因、不入库）→ 后台扩展页拦截统计 → 切换 review 后广告评论入库待审 → 停用后不再拦截 → 删除还原。
+
+### Notes
+
+- 无数据库迁移（schema 仍为 5），替换二进制或镜像重启即可。
+- 进程插件每次钩子调用启动一次子进程：启用 `comment-guard` 后每条评论提交多一次解释器启动开销，停用插件即恢复；评论量大的站点可先观察再决定是否开启。
+- 插件 KV 快照在调用开始时读取，高并发同时命中时 `comment-guard` 的统计计数为近似值（不影响拦截判定本身）。
+- WSL 下 `cargo test --workspace --offline` 与 `scripts/e2e.sh` 全部通过（PASS=214 FAIL=0 SKIP=0）。
+
 ## [0.7.1] - 2026-12-18
 
 修复 0.7.0 搜索限频的一处性能缺陷（无 schema 迁移、无行为语义变化）。
