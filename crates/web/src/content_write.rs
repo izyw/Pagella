@@ -14,13 +14,13 @@ use crate::{render_public, static_pages, AppState};
 pub struct ContentDraft {
     /// 0 = 新建；>0 = 更新既有内容（类型须与 `kind` 一致）。
     pub id: i64,
-    /// "post" | "page"
+    /// "post" | "page" | 插件注册的自定义类型
     pub kind: String,
     pub title: String,
     /// 原始 slug（空则按标题生成）。
     pub slug: String,
     pub text: String,
-    /// publish / draft / hidden / waiting；其他值按 draft。
+    /// publish / draft / hidden / waiting / scheduled（page 不支持 waiting/scheduled）；其他值按 draft。
     pub status: String,
     /// 新建时的发布时间；更新时忽略（保留原值）。
     pub created_at: Option<i64>,
@@ -29,6 +29,8 @@ pub struct ContentDraft {
     pub template: String,
     pub sort_order: i64,
     pub cover_media_id: Option<i64>,
+    /// 置顶（仅列表排序偏好，不影响发布时间）。
+    pub sticky: bool,
     pub url_path: String,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
@@ -114,7 +116,7 @@ pub async fn apply_post_input(st: &Arc<AppState>, mut d: ContentDraft) -> Conten
     if let Some(s) = obj.get("status").and_then(|x| x.as_str()) {
         let ok = match d.kind.as_str() {
             "page" => matches!(s, "publish" | "draft" | "hidden"),
-            _ => matches!(s, "publish" | "draft" | "hidden" | "waiting"),
+            _ => matches!(s, "publish" | "draft" | "hidden" | "waiting" | "scheduled"),
         };
         if ok {
             d.status = s.to_string();
@@ -159,7 +161,16 @@ pub async fn content_write(
     actor_uid: i64,
     d: ContentDraft,
 ) -> Result<WriteOk, WriteError> {
-    let kind: &str = if d.kind == "page" { "page" } else { "post" };
+    let kind_owned: String = if d.kind == "page" {
+        "page".to_string()
+    } else if d.kind == "post" {
+        "post".to_string()
+    } else if crate::site_ext::is_registered_type(&d.kind) {
+        d.kind.clone()
+    } else {
+        return Err(WriteError::Invalid("内容类型不存在或对应的插件未启用".into()));
+    };
+    let kind: &str = kind_owned.as_str();
     let id = d.id;
     let existing = if id > 0 {
         match repo::content_by_id(&st.db, id).await.ok().flatten() {
@@ -185,6 +196,15 @@ pub async fn content_write(
         Ok(f) => f,
         Err(m) => return Err(WriteError::Invalid(m)),
     };
+    // 已注册自定义类型：按类型定义校验字段（必填 + 字段类型），未在定义里的自定义字段不限制。
+    if let Some(def) = crate::site_ext::type_def(kind) {
+        for f in &def.fields {
+            let val = fields.iter().find(|(n, _)| n == &f.key).map(|(_, v)| v.as_str()).unwrap_or("");
+            if let Err(m) = f.validate_value(val) {
+                return Err(WriteError::Invalid(m));
+            }
+        }
+    }
     // 过滤器协议（§11.4）：input = {"post_id", "<field>"}；返回 {"<field>": "…"}（裸字符串也兼容）。
     let title_arg = json!({"post_id": id, "title": title_in}).to_string();
     let title_out = st.plugins.run_filter("filter.title", &st.db, &title_arg).await;
@@ -222,6 +242,7 @@ pub async fn content_write(
     let password = d.password.trim().to_string();
     let template = d.template.trim().to_string();
     let sort_order = d.sort_order;
+    let sticky = d.sticky;
     let cover_media_id = d.cover_media_id;
     // 自定义链接：留空 = 按站点永久链接模板自动生成；非空则校验并归一化（补前导/尾斜杠等）。
     let url_path = match pagella_core::permalink::validate_custom_url_path(&d.url_path) {
@@ -230,11 +251,14 @@ pub async fn content_write(
     };
     let text = d.text;
     let status_in = d.status.trim().to_string();
-    let status = if ["publish", "draft", "hidden", "waiting"].contains(&status_in.as_str()) {
+    let status = if ["publish", "draft", "hidden", "waiting", "scheduled"].contains(&status_in.as_str()) {
         status_in.as_str()
     } else {
         "draft"
     };
+    if status == "scheduled" && kind == "page" {
+        return Err(WriteError::Invalid("页面不支持定时发布".into()));
+    }
 
     // 渲染（写路径）：markdown → 高亮/锚点/图片 → ammonia → filter.content → 摘要
     let rendered = render_markdown(&text);
@@ -369,6 +393,7 @@ pub async fn content_write(
             sort_order,
             cover_media_id,
             url_path: url_path.clone(),
+            created_at: c.created_at,
             modified_at: t,
         };
         if let Err(e) = repo::content_update(&st.db, c.id, &upd).await {
@@ -404,6 +429,9 @@ pub async fn content_write(
     let _ = repo::set_rels(&st.db, cid, &meta_ids).await;
     if let Err(e) = repo::fields_set(&st.db, cid, &fields).await {
         return Err(WriteError::Db(format!("保存自定义字段失败：{e:#}")));
+    }
+    if let Err(e) = repo::content_set_sticky(&st.db, cid, sticky).await {
+        return Err(WriteError::Db(format!("保存置顶状态失败：{e:#}")));
     }
     let _ = repo::meta_recount_all(&st.db).await;
     let _ = st.bump_epoch().await;
@@ -512,6 +540,7 @@ pub async fn restore_revision(
         template: rev.template.clone(),
         sort_order: ex.sort_order,
         cover_media_id: ex.cover_media_id,
+        sticky: ex.sticky != 0,
         url_path: rev.url_path.clone(),
         categories,
         tags,

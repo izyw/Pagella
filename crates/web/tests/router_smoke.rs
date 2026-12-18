@@ -59,7 +59,7 @@ async fn send(app: &axum::Router, req: Request<Body>) -> axum::response::Respons
     app.clone().oneshot(req).await.expect("oneshot 请求失败")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn public_routes_etag_304_br_and_tier0_static() {
     let tmp = TempDir::new("pub");
     let cfg = test_config(&tmp.0);
@@ -73,7 +73,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").contains("no-store"));
     let txt = body_text(resp).await;
     let ver_key = format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"));
-    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":5", ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
+    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":6", ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
         assert!(txt.contains(key), "healthz 缺字段 {key}：{txt}");
     }
 
@@ -131,7 +131,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert!(saved.len() > 500 && String::from_utf8_lossy(&saved).contains("<html"), "static/index.html 内容异常");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn permalink_templates_custom_urls_and_file_style_static() {
     use pagella_core::repo;
     let tmp = TempDir::new("perma");
@@ -223,7 +223,7 @@ async fn permalink_templates_custom_urls_and_file_style_static() {
     assert!(!sd.join("tech").join("post-two.html").join("index.html").exists(), "文件式链接不应再拼 index.html");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_login_page_and_csrf_gate() {
     let tmp = TempDir::new("adm");
     let cfg = test_config(&tmp.0);
@@ -307,7 +307,7 @@ async fn api_send(
     send(app, req).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_v1_token_auth_crud_permissions_and_limits() {
     use pagella_core::repo;
     let tmp = TempDir::new("api");
@@ -453,7 +453,7 @@ async fn api_v1_token_auth_crud_permissions_and_limits() {
 // 导入器：WXR 解析 + 试运行不写库 + 正式导入 + 重复导入不重复
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_wxr_dry_run_dedupe_and_comment_threads() {
     use pagella_core::repo;
     let tmp = TempDir::new("imp");
@@ -562,7 +562,7 @@ async fn import_wxr_dry_run_dedupe_and_comment_threads() {
 // schema 5：自定义字段 + 修订版本（API 读写、历史、回滚、导出导入）
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_fields_revisions_restore_and_json_import_roundtrip() {
     use pagella_core::repo;
     let tmp = TempDir::new("fields");
@@ -687,7 +687,7 @@ async fn api_fields_revisions_restore_and_json_import_roundtrip() {
     assert_eq!(repo::revisions_count(&st.db, id).await.unwrap(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn template_reads_post_fields() {
     use pagella_core::repo;
     let tmp = TempDir::new("fields-tpl");

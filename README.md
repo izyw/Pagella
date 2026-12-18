@@ -7,8 +7,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.7.6`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.7.6`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.8.0`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.8.0`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -116,7 +116,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.7.6
+  izyw/pagella:0.8.0
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -124,8 +124,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.6/pagella-0.7.6-linux-x86_64.tar.xz
-tar xJf pagella-0.7.6-linux-x86_64.tar.xz && cd pagella-0.7.6-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.8.0/pagella-0.8.0-linux-x86_64.tar.xz
+tar xJf pagella-0.8.0-linux-x86_64.tar.xz && cd pagella-0.8.0-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -178,7 +178,7 @@ docker compose up -d app
 
 ### JSON 接口与导入
 
-想从脚本、手机客户端或自动化流程发文章，用 `/api/v1` 这组 JSON 接口。调用时带一个应用令牌：在后台「个人资料 → API 令牌」创建（要输当前密码确认，可设有效天数，0 表示不过期），或者命令行 `pagella token create --user admin --name 我的脚本`。令牌是 `pgl_` 开头加 64 位十六进制，**明文只在创建时显示一次**，数据库里只存哈希；忘了或怀疑泄露，到后台点撤销，或者执行 `pagella token revoke <编号>`，撤销后立刻失效。权限跟账号角色一致：管理员和编辑能读写全部内容，作者只能读写自己的文章，访客和未激活账号不能用；每个令牌每分钟最多 300 次请求，超了返回 429。目前接口能读当前账号信息（`GET /api/v1/me`）、列出 / 新建 / 查看 / 修改 / 删除文章与独立页面（`/api/v1/posts`，`type=post` 或 `page`）、列出和新建分类 / 标签（`/api/v1/metas`）、查看修订历史并回滚（`GET /api/v1/posts/{id}/revisions`，`POST /api/v1/posts/{id}/revisions/{rid}/restore`）；文章正文存 Markdown，返回的 JSON 里不含渲染好的 HTML；自定义字段在条目里是 `fields` 对象（名称到字符串值，创建和修改时传入 `fields` 会整体替换，传 `null` 清空，不传则保持原值）；出错时统一返回 `{"error":{"code":"…","message":"…"}}`。
+想从脚本、手机客户端或自动化流程发文章，用 `/api/v1` 这组 JSON 接口。调用时带一个应用令牌：在后台「个人资料 → API 令牌」创建（要输当前密码确认，可设有效天数，0 表示不过期），或者命令行 `pagella token create --user admin --name 我的脚本`。令牌是 `pgl_` 开头加 64 位十六进制，**明文只在创建时显示一次**，数据库里只存哈希；忘了或怀疑泄露，到后台点撤销，或者执行 `pagella token revoke <编号>`，撤销后立刻失效。权限跟账号角色一致：管理员和编辑能读写全部内容，作者只能读写自己的文章，访客和未激活账号不能用；每个令牌每分钟最多 300 次请求，超了返回 429。目前接口包括：当前账号（`GET /api/v1/me`）；文章、页面与已注册自定义类型（`/api/v1/posts`，支持 `type` 过滤、`sticky`、`status=scheduled`）及修订历史（`GET /api/v1/posts/{id}/revisions`、`POST /api/v1/posts/{id}/revisions/{rid}/restore`）；评论（`/api/v1/comments`：管理员 / 编辑可列表、改状态与正文、删除，可写角色可提交并触发通知）；媒体（`/api/v1/media`：multipart 字段 `file` 或 JSON `{"data":"<base64>"}` 上传，可改 `title / alt / caption` 与删除）；分类、标签与自定义分类法（`/api/v1/metas` 支持 `parent_id` 层级与 `GET/PATCH/DELETE /api/v1/metas/{id}`）；注册表（`GET /api/v1/types`）；用户与站点选项（`/api/v1/users`、`/api/v1/options`，仅管理员，选项只暴露 / 只允许修改后台设置页同款白名单且 `GET` 隐藏敏感键）；以及插件扩展路由（`/api/v1/ext/<plugin_id>/<path>`，插件声明 `api` 能力并挂 `api.route` 钩子即可响应）；文章正文存 Markdown，返回的 JSON 里不含渲染好的 HTML；自定义字段在条目里是 `fields` 对象（名称到字符串值，创建和修改时传入 `fields` 会整体替换，传 `null` 清空，不传则保持原值）；出错时统一返回 `{"error":{"code":"…","message":"…"}}`。
 
 搬站用 `pagella import <路径>`：它会自己认出是哪种备份——Pagella 自己导出的 JSON、WordPress 导出的 WXR（`.xml`）、Typecho 的 `.dat` 备份、带 front-matter 的 Markdown 文件或整个目录。建议先用 `--dry-run` 看会导入多少条、跳过多少条，不写库；正式导入可加 `--author` 指定作者（默认第一位管理员）。已经有同 slug 文章会跳过不覆盖，同一份备份导两遍也不会出重复内容，评论的回复关系会保留。后台「工具」页也有导入框，粘贴同样几种格式的文本即可。WordPress 的图片等附件不会自动下载，需要另搬。Pagella 自己导出的 JSON 会带上自定义字段（`fields` 数组），导入时一并还原；修订历史只随数据库备份（`pagella backup` 或后台「立即备份」）保存，不进入 JSON 导出。
 
@@ -193,6 +193,14 @@ docker compose up -d app
 主题就是 `usr/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
 
 插件放在 `usr/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
+
+0.8.0 把主题和插件扩展能力补齐了一块（仍然是单二进制、无 PHP，模板与插件只能通过受控接口访问数据）：
+
+- **主题**：模板里新增 `query_posts` / `get_post` / `query_terms` / `get_terms` / `get_user` / `menu` / `theme_region` / `widget_area` 数据函数；后台「外观」多了「菜单」「小工具」「内容类型」页——菜单按行填「标签 | 链接」，小工具可给首页顶部 / 底部、侧栏、页脚勾选搜索、最新文章、分类、标签、归档或自定义 HTML；插件还能通过 `filter.theme_region` 往主题插槽里注入内容。默认主题已接上菜单、小工具，并在 `<head>` 输出 Open Graph / Twitter Card / JSON-LD。
+- **插件**：新增 `filter.register`（声明自定义内容类型、字段、自定义分类法与周期任务）、`filter.admin_post_save`、`filter.theme_region`、`action.cron.task`、`api.route` 与 `lifecycle.install / upgrade / uninstall`，共 56 个钩子；新增 `api` 能力；常驻插件可回调宿主查询内容 / 术语 / 用户、读写术语与评论的扩展键值、安排计划任务以及发起 HTTPS 请求；卸载插件会先触发清理生命周期并删除其任务与选项。要让插件给内容加自定义类型，后台会自动出现「内容 → <类型名>」和 `/<base>/` 前台归档与单篇页。
+- **内容与互动**：文章支持**定时发布**（`scheduled`，到点自动上线并重建静态页）和**置顶**；分类支持父子层级（分类页聚合后代文章）；新增作者归档 `/author/<slug>/`；后台评论可以改正文、以管理员身份回复（自动发通知邮件）；媒体可填标题 / 替代文本 / 说明；`[mail]` 支持配置 SMTP 真实发信（基于系统 `curl`，`notify_admin` / `notify_commenter` 两个开关，忘记密码也能发重置邮件）。
+- **扩展市场**：后台「外观 → 扩展市场」读取 `[market] index_url`（默认仓库里的 `catalog/index.json`），列出可装的主题 / 插件、检查版本更新，并支持按地址安装 zip（校验 `sha256`，配置 `[market] public_key` 后还用 `openssl` 验证签名，缺校验一律拒绝）。这里只做签名 + 目录 + 更新提示，不是商业插件生态。
+- **仍然不做**：多站点 / 多租户、商业插件市场、PHP 主题/插件直接执行；国际化（i18n）放在下一版本待办。
 
 写主题、写插件，或者想从 WordPress / Typecho 搬过来，可以看 [docs/theme-dev.md](docs/theme-dev.md) 和 [docs/plugin-dev.md](docs/plugin-dev.md)，里面有对照说明；最小的例子在 `examples/theme-mini` 和 `examples/plugin-demo`（常驻进程 + 回调示例）。评论广告过滤（对标 Akismet / SmartSpam）已内置为 `comment-guard`，启用即用；`examples/plugin-comment-guard` 是它的 Python 常驻写法参考。
 
@@ -210,7 +218,7 @@ bash scripts/e2e.sh                   # 端到端冒烟：起一个真实进程�
 
 ### 限制
 
-- 定位就是给个人用的单机单站博客，不做多站点、多租户，不接对象存储，也没有主题和插件市场。
+- 定位就是给个人用的单机单站博客，不做多站点、多租户、不接对象存储，也不做商业插件市场（「扩展市场」只是仓库里的 `catalog/index.json` 目录索引 + sha256 / 公钥验签 + 更新检查）；国际化尚未实现，列入待办。
 - 图片处理用的是纯 Rust 的 `image` 库，暂时不支持 AVIF。进程插件没有沙箱，WASM 也还没接上。
 - 静态页里的评论数是后台等 5 秒再重建的，刚发完评论，页面上的数字最多晚 5 秒左右才变。
 - 发布版编译时开了 `panic = "abort"`，程序一出异常就退出，靠 systemd 或容器的重启策略拉起来。

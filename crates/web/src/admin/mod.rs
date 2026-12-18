@@ -4,6 +4,7 @@
 //! （安全头 → 会话校验 → 权限 → CSRF → 业务 → 审计）。
 
 mod content;
+mod site;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -117,6 +118,7 @@ impl Actx {
             "revision_deleted" => "修订版本已删除",
             "token_revoked" => "令牌已撤销，使用它的请求会立即被拒绝",
             "token_expired" => "令牌已过期",
+            "installed" => "已下载并安装（插件默认未启用；主题请到主题页激活）",
             _ => "",
         };
         if text.is_empty() {
@@ -222,7 +224,11 @@ const NAV: &[(&str, &str, &str, &str)] = &[
     ("内容", "comments", "评论", "comments"),
     ("内容", "media", "媒体", "media"),
     ("外观", "themes", "主题", "themes"),
+    ("外观", "menu", "菜单", "themes"),
+    ("外观", "widgets", "小工具", "themes"),
     ("外观", "plugins", "插件", "plugins"),
+    ("外观", "types", "内容类型", "types"),
+    ("外观", "market", "扩展市场", "market"),
     ("系统", "users", "用户", "users"),
     ("系统", "options", "设置", "options"),
     ("系统", "tools", "工具", "tools"),
@@ -448,6 +454,29 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
             Ok(n) => content::post_edit(&a, "page", n).await,
             Err(_) => not_found(&a),
         },
+        // ---- 自定义内容类型（插件 filter.register 注册，后台地址 /admin/contents/<kind>）----
+        ("GET", ["contents", kind]) => content::posts_list(&a, kind).await,
+        ("GET", ["contents", kind, "new"]) => content::post_edit(&a, kind, 0).await,
+        ("GET", ["contents", kind, id]) => match id.parse::<i64>() {
+            Ok(n) => content::post_edit(&a, kind, n).await,
+            Err(_) => not_found(&a),
+        },
+        ("POST", ["contents", _kind, id, "delete"]) => match id.parse::<i64>() {
+            Ok(n) => content::post_delete(&mut a, n).await,
+            Err(_) => not_found(&a),
+        },
+        ("GET", ["contents", kind, id, "revisions"]) => match id.parse::<i64>() {
+            Ok(n) => content::post_revisions(&a, kind, n).await,
+            Err(_) => not_found(&a),
+        },
+        ("POST", ["contents", kind, id, "revisions", rid, "restore"]) => match (id.parse::<i64>(), rid.parse::<i64>()) {
+            (Ok(n), Ok(r)) => content::revision_restore(&mut a, kind, n, r).await,
+            _ => not_found(&a),
+        },
+        ("POST", ["contents", kind, id, "revisions", rid, "delete"]) => match (id.parse::<i64>(), rid.parse::<i64>()) {
+            (Ok(n), Ok(r)) => content::revision_delete(&mut a, kind, n, r).await,
+            _ => not_found(&a),
+        },
         ("POST", ["posts", "save"]) => content::post_save(&mut a).await,
         ("POST", ["posts", id, "delete"]) => match id.parse::<i64>() {
             Ok(n) => content::post_delete(&mut a, n).await,
@@ -499,11 +528,23 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
             Ok(n) => content::comment_delete(&mut a, n).await,
             Err(_) => not_found(&a),
         },
+        ("POST", ["comments", id, "edit"]) => match id.parse::<i64>() {
+            Ok(n) => content::comment_edit(&mut a, n).await,
+            Err(_) => not_found(&a),
+        },
+        ("POST", ["comments", id, "reply"]) => match id.parse::<i64>() {
+            Ok(n) => content::comment_reply(&mut a, n).await,
+            Err(_) => not_found(&a),
+        },
         // ---- 媒体 ----
         ("GET", ["media"]) => content::media_page(&a).await,
         ("POST", ["media", "upload"]) => content::media_upload(&mut a).await,
         ("POST", ["media", id, "delete"]) => match id.parse::<i64>() {
             Ok(n) => content::media_delete(&mut a, n).await,
+            Err(_) => not_found(&a),
+        },
+        ("POST", ["media", id, "meta"]) => match id.parse::<i64>() {
+            Ok(n) => content::media_meta_save(&mut a, n).await,
             Err(_) => not_found(&a),
         },
         // ---- 用户 ----
@@ -536,6 +577,15 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         ("POST", ["plugins", id, "toggle"]) => content::plugin_toggle(&mut a, id).await,
         ("POST", ["plugins", id, "delete"]) => content::plugin_delete(&mut a, id).await,
         ("POST", ["plugins", id, "settings", "save"]) => content::plugin_settings_save(&mut a, id).await,
+        // ---- 菜单 / 小工具 / 内容类型 / 扩展市场 ----
+        ("GET", ["menu"]) => site::menu_page(&a).await,
+        ("POST", ["menu", "save"]) => site::menu_save(&mut a).await,
+        ("GET", ["widgets"]) => site::widgets_page(&a).await,
+        ("POST", ["widgets", "save"]) => site::widgets_save(&mut a).await,
+        ("GET", ["types"]) => site::types_page(&a).await,
+        ("GET", ["market"]) => site::market_page(&a).await,
+        ("POST", ["market", "install"]) => site::market_install(&mut a).await,
+        ("POST", ["market", "check"]) => site::market_check(&mut a).await,
         // ---- 设置 ----
         ("GET", ["options"]) => content::options_page(&a).await,
         ("POST", ["options", "save"]) => content::options_save(&mut a).await,
@@ -977,12 +1027,28 @@ async fn forgot_submit(a: &mut Actx) -> Response {
                 user.id,
                 percent_encoding::utf8_percent_encode(&token, percent_encoding::NON_ALPHANUMERIC)
             );
-            if a.st.cfg.mail.smtp_host.trim().is_empty() {
-                // 未配置 SMTP：直接把链接显示出来（仅自建/开发环境合适），便于无邮件通道时完成重置
+            if a.st.cfg.mail.smtp_host.trim().is_empty() || user.mail.trim().is_empty() {
+                // 未配置 SMTP 或用户没有邮箱：直接把链接显示出来（仅自建/开发环境合适），便于无邮件通道时完成重置
                 link_html = format!(
-                    "<div class=\"card\"><p class=\"muted\">站点尚未配置 SMTP 邮件服务，以下为重置链接（30 分钟内有效）：</p><p class=\"code-line break\"><a href=\"{l}\">{l}</a></p></div>",
+                    "<div class=\"card\"><p class=\"muted\">站点尚未配置 SMTP 邮件服务（或该账号未填邮箱），以下为重置链接（30 分钟内有效）：</p><p class=\"code-line break\"><a href=\"{l}\">{l}</a></p></div>",
                     l = esc(&link)
                 );
+            } else {
+                // 0.8.0：配置了 SMTP 时发重置邮件（标题带站点名，正文含 30 分钟有效的重置链接）
+                let subject = format!("[{site_name}] 重置密码", site_name = site.get_or("site_name", "Pagella"));
+                let mail_body = format!(
+                    "你好 {name}：\n\n请在 30 分钟内打开以下链接重置密码：\n{link}\n\n如非本人操作，请忽略此邮件。\n",
+                    name = user.name,
+                    link = link
+                );
+                if let Err(e) = pagella_core::mail::send(&a.st.cfg.mail, &user.mail, &subject, &mail_body).await {
+                    tracing::warn!("发送重置密码邮件失败：{e}");
+                    link_html = format!(
+                        "<div class=\"card\"><p class=\"muted\">重置邮件发送失败（{err}），以下为重置链接（30 分钟内有效）：</p><p class=\"code-line break\"><a href=\"{l}\">{l}</a></p></div>",
+                        err = esc(&e),
+                        l = esc(&link)
+                    );
+                }
             }
         }
     }

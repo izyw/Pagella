@@ -30,6 +30,18 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.7.6 → 0.8.0：扩展能力大版本（schema 6，自动迁移）
+
+数据库 schema 从 5 升到 6：首次启动（Docker）或 `pagella migrate`（裸机）时先把 `blog.db` 备份为 `blog.db.bak`，再执行 `migrations/0006_extension_model.sql`。升级后的库不能被 0.7.6 及更早二进制打开（schema 6 > 5 会拒绝启动），回滚请恢复升级前的 `blog.db.bak`。
+
+- **迁移内容**：`contents` 解除 `type` 限制、`status` 增加 `scheduled`、新增 `sticky` 列与两个索引；`metas` 启用 `parent_id` 层级；新增 `entity_meta`、`plugin_tasks` 表；`media` 新增 `title / alt / caption`。全部为增量变更，既有文章、页面、分类、标签、评论与媒体原样保留（`sticky = 0`、`parent_id = 0`）。
+- **配置**：`config.toml` 新增可选段 `[market]`（`index_url`、`public_key`）与 `[mail]` 的 `notify_admin`（默认 `true`）、`notify_commenter`（默认 `false`）；旧配置不写也能启动（可对照 `etc/config.example.toml` 补齐）。
+- **系统依赖**：SMTP 发信、HTTPS 请求 / 下载与市场验签通过系统 `curl` / `openssl` 完成，裸机 Debian / Ubuntu 一般自带；日志提示缺少命令时执行 `apt install curl openssl`。Docker 镜像 `izyw/pagella:0.8.0` 已内置。
+- **插件**：旧插件完全兼容（`api = 1` 不变）；新钩子与 `api` 权限需在 `plugin.toml` 声明对应能力。升级后进入后台「插件」页重新加载或重启服务，以触发 `filter.register` 与 `lifecycle.install|upgrade`。
+- **主题**：旧模板完全兼容。默认主题导航改读 `menu('main')`（未在后台「外观 → 菜单」配置过时自动回退 `nav_links`，行为与之前一致）。已部署站点的 `usr/themes/default/` 不会被安装脚本覆盖，如需新版默认主题的 OG / JSON-LD 与小工具区，可手动覆盖模板或重新上传默认主题 zip。
+- **Docker**：换镜像 `izyw/pagella:0.8.0` 后重建容器即可，入口脚本启动时自动迁移。
+- **裸机**：替换 `/opt/pagella/bin/pagella` 后执行 `sudo -u pagella /opt/pagella/bin/pagella migrate`（或直接 `systemctl restart pagella`，首启同样自动迁移）。旧版本二进制与 release 包仍可在 GitHub Releases 下载用于回滚。
+
 ## 0.7.5 → 0.7.6：安装包压缩改为 xz（无数据库迁移 / 无目录变化）
 
 数据库 schema 仍为 5、插件接口仍为 1、目录结构、配置文件与钩子完全不变；`pagella --version` 为 `0.7.6`。

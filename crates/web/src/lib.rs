@@ -11,8 +11,10 @@ pub mod content_write;
 pub mod http_util;
 pub mod import;
 pub mod media;
+pub mod notify;
 pub mod public;
 pub mod render_public;
+pub mod site_ext;
 pub mod static_pages;
 
 use std::collections::HashMap;
@@ -374,13 +376,14 @@ impl AppState {
         )
         .with_context(|| format!("加载主题失败（激活主题 {active_theme}）"))?;
         let plugins = PluginEngine::new(plugins_dir.clone(), data_dir.clone());
+        plugins.set_mail(cfg.mail.clone());
         let enabled = plugins.reload(&db).await?;
         tracing::info!("插件：已启用且可执行 {enabled} 个");
         let cache = PageCache::new(cfg.cache.cache_max_bytes);
         let pw_permits = cfg.security.argon2_max_concurrency.clamp(1, 64);
         let (comment_tx, comment_rx) = tokio::sync::mpsc::channel::<CommentJob>(1024);
         tokio::spawn(comment_writer_loop(db.clone(), comment_rx));
-        Ok(Arc::new(AppState {
+        let state = Arc::new(AppState {
             comment_tx,
             cfg,
             db,
@@ -410,7 +413,11 @@ impl AppState {
             req_counter: AtomicU64::new(0),
             stats: Metrics::default(),
             mem: Mutex::new(MemState::default()),
-        }))
+        });
+        // 插件注册表镜像（自定义类型/分类法/定时任务）+ 主题受控数据后端（持弱引用，避免状态环）。
+        site_ext::refresh_registry(&state);
+        state.themes.set_backend(site_ext::theme_backend(&state));
+        Ok(state)
     }
 
     pub fn site_opts(&self) -> Arc<SiteOptions> {
@@ -536,7 +543,9 @@ impl AppState {
     }
 
     pub async fn reload_plugins(&self) -> Result<usize> {
-        self.plugins.reload(&self.db).await
+        let n = self.plugins.reload(&self.db).await?;
+        site_ext::refresh_registry(self);
+        Ok(n)
     }
 
     /// 内容级评论版本号（moka 缓存键的一部分）。未评论过的内容为 0。
@@ -617,16 +626,63 @@ impl AppState {
     /// 缓存与内存状态维护：推进 moka 异步淘汰/TTL 回收 + 清理限频表。由 `serve` 后台每 5 秒调用一次。
     /// `tick` 为从 0 开始的维护序号：堆回收（Barrier 聚齐全部工作线程 + 每线程 `mi_collect`）较贵，
     /// 从每 5 秒一次降为每 60 秒一次（`tick % 12 == 0`），其余轻量维护仍每 5 秒执行。
-    pub async fn maintenance(&self, tick: u64) {
+    pub async fn maintenance(self: &Arc<Self>, tick: u64) {
         self.flush_views().await;
         self.cache.run_pending_tasks().await;
         public::maintain_share_cache().await;
         public::maintain_media_cache().await;
+        self.run_due_tasks().await;
         self.prune_mem_state();
         if tick % 12 == 0 {
             // 高压后主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
             // 需要在各 tokio 工作线程上分别 collect 才能 decommit 归还给系统。
             collect_worker_heaps().await;
+        }
+    }
+
+    /// 到点事件：定时内容转发布（并发 `action.post.published`）与插件任务（`action.cron.task`）。
+    /// 由维护循环每 5 秒调用；无到期项时仅两次轻量索引查询。
+    pub async fn run_due_tasks(self: &Arc<Self>) {
+        let ts = now();
+        match repo::publish_due_scheduled(&self.db, ts).await {
+            Ok(rows) if !rows.is_empty() => {
+                let _ = self.bump_epoch().await;
+                let site = self.site_opts();
+                for c in &rows {
+                    let rels = repo::rels_for_content(&self.db, c.id).await.unwrap_or_default();
+                    let url = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
+                    let ev = serde_json::json!({
+                        "post_id": c.id, "id": c.id, "type": c.r#type, "title": c.title,
+                        "slug": c.slug, "url": url, "status": "publish", "ts": ts,
+                    });
+                    self.plugins.run_action("action.post.published", &self.db, &ev.to_string()).await;
+                }
+                // 新发布内容可能出现新链接/新归档页：整体轮换静态目录后全量重建，避免旧目录残留。
+                let _ = static_pages::rotate_to_old(self);
+                self.spawn_static_rebuild();
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("定时发布检查失败: {e:#}"),
+        }
+        match repo::task_due(&self.db, ts, 20).await {
+            Ok(tasks) if !tasks.is_empty() => {
+                for t in tasks {
+                    let (registered, name) = match t.name.strip_prefix("reg:") {
+                        Some(n) => (true, n),
+                        None => (false, t.name.as_str()),
+                    };
+                    let input = serde_json::json!({
+                        "name": name, "registered": registered, "payload": t.payload,
+                        "due_at": t.due_at, "interval_sec": t.interval_sec,
+                    });
+                    self.plugins.run_action("action.cron.task", &self.db, &input.to_string()).await;
+                    if let Err(e) = repo::task_after_run(&self.db, &t.plugin_id, &t.name, t.interval_sec, ts).await {
+                        tracing::warn!("推进插件任务失败（{} / {}）: {e:#}", t.plugin_id, name);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!("读取到期插件任务失败: {e:#}"),
         }
     }
 

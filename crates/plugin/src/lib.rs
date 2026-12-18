@@ -14,9 +14,11 @@
 //! （WASM 组件运行时尚未接入）。
 
 pub mod comment_guard;
+pub mod ext;
 pub mod httpc;
 pub mod manifest;
 pub mod process;
+pub mod registry;
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,6 +29,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use pagella_core::config::MailConfig;
 use pagella_core::db::Db;
 use pagella_core::repo;
 use pagella_core::util::{extract_zip_safe, now, random_hex};
@@ -52,10 +55,12 @@ pub struct HostCtx {
     pub caps: HashSet<String>,
     pub data_dir: PathBuf,
     pub site: String,
+    /// SMTP 配置（`None` 或未填 `smtp_host` 时 `mail_send` 回退到插件 outbox）。
+    pub mail: Option<MailConfig>,
 }
 
 impl HostCtx {
-    fn require(&self, cap: &str) -> Result<(), String> {
+    pub(crate) fn require(&self, cap: &str) -> Result<(), String> {
         if self.caps.contains(cap) {
             Ok(())
         } else {
@@ -184,12 +189,42 @@ impl HostApi for HostCtx {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.require("mail")?;
-            // 当前构建未链接 SMTP 客户端：邮件写入插件 outbox（kv JSONL，上限 50 条）并记日志。
+            let smtp_ready = self
+                .mail
+                .as_ref()
+                .map(|c| !c.smtp_host.trim().is_empty())
+                .unwrap_or(false);
+            let mut smtp_err: Option<String> = None;
+            if smtp_ready {
+                let cfg = self.mail.as_ref().unwrap();
+                match pagella_core::mail::send(cfg, to, subject, body).await {
+                    Ok(()) => {
+                        append_plugin_log(
+                            &self.data_dir,
+                            &self.plugin_id,
+                            "info",
+                            &format!("mail-send（SMTP 已发送）to={to} subject={subject}"),
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        append_plugin_log(
+                            &self.data_dir,
+                            &self.plugin_id,
+                            "error",
+                            &format!("mail-send 经 SMTP 发送失败，回退 outbox：{e}"),
+                        );
+                        smtp_err = Some(e);
+                    }
+                }
+            }
+            // 未配置 SMTP（或 SMTP 失败）：邮件写入插件 outbox（kv JSONL，上限 50 条）并记日志。
             let rec = serde_json::json!({
                 "ts": now(),
                 "to": to,
                 "subject": subject,
                 "body": body,
+                "smtp_error": smtp_err,
             });
             let line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
             let mut lines: Vec<String> = match repo::kv_get(&self.db, &self.plugin_id, "outbox")
@@ -207,13 +242,22 @@ impl HostApi for HostCtx {
             repo::kv_set(&self.db, &self.plugin_id, "outbox", &lines.join("\n"), 0)
                 .await
                 .map_err(|e| e.to_string())?;
-            append_plugin_log(
-                &self.data_dir,
-                &self.plugin_id,
-                "info",
-                &format!("mail-send（未配置 SMTP，已写入 outbox）to={to} subject={subject}"),
-            );
+            if smtp_err.is_none() {
+                append_plugin_log(
+                    &self.data_dir,
+                    &self.plugin_id,
+                    "info",
+                    &format!("mail-send（未配置 SMTP，已写入 outbox）to={to} subject={subject}"),
+                );
+            }
             Ok(())
+        })
+    }
+
+    fn extended<'a>(&'a self, op: &'a str, args_json: &'a str) -> BoxFut<'a, Result<String, String>> {
+        Box::pin(async move {
+            let args: serde_json::Value = serde_json::from_str(args_json).unwrap_or(serde_json::Value::Null);
+            ext::call(self, op, &args).await
         })
     }
 
@@ -509,17 +553,25 @@ pub struct PluginEngine {
     plugins_dir: PathBuf,
     data_dir: PathBuf,
     state: RwLock<Arc<PluginSet>>,
+    /// SMTP 配置（启动/配置重载时由宿主注入，供 `mail_send` 使用）。
+    mail: RwLock<Option<MailConfig>>,
+    /// 最近一次 reload 合并出的插件注册表（自定义类型 / 分类法 / 定时）。
+    registry: RwLock<registry::Registrations>,
 }
 
 /// 钩子→所需 capability；无特殊要求返回 None。
 pub fn hook_required_cap(hook: &str) -> Option<&'static str> {
     match hook {
-        sdk::HOOK_ACTION_CRON_DAILY | sdk::HOOK_ACTION_CRON_HOURLY => Some("cron"),
+        sdk::HOOK_ACTION_CRON_DAILY
+        | sdk::HOOK_ACTION_CRON_HOURLY
+        | sdk::HOOK_ACTION_CRON_TASK => Some("cron"),
+        sdk::HOOK_API_ROUTE => Some("api"),
         sdk::HOOK_ADMIN_PAGE
         | sdk::HOOK_FILTER_ADMIN_HEAD
         | sdk::HOOK_FILTER_ADMIN_FOOTER
         | sdk::HOOK_FILTER_ADMIN_MENU
-        | sdk::HOOK_FILTER_ADMIN_POST_FORM => Some("admin_page"),
+        | sdk::HOOK_FILTER_ADMIN_POST_FORM
+        | sdk::HOOK_FILTER_ADMIN_POST_SAVE => Some("admin_page"),
         _ => None,
     }
 }
@@ -530,7 +582,19 @@ impl PluginEngine {
             plugins_dir,
             data_dir,
             state: RwLock::new(Arc::new(PluginSet { entries: Vec::new(), hooks: HashSet::new() })),
+            mail: RwLock::new(None),
+            registry: RwLock::new(registry::Registrations::default()),
         }
+    }
+
+    /// 注入 SMTP 配置（`Config.mail`），在启动与保存配置后调用。
+    pub fn set_mail(&self, mail: MailConfig) {
+        *self.mail.write().unwrap_or_else(|e| e.into_inner()) = Some(mail);
+    }
+
+    /// 当前插件注册表（自定义内容类型 / 分类法 / 定时任务）快照。
+    pub fn registrations(&self) -> registry::Registrations {
+        self.registry.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// 扫描插件目录并读取 options 中的启用状态与设置。返回已启用且可执行的插件数。
@@ -606,7 +670,90 @@ impl PluginEngine {
         for e in entries.iter().filter(|e| e.enabled && e.handler.is_some()) {
             hooks.extend(e.manifest.hooks.iter().cloned());
         }
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PluginSet { entries, hooks });
+        let site_json = self.site_json(db).await;
+        let mail_cfg = self.mail.read().unwrap_or_else(|e| e.into_inner()).clone();
+        // filter.register：收集各启用插件声明的自定义内容类型 / 分类法 / 定时任务
+        let mut raw: Vec<(String, String)> = Vec::new();
+        for e in entries.iter().filter(|e| e.enabled && e.handler.is_some()) {
+            if !e.manifest.hooks.iter().any(|h| h == sdk::HOOK_FILTER_REGISTER) {
+                continue;
+            }
+            let Some(handler) = e.handler.as_ref() else { continue };
+            let host = HostCtx {
+                db: db.clone(),
+                plugin_id: e.manifest.id.clone(),
+                settings: e.settings.clone(),
+                caps: e.caps.clone(),
+                data_dir: self.data_dir.clone(),
+                site: site_json.clone(),
+                mail: mail_cfg.clone(),
+            };
+            let limit = e.call_timeout_ms();
+            match tokio::time::timeout(
+                Duration::from_millis(limit),
+                handler.call(&host, sdk::HOOK_FILTER_REGISTER, "{}"),
+            )
+            .await
+            {
+                Ok(Ok(Some(out))) => raw.push((e.manifest.id.clone(), out)),
+                Ok(Err(err)) => {
+                    tracing::warn!("插件 {} filter.register 返回错误: {err}", e.manifest.id)
+                }
+                Ok(Ok(None)) => {}
+                Err(_) => tracing::warn!("插件 {} filter.register 超时", e.manifest.id),
+            }
+        }
+        let (regs, per) = registry::merge_registrations(&raw);
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = regs;
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PluginSet { entries: entries.clone(), hooks });
+
+        // 注册定时任务重建：先清掉旧的 reg:* 任务，再按本次注册结果写入；停用插件的全部任务取消
+        let _ = repo::task_clear_registered(db).await;
+        let t0 = now();
+        for (pid, r) in &per {
+            for c in &r.crons {
+                let _ = repo::task_upsert(
+                    db,
+                    pid,
+                    &format!("reg:{}", c.name),
+                    t0 + c.interval_sec,
+                    c.interval_sec,
+                    "{}",
+                )
+                .await;
+            }
+        }
+        for e in entries.iter().filter(|e| !(e.enabled && e.handler.is_some())) {
+            if e.builtin {
+                continue;
+            }
+            let _ = repo::task_cancel_all(db, &e.manifest.id).await;
+        }
+        // 生命周期：首次启用 → lifecycle.install；版本变化 → lifecycle.upgrade（每插件只触发一次）
+        let opts2 = repo::opt_all(db).await.unwrap_or_default();
+        for e in entries.iter().filter(|e| e.enabled && e.handler.is_some()) {
+            let id = &e.manifest.id;
+            let installed = opts2
+                .get(&format!("plugin.{id}.installed"))
+                .map(|v| v == "1")
+                .unwrap_or(false);
+            let prev_ver = opts2.get(&format!("plugin.{id}.version")).cloned().unwrap_or_default();
+            if !installed {
+                let inp = serde_json::json!({"plugin_id": id, "version": e.manifest.version}).to_string();
+                let _ = self.invoke_one(e, sdk::HOOK_LIFECYCLE_INSTALL, &inp, db, &site_json).await;
+                let _ = repo::opt_set(db, &format!("plugin.{id}.installed"), "1").await;
+                let _ = repo::opt_set(db, &format!("plugin.{id}.version"), &e.manifest.version).await;
+            } else if prev_ver != e.manifest.version {
+                let inp = serde_json::json!({
+                    "plugin_id": id,
+                    "from_version": prev_ver,
+                    "to_version": e.manifest.version,
+                })
+                .to_string();
+                let _ = self.invoke_one(e, sdk::HOOK_LIFECYCLE_UPGRADE, &inp, db, &site_json).await;
+                let _ = repo::opt_set(db, &format!("plugin.{id}.version"), &e.manifest.version).await;
+            }
+        }
         Ok(n)
     }
 
@@ -767,6 +914,7 @@ impl PluginEngine {
             "version": pagella_core::version::APP_VERSION,
             "theme": opts.get("theme").cloned().unwrap_or_else(|| "default".to_string()),
             "timezone": opts.get("site_timezone").cloned().unwrap_or_else(|| "UTC".to_string()),
+            "permalink_pattern": opts.get("permalink_pattern").cloned().unwrap_or_else(|| "/{slug}/".to_string()),
         });
         v.to_string()
     }
@@ -818,6 +966,7 @@ impl PluginEngine {
             caps: e.caps.clone(),
             data_dir: self.data_dir.clone(),
             site: site_json.to_string(),
+            mail: self.mail.read().unwrap_or_else(|e| e.into_inner()).clone(),
         };
         let limit_ms = e.call_timeout_ms();
         match tokio::time::timeout(
@@ -892,6 +1041,132 @@ impl PluginEngine {
         }
         let site = self.site_json(db).await;
         self.invoke_one(e, sdk::HOOK_ADMIN_PAGE, input, db, &site).await
+    }
+
+    /// `filter.theme_region`：拼接指定主题区域的插件输出 HTML（按插件 id 顺序链式累积）。
+    pub async fn run_theme_region(&self, db: &Db, name: &str, extra: &serde_json::Value) -> String {
+        if !self.has_hook(sdk::HOOK_FILTER_THEME_REGION) {
+            return String::new();
+        }
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut site: Option<String> = None;
+        let mut cur = String::new();
+        for e in set.entries.iter() {
+            if !(e.enabled && e.handler.is_some()) {
+                continue;
+            }
+            if !e.manifest.hooks.iter().any(|h| h == sdk::HOOK_FILTER_THEME_REGION) {
+                continue;
+            }
+            if site.is_none() {
+                site = Some(self.site_json(db).await);
+            }
+            let mut inp = serde_json::Map::new();
+            inp.insert("name".into(), serde_json::json!(name));
+            inp.insert("html".into(), serde_json::json!(cur));
+            if let Some(o) = extra.as_object() {
+                for (k, v) in o {
+                    inp.insert(k.clone(), v.clone());
+                }
+            }
+            let input = serde_json::Value::Object(inp).to_string();
+            let site_s = site.clone().unwrap_or_default();
+            if let Some(out) = self.invoke_one(e, sdk::HOOK_FILTER_THEME_REGION, &input, db, &site_s).await {
+                let next = match serde_json::from_str::<serde_json::Value>(&out) {
+                    Ok(serde_json::Value::Object(map)) => map
+                        .get("html")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    Ok(serde_json::Value::String(s)) => Some(s),
+                    _ => Some(out),
+                };
+                if let Some(n) = next {
+                    cur = n;
+                }
+            }
+        }
+        cur
+    }
+
+    /// `filter.admin_post_save`：收集后台元盒字段（input `{post_id,type,status,fields}` → 输出 `{"fields": {…}}`）。
+    pub async fn admin_post_save_fields(
+        &self,
+        db: &Db,
+        post_id: i64,
+        kind: &str,
+        status: &str,
+        base_fields: &std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, String> {
+        let mut out_fields = base_fields.clone();
+        if !self.has_hook(sdk::HOOK_FILTER_ADMIN_POST_SAVE) {
+            return out_fields;
+        }
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut site: Option<String> = None;
+        for e in set.entries.iter() {
+            if !(e.enabled && e.handler.is_some()) {
+                continue;
+            }
+            if !e.manifest.hooks.iter().any(|h| h == sdk::HOOK_FILTER_ADMIN_POST_SAVE) {
+                continue;
+            }
+            if site.is_none() {
+                site = Some(self.site_json(db).await);
+            }
+            let input = serde_json::json!({
+                "post_id": post_id,
+                "type": kind,
+                "status": status,
+                "fields": out_fields,
+            })
+            .to_string();
+            let site_s = site.clone().unwrap_or_default();
+            if let Some(out) = self.invoke_one(e, sdk::HOOK_FILTER_ADMIN_POST_SAVE, &input, db, &site_s).await {
+                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&out) {
+                    if let Some(serde_json::Value::Object(fs)) = map.get("fields") {
+                        for (k, v) in fs {
+                            let val = match v {
+                                serde_json::Value::String(x) => x.clone(),
+                                serde_json::Value::Null => String::new(),
+                                other => other.to_string(),
+                            };
+                            out_fields.insert(k.clone(), val);
+                        }
+                    }
+                }
+            }
+        }
+        out_fields
+    }
+
+    /// `api.route`：调用插件的 JSON API 处理器（需启用、声明 `api` 权限并挂载该钩子）。
+    pub async fn api_route(&self, id: &str, db: &Db, input: &str) -> Option<String> {
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let e = set.entries.iter().find(|e| e.manifest.id == id)?;
+        if !e.enabled || e.handler.is_none() || !e.caps.contains("api") {
+            return None;
+        }
+        if !e.manifest.hooks.iter().any(|h| h == sdk::HOOK_API_ROUTE) {
+            return None;
+        }
+        let site = self.site_json(db).await;
+        self.invoke_one(e, sdk::HOOK_API_ROUTE, input, db, &site).await
+    }
+
+    /// 卸载插件：先触发 `lifecycle.uninstall`（仍启用时），再删目录、清任务与插件选项。
+    pub async fn uninstall_plugin(&self, id: &str, db: &Db) -> Result<()> {
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(e) = set.entries.iter().find(|e| e.manifest.id == id) {
+            if e.enabled && e.handler.is_some() {
+                let site = self.site_json(db).await;
+                let inp = serde_json::json!({"plugin_id": id}).to_string();
+                let _ = self.invoke_one(e, sdk::HOOK_LIFECYCLE_UNINSTALL, &inp, db, &site).await;
+            }
+        }
+        self.delete_plugin(id)?;
+        let _ = repo::task_cancel_all(db, id).await;
+        let _ = repo::opt_delete_prefix(db, &format!("plugin.{id}.")).await;
+        Ok(())
     }
 }
 

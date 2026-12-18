@@ -179,6 +179,11 @@ pub struct ThemeFile {
     pub editable: bool,
 }
 
+/// 主题宿主桥（0.8.0）：`(op, args_json) -> result_json`。
+/// 由 Web 层注入（连接数据库与插件系统），主题模板里的数据函数经此受控取数：
+/// `query_posts` / `get_post` / `query_terms` / `get_user` / `theme_region` / `widget_area`。
+pub type ThemeBackend = std::sync::Arc<dyn Fn(&str, &str) -> Result<String, String> + Send + Sync>;
+
 /// 已构建好的主题运行时（模板环境 + 合并后的设置）。
 pub struct ThemeRuntime {
     pub slug: String,
@@ -224,6 +229,8 @@ pub struct ThemeEngine {
     site_url_base: String,
     site_tz: String,
     state: RwLock<Arc<ThemeRuntime>>,
+    /// 宿主桥（AppState 构建后注入；未注入时数据函数返回明确错误）。
+    backend: Arc<RwLock<Option<ThemeBackend>>>,
 }
 
 impl ThemeEngine {
@@ -257,6 +264,7 @@ impl ThemeEngine {
                 dirs: Vec::new(),
                 env: Environment::new(),
             })),
+            backend: Arc::new(RwLock::new(None)),
         };
         match engine.build_runtime(active_slug, overrides) {
             Ok(rt) => {
@@ -278,6 +286,11 @@ impl ThemeEngine {
 
     pub fn runtime(&self) -> Arc<ThemeRuntime> {
         self.state.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 注入主题宿主桥（Web 层启动时调用一次；对之后构建的所有运行时生效）。
+    pub fn set_backend(&self, backend: ThemeBackend) {
+        *self.backend.write().unwrap_or_else(|e| e.into_inner()) = Some(backend);
     }
 
     /// 按 slug 构建独立运行时（不替换当前启用主题；用于校验、预览与测试）。
@@ -573,6 +586,113 @@ impl ThemeEngine {
             env.add_function("has_setting", move |key: String| -> bool { keys.contains(&key) });
         }
 
+        // ---- 受控数据函数（0.8.0，经宿主桥查询，失败返回模板错误） ----
+        let make_backend_call = {
+            let backend = self.backend.clone();
+            move |op: &'static str, args: String| -> Result<minijinja::Value, minijinja::Error> {
+                let b = backend
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            format!("主题函数 {op} 不可用：宿主未接入数据后端"),
+                        )
+                    })?;
+                let out = b(op, &args).map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("{op} 失败: {e}"))
+                })?;
+                let v: serde_json::Value = serde_json::from_str(&out).map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("{op} 返回非 JSON: {e}"))
+                })?;
+                Ok(minijinja::Value::from_serialize(&v))
+            }
+        };
+        let backend_value_args = |args: &minijinja::Value| -> String {
+            // 允许对象 / 关键字参数 / 数字 / 字符串 / 无参
+            let js: serde_json::Value = serde_json::to_value(args).unwrap_or(serde_json::Value::Null);
+            match js {
+                serde_json::Value::Object(_) => js.to_string(),
+                serde_json::Value::Number(n) => serde_json::json!({"id": n}).to_string(),
+                serde_json::Value::String(s) => serde_json::json!({"slug": s}).to_string(),
+                serde_json::Value::Null => "{}".to_string(),
+                other => other.to_string(),
+            }
+        };
+        {
+            let call = make_backend_call.clone();
+            let conv = backend_value_args.clone();
+            env.add_function("query_posts", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                call("query_posts", conv(&args))
+            });
+        }
+        {
+            let call = make_backend_call.clone();
+            let conv = backend_value_args.clone();
+            env.add_function("get_post", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                call("get_post", conv(&args))
+            });
+        }
+        {
+            let call = make_backend_call.clone();
+            let conv = backend_value_args.clone();
+            env.add_function("query_terms", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                call("query_terms", conv(&args))
+            });
+        }
+        {
+            let call = make_backend_call.clone();
+            let conv = backend_value_args.clone();
+            env.add_function("get_terms", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                call("query_terms", conv(&args))
+            });
+        }
+        {
+            let call = make_backend_call.clone();
+            let conv = backend_value_args.clone();
+            env.add_function("get_user", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                call("get_user", conv(&args))
+            });
+        }
+        {
+            let call = make_backend_call.clone();
+            env.add_function("theme_region", move |name: String, args: Option<minijinja::Value>| -> Result<minijinja::Value, minijinja::Error> {
+                let mut obj = match args.as_ref().map(|a| serde_json::to_value(a).unwrap_or(serde_json::Value::Null)) {
+                    Some(serde_json::Value::Object(m)) => m,
+                    _ => serde_json::Map::new(),
+                };
+                obj.insert("name".into(), serde_json::Value::String(name));
+                let v = call("theme_region", serde_json::Value::Object(obj).to_string())?;
+                let html = v
+                    .get_attr("html")
+                    .ok()
+                    .and_then(|h| h.as_str().map(|x| x.to_string()))
+                    .unwrap_or_default();
+                Ok(minijinja::Value::from_safe_string(html))
+            });
+        }
+        {
+            let call = make_backend_call.clone();
+            env.add_function("widget_area", move |name: String| -> Result<minijinja::Value, minijinja::Error> {
+                let v = call("widget_area", serde_json::json!({"name": name}).to_string())?;
+                let html = v
+                    .get_attr("html")
+                    .ok()
+                    .and_then(|h| h.as_str().map(|x| x.to_string()))
+                    .unwrap_or_default();
+                Ok(minijinja::Value::from_safe_string(html))
+            });
+        }
+
+        {
+            let call = make_backend_call.clone();
+            env.add_function("menu", move |name: Option<String>| -> Result<minijinja::Value, minijinja::Error> {
+                let n = name.unwrap_or_else(|| "main".to_string());
+                call("menu", serde_json::json!({"name": n}).to_string())
+            });
+        }
+
         Ok(ThemeRuntime {
             slug: slug_owned,
             manifest,
@@ -758,6 +878,7 @@ impl ThemeEngine {
                     dirs: Vec::new(),
                     env: Environment::new(),
                 })),
+                backend: self.backend.clone(),
             };
             if let Err(e) = engine.validate_for_activation(&slug) {
                 let _ = fs::remove_dir_all(&dest);

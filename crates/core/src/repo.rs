@@ -78,6 +78,20 @@ pub async fn opt_set(db: &Db, name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// 删除名称以 `prefix` 开头的全部选项（卸载插件时清理 `plugin.<id>.` 配置）。
+pub async fn opt_delete_prefix(db: &Db, prefix: &str) -> Result<u64> {
+    let _g = db.write().await;
+    let pat = format!(
+        "{}%",
+        prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    );
+    let r = sqlx::query("DELETE FROM options WHERE name LIKE ? ESCAPE '\\'")
+        .bind(pat)
+        .execute(&db.pool)
+        .await?;
+    Ok(r.rows_affected())
+}
+
 pub async fn opt_set_many(db: &Db, pairs: &[(String, String)]) -> Result<()> {
     let _g = db.write().await;
     let mut conn = db.pool.acquire().await?;
@@ -275,6 +289,8 @@ pub struct ContentUpdate {
     pub sort_order: i64,
     pub cover_media_id: Option<i64>,
     pub url_path: String,
+    /// 发布时间（编辑定时内容时可改；更新写回 created_at）。
+    pub created_at: i64,
     pub modified_at: i64,
 }
 
@@ -310,7 +326,7 @@ pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
 pub async fn content_update(db: &Db, id: i64, c: &ContentUpdate) -> Result<()> {
     let _g = db.write().await;
     sqlx::query(
-        "UPDATE contents SET title=?, title_raw=?, slug=?, status=?, text=?, html=?, html_hash=?, excerpt=?, allow_comment=?, password=?, template=?, sort_order=?, cover_media_id=?, url_path=?, modified_at=? WHERE id=?",
+        "UPDATE contents SET title=?, title_raw=?, slug=?, status=?, text=?, html=?, html_hash=?, excerpt=?, allow_comment=?, password=?, template=?, sort_order=?, cover_media_id=?, url_path=?, created_at=?, modified_at=? WHERE id=?",
     )
     .bind(&c.title)
     .bind(&c.title_raw)
@@ -326,6 +342,7 @@ pub async fn content_update(db: &Db, id: i64, c: &ContentUpdate) -> Result<()> {
     .bind(c.sort_order)
     .bind(c.cover_media_id)
     .bind(&c.url_path)
+    .bind(c.created_at)
     .bind(c.modified_at)
     .bind(id)
     .execute(&db.pool)
@@ -497,6 +514,9 @@ pub struct QueryArgs {
     /// newest（默认）| oldest | views
     #[serde(default)]
     pub sort: String,
+    /// 置顶优先（首页列表为 true：`sticky DESC` 排在最前）。
+    #[serde(default)]
+    pub sticky_first: bool,
 }
 
 impl QueryArgs {
@@ -513,11 +533,22 @@ impl QueryArgs {
         sql
     }
     fn order_by(&self, p: &str) -> String {
-        let (c, id, views) = (format!("{p}created_at"), format!("{p}id"), format!("{p}views"));
-        match self.sort.as_str() {
+        let (c, id, views, sticky) = (
+            format!("{p}created_at"),
+            format!("{p}id"),
+            format!("{p}views"),
+            format!("{p}sticky"),
+        );
+        let newest = format!("{c} DESC, {id} DESC");
+        let base = match self.sort.as_str() {
             "oldest" => format!("{c} ASC, {id} ASC"),
             "views" => format!("{views} DESC, {c} DESC, {id} DESC"),
-            _ => format!("{c} DESC, {id} DESC"),
+            _ => newest.clone(),
+        };
+        if self.sticky_first && (self.sort.is_empty() || self.sort == "newest") {
+            format!("{sticky} DESC, {base}")
+        } else {
+            base
         }
     }
 }
@@ -811,7 +842,67 @@ pub async fn meta_update(db: &Db, id: i64, name: &str, slug: &str, description: 
 
 pub async fn meta_delete(db: &Db, id: i64) -> Result<()> {
     let _g = db.write().await;
+    sqlx::query("UPDATE metas SET parent_id = 0 WHERE parent_id = ?").bind(id).execute(&db.pool).await?;
     sqlx::query("DELETE FROM metas WHERE id = ?").bind(id).execute(&db.pool).await?;
+    Ok(())
+}
+
+/// 直接子术语（按 type + parent_id）。
+pub async fn meta_children(db: &Db, r#type: &str, parent_id: i64) -> Result<Vec<Meta>> {
+    Ok(sqlx::query_as::<_, Meta>(
+        "SELECT * FROM metas WHERE type = ? AND parent_id = ? ORDER BY sort_order ASC, id ASC",
+    )
+    .bind(r#type)
+    .bind(parent_id)
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// 带父级的术语创建（parent_id = 0 表示顶级）。
+pub async fn meta_create_full(
+    db: &Db,
+    name: &str,
+    slug: &str,
+    r#type: &str,
+    description: &str,
+    sort_order: i64,
+    parent_id: i64,
+) -> Result<i64> {
+    let _g = db.write().await;
+    let res = sqlx::query(
+        "INSERT INTO metas(name, slug, type, description, count, sort_order, parent_id) VALUES(?,?,?,?,0,?,?)",
+    )
+    .bind(name)
+    .bind(slug)
+    .bind(r#type)
+    .bind(description)
+    .bind(sort_order)
+    .bind(parent_id)
+    .execute(&db.pool)
+    .await?;
+    Ok(res.last_insert_rowid())
+}
+
+/// 带父级的术语更新。
+pub async fn meta_update_full(
+    db: &Db,
+    id: i64,
+    name: &str,
+    slug: &str,
+    description: &str,
+    sort_order: i64,
+    parent_id: i64,
+) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("UPDATE metas SET name = ?, slug = ?, description = ?, sort_order = ?, parent_id = ? WHERE id = ?")
+        .bind(name)
+        .bind(slug)
+        .bind(description)
+        .bind(sort_order)
+        .bind(parent_id)
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
     Ok(())
 }
 
@@ -999,6 +1090,17 @@ pub struct CommentInput {
     pub agent: String,
     pub text: String,
     pub status: String,
+}
+
+/// 管理员编辑评论正文（只改 text，不改状态/作者/时间）。
+pub async fn comment_set_text(db: &Db, id: i64, text: &str) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("UPDATE comments SET text = ? WHERE id = ?")
+        .bind(text)
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn comment_insert(db: &Db, c: &CommentInput) -> Result<i64> {
@@ -1267,6 +1369,19 @@ pub async fn media_list(db: &Db, limit: i64, offset: i64) -> Result<(Vec<Media>,
 
 pub async fn media_by_id(db: &Db, id: i64) -> Result<Option<Media>> {
     Ok(sqlx::query_as::<_, Media>("SELECT * FROM media WHERE id = ?").bind(id).fetch_optional(&db.pool).await?)
+}
+
+/// 更新媒体元数据（标题 / 替代文本 / 说明）。
+pub async fn media_update_meta(db: &Db, id: i64, title: &str, alt: &str, caption: &str) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("UPDATE media SET title = ?, alt = ?, caption = ? WHERE id = ?")
+        .bind(title)
+        .bind(alt)
+        .bind(caption)
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn media_delete(db: &Db, id: i64) -> Result<()> {
@@ -2009,6 +2124,418 @@ pub async fn revision_snapshot(
     }
 }
 
+// ================= schema 6：扩展模型（置顶 / 定时 / 作者 / 二级分类 / 实体元数据 / 插件任务） =================
+
+/// 置顶开关（不影响内容修改时间）。
+pub async fn content_set_sticky(db: &Db, id: i64, sticky: bool) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("UPDATE contents SET sticky = ? WHERE id = ?")
+        .bind(if sticky { 1 } else { 0 })
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
+
+/// 到点的定时内容（status='scheduled' 且 created_at <= ts）转为发布，返回转发布的旧行（status 已改为 publish）。
+pub async fn publish_due_scheduled(db: &Db, ts: i64) -> Result<Vec<Content>> {
+    let _g = db.write().await;
+    let mut conn = db.pool.acquire().await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+    let res = async {
+        let rows = sqlx::query_as::<_, Content>(
+            "SELECT * FROM contents WHERE status = 'scheduled' AND created_at <= ? ORDER BY created_at ASC, id ASC LIMIT 100",
+        )
+        .bind(ts)
+        .fetch_all(&mut *conn)
+        .await?;
+        for c in &rows {
+            sqlx::query("UPDATE contents SET status = 'publish', modified_at = ? WHERE id = ?")
+                .bind(ts)
+                .bind(c.id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Ok::<Vec<Content>, sqlx::Error>(rows)
+    }
+    .await;
+    match res {
+        Ok(mut rows) => {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+            for c in rows.iter_mut() {
+                c.status = "publish".to_string();
+            }
+            Ok(rows)
+        }
+        Err(e) => {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+            Err(e.into())
+        }
+    }
+}
+
+pub async fn user_by_slug(db: &Db, slug: &str) -> Result<Option<User>> {
+    Ok(sqlx::query_as::<_, User>("SELECT * FROM users WHERE slug = ? LIMIT 1")
+        .bind(slug)
+        .fetch_optional(&db.pool)
+        .await?)
+}
+
+/// 公开作者（已激活且角色为 admin / editor / author）。
+pub async fn list_public_authors(db: &Db) -> Result<Vec<User>> {
+    Ok(sqlx::query_as::<_, User>(
+        "SELECT * FROM users WHERE activated = 1 AND role IN ('admin','editor','author') ORDER BY id ASC",
+    )
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// 分类/标签/自定义术语在给定父级下的子树 id 集合（含自身；最多 4 层）。
+pub async fn meta_descendant_ids(db: &Db, r#type: &str, root_id: i64) -> Result<Vec<i64>> {
+    let all = meta_list(db, r#type).await?;
+    let mut ids = vec![root_id];
+    let mut i = 0;
+    while i < ids.len() && ids.len() < 500 {
+        let cur = ids[i];
+        for m in all.iter().filter(|m| m.parent_id == cur) {
+            if !ids.contains(&m.id) {
+                ids.push(m.id);
+            }
+        }
+        i += 1;
+    }
+    Ok(ids)
+}
+
+fn sql_in(ids: &[i64]) -> String {
+    ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn type_clause(types: &[String]) -> String {
+    if types.is_empty() || types.iter().any(|t| t == "*") {
+        return "c.type <> 'page'".to_string();
+    }
+    let list: Vec<String> = types
+        .iter()
+        .map(|t| format!("'{}'", t.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(32).collect::<String>()))
+        .collect();
+    format!("c.type IN ({})", list.join(","))
+}
+
+fn like_pattern(q: &str) -> String {
+    format!(
+        "%{}%",
+        q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    )
+}
+
+/// 按「若干术语中任意一个」筛选公开内容。`types` 为空或含 "*" 表示全部非页面类型。
+pub async fn list_by_metaset_q(
+    db: &Db,
+    types: &[String],
+    meta_ids: &[i64],
+    q: &QueryArgs,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Content>> {
+    if meta_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT c.* FROM contents c WHERE c.status = 'publish' AND {} AND EXISTS (SELECT 1 FROM relationships r WHERE r.cid = c.id AND r.mid IN ({})){} ORDER BY {} LIMIT ? OFFSET ?",
+        type_clause(types),
+        sql_in(meta_ids),
+        q.id_clause("c.id"),
+        q.order_by("c.")
+    );
+    Ok(sqlx::query_as::<_, Content>(&sql).bind(limit).bind(offset).fetch_all(&db.pool).await?)
+}
+
+pub async fn count_by_metaset_q(db: &Db, types: &[String], meta_ids: &[i64], q: &QueryArgs) -> Result<i64> {
+    if meta_ids.is_empty() {
+        return Ok(0);
+    }
+    let sql = format!(
+        "SELECT COUNT(*) AS c FROM contents c WHERE c.status = 'publish' AND {} AND EXISTS (SELECT 1 FROM relationships r WHERE r.cid = c.id AND r.mid IN ({})){}",
+        type_clause(types),
+        sql_in(meta_ids),
+        q.id_clause("c.id")
+    );
+    let r = sqlx::query(&sql).fetch_one(&db.pool).await?;
+    Ok(r.try_get::<i64, _>("c")?)
+}
+
+/// 作者归档列表：`types` 为空或含 "*" 表示全部非页面类型。
+pub async fn list_by_author_q(
+    db: &Db,
+    author_id: i64,
+    types: &[String],
+    q: &QueryArgs,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Content>> {
+    let sql = format!(
+        "SELECT c.* FROM contents c WHERE c.status = 'publish' AND c.author_id = ? AND {} {} ORDER BY {} LIMIT ? OFFSET ?",
+        type_clause(types),
+        q.id_clause("c.id"),
+        q.order_by("c.")
+    );
+    Ok(sqlx::query_as::<_, Content>(&sql).bind(author_id).bind(limit).bind(offset).fetch_all(&db.pool).await?)
+}
+
+pub async fn count_by_author_q(db: &Db, author_id: i64, types: &[String], q: &QueryArgs) -> Result<i64> {
+    let sql = format!(
+        "SELECT COUNT(*) AS c FROM contents c WHERE c.status = 'publish' AND c.author_id = ? AND {} {}",
+        type_clause(types),
+        q.id_clause("c.id")
+    );
+    let r = sqlx::query(&sql).bind(author_id).fetch_one(&db.pool).await?;
+    Ok(r.try_get::<i64, _>("c")?)
+}
+
+/// 通用公开查询（主题 `query_posts` 与插件 `query_posts` 回调共用）。
+#[derive(Debug, Clone, Default)]
+pub struct PublicQuery {
+    /// 为空或含 "*" 表示全部非页面类型。
+    pub types: Vec<String>,
+    pub author_id: Option<i64>,
+    /// 命中任意一个术语。
+    pub meta_ids: Vec<i64>,
+    pub sticky_only: bool,
+    pub search: Option<String>,
+    pub exclude_ids: Vec<i64>,
+    /// newest | oldest | views | sticky
+    pub order: String,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+fn public_where(pq: &PublicQuery) -> (String, Vec<String>) {
+    let mut w = format!("c.status = 'publish' AND {}", type_clause(&pq.types));
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(a) = pq.author_id {
+        w.push_str(" AND c.author_id = ?");
+        binds.push(a.to_string());
+    }
+    if !pq.meta_ids.is_empty() {
+        w.push_str(&format!(
+            " AND EXISTS (SELECT 1 FROM relationships r WHERE r.cid = c.id AND r.mid IN ({}))",
+            sql_in(&pq.meta_ids)
+        ));
+    }
+    if pq.sticky_only {
+        w.push_str(" AND c.sticky = 1");
+    }
+    if let Some(s) = pq.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        w.push_str(" AND (c.title LIKE ? ESCAPE '\\' OR c.excerpt LIKE ? ESCAPE '\\')");
+        let p = like_pattern(s);
+        binds.push(p.clone());
+        binds.push(p);
+    }
+    if !pq.exclude_ids.is_empty() {
+        w.push_str(&format!(" AND c.id NOT IN ({})", sql_in(&pq.exclude_ids)));
+    }
+    (w, binds)
+}
+
+fn public_order(order: &str) -> &'static str {
+    match order {
+        "oldest" => "c.created_at ASC, c.id ASC",
+        "views" => "c.views DESC, c.created_at DESC, c.id DESC",
+        "sticky" => "c.sticky DESC, c.created_at DESC, c.id DESC",
+        _ => "c.created_at DESC, c.id DESC",
+    }
+}
+
+pub async fn query_public(db: &Db, pq: &PublicQuery) -> Result<(Vec<Content>, i64)> {
+    let (w, binds) = public_where(pq);
+    let limit = pq.limit.clamp(1, 50);
+    let offset = pq.offset.max(0).min(10_000);
+    let count_sql = format!("SELECT COUNT(*) AS c FROM contents c WHERE {w}");
+    let mut cq = sqlx::query(&count_sql);
+    for b in &binds {
+        cq = cq.bind(b);
+    }
+    let total: i64 = cq.fetch_one(&db.pool).await?.try_get("c")?;
+    let sql = format!(
+        "SELECT c.* FROM contents c WHERE {w} ORDER BY {} LIMIT ? OFFSET ?",
+        public_order(&pq.order)
+    );
+    let mut q = sqlx::query_as::<_, Content>(&sql);
+    for b in &binds {
+        q = q.bind(b);
+    }
+    let rows = q.bind(limit).bind(offset).fetch_all(&db.pool).await?;
+    Ok((rows, total))
+}
+
+/// 实体元数据（kind: term / user / comment）读取全部键值。
+pub async fn entity_meta_list(db: &Db, kind: &str, owner_id: i64) -> Result<Vec<(String, String)>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT name, value FROM entity_meta WHERE kind = ? AND owner_id = ? ORDER BY name COLLATE BINARY",
+    )
+    .bind(kind)
+    .bind(owner_id)
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn entity_meta_get(db: &Db, kind: &str, owner_id: i64, name: &str) -> Result<Option<String>> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM entity_meta WHERE kind = ? AND owner_id = ? AND name = ?")
+            .bind(kind)
+            .bind(owner_id)
+            .bind(name)
+            .fetch_optional(&db.pool)
+            .await?;
+    Ok(row.map(|r| r.0))
+}
+
+/// 写入实体元数据（名称非空且 ≤64 字符、无空白；值 ≤10000 字符；每实体最多 100 条）。
+pub async fn entity_meta_set(db: &Db, kind: &str, owner_id: i64, name: &str, value: &str) -> Result<(), String> {
+    if !matches!(kind, "term" | "user" | "comment") {
+        return Err("实体类型只能是 term / user / comment".to_string());
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("元数据名称不能为空、含空白或超过 64 字符".to_string());
+    }
+    if value.chars().count() > 10_000 {
+        return Err("元数据值过长（最多 10000 字符）".to_string());
+    }
+    let _g = db.write().await;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM entity_meta WHERE kind = ? AND owner_id = ?")
+        .bind(kind)
+        .bind(owner_id)
+        .fetch_one(&db.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+    let exists: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM entity_meta WHERE kind = ? AND owner_id = ? AND name = ?",
+    )
+    .bind(kind)
+    .bind(owner_id)
+    .bind(name)
+    .fetch_one(&db.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    if exists == 0 && count >= 100 {
+        return Err("每个实体最多 100 条元数据".to_string());
+    }
+    sqlx::query(
+        "INSERT INTO entity_meta(kind, owner_id, name, value) VALUES(?,?,?,?) ON CONFLICT(kind, owner_id, name) DO UPDATE SET value = excluded.value",
+    )
+    .bind(kind)
+    .bind(owner_id)
+    .bind(name)
+    .bind(value)
+    .execute(&db.pool)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// 删除实体元数据：`name` 为 None 时清空该实体全部。
+pub async fn entity_meta_delete(db: &Db, kind: &str, owner_id: i64, name: Option<&str>) -> Result<u64, String> {
+    let _g = db.write().await;
+    let res = match name {
+        Some(n) => sqlx::query("DELETE FROM entity_meta WHERE kind = ? AND owner_id = ? AND name = ?")
+            .bind(kind)
+            .bind(owner_id)
+            .bind(n.trim())
+            .execute(&db.pool)
+            .await
+            .map_err(|e| e.to_string())?,
+        None => sqlx::query("DELETE FROM entity_meta WHERE kind = ? AND owner_id = ?")
+            .bind(kind)
+            .bind(owner_id)
+            .execute(&db.pool)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
+    Ok(res.rows_affected())
+}
+
+// ================= 插件任务（schema 6） =================
+
+pub async fn task_upsert(
+    db: &Db,
+    plugin_id: &str,
+    name: &str,
+    due_at: i64,
+    interval_sec: i64,
+    payload: &str,
+) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query(
+        "INSERT INTO plugin_tasks(plugin_id, name, due_at, interval_sec, payload, created_at) VALUES(?,?,?,?,?,?) \
+         ON CONFLICT(plugin_id, name) DO UPDATE SET due_at = excluded.due_at, interval_sec = excluded.interval_sec, payload = excluded.payload",
+    )
+    .bind(plugin_id)
+    .bind(name)
+    .bind(due_at)
+    .bind(interval_sec.max(0))
+    .bind(payload)
+    .bind(now())
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn task_cancel(db: &Db, plugin_id: &str, name: &str) -> Result<bool> {
+    let _g = db.write().await;
+    let r = sqlx::query("DELETE FROM plugin_tasks WHERE plugin_id = ? AND name = ?")
+        .bind(plugin_id)
+        .bind(name)
+        .execute(&db.pool)
+        .await?;
+    Ok(r.rows_affected() > 0)
+}
+
+pub async fn task_cancel_all(db: &Db, plugin_id: &str) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("DELETE FROM plugin_tasks WHERE plugin_id = ?").bind(plugin_id).execute(&db.pool).await?;
+    Ok(())
+}
+
+/// 清空全部由 `filter.register` 声明的注册任务（名称以 `reg:` 开头），重载注册表时重建。
+pub async fn task_clear_registered(db: &Db) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("DELETE FROM plugin_tasks WHERE name LIKE 'reg:%'").execute(&db.pool).await?;
+    Ok(())
+}
+
+pub async fn task_due(db: &Db, ts: i64, limit: i64) -> Result<Vec<PluginTask>> {
+    Ok(sqlx::query_as::<_, PluginTask>(
+        "SELECT * FROM plugin_tasks WHERE due_at <= ? ORDER BY due_at ASC LIMIT ?",
+    )
+    .bind(ts)
+    .bind(limit.clamp(1, 100))
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// 任务执行后的推进：周期任务顺延到 now + interval，单次任务删除。
+pub async fn task_after_run(db: &Db, plugin_id: &str, name: &str, interval_sec: i64, now_ts: i64) -> Result<()> {
+    let _g = db.write().await;
+    if interval_sec > 0 {
+        sqlx::query("UPDATE plugin_tasks SET due_at = ? WHERE plugin_id = ? AND name = ?")
+            .bind(now_ts + interval_sec)
+            .bind(plugin_id)
+            .bind(name)
+            .execute(&db.pool)
+            .await?;
+    } else {
+        sqlx::query("DELETE FROM plugin_tasks WHERE plugin_id = ? AND name = ?")
+            .bind(plugin_id)
+            .bind(name)
+            .execute(&db.pool)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,6 +2627,7 @@ mod tests {
             sort_order: 0,
             cover_media_id: None,
             url_path: "/custom/p1.html".into(),
+            created_at: 100,
             modified_at: 300,
         };
         content_update(&db, id, &upd).await.expect("更新内容");

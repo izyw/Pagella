@@ -1,6 +1,6 @@
 # 插件开发与 WordPress / Typecho 插件移植指南
 
-适用版本：Pagella 0.7.6（插件 API `api = 1`，48 个钩子：20 个 filter、25 个 action、`admin.page` 与 2 个生命周期）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
+适用版本：Pagella 0.8.0（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
 
 ## 1. 执行后端
 
@@ -83,7 +83,7 @@ description = "演示 settings 如何传给插件"
   "hook": "filter.content",
   "input": { "post_id": 1, "html": "<p><a href=\"https://a.example\">x</a></p>" },
   "settings": { "note": "示例插件已启用" },
-  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.7.6", "theme": "default", "timezone": "Asia/Shanghai" },
+  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.8.0", "theme": "default", "timezone": "Asia/Shanghai" },
   "kv": { "views:1": "7" },
   "stream": true
 }
@@ -179,6 +179,9 @@ description = "演示 settings 如何传给插件"
 | `filter.admin_menu` | `{user_id, role}` | `{"items":[{"label":"…","href":"/admin/ext/<plugin_id>/…","order":50}]}`（≤10 项，label ≤20 字，href 须指向 `/admin/ext/<插件 id>/…`；需 `admin_page` 权限） |
 | `filter.admin_post_form` | `{kind, content_id, status, fields:[{name,value}]}` | `{"html":"…"}`（≤32KB，过 ammonia 清洗，以折叠面板插在编辑页「自定义字段」之后；需 `admin_page` 权限） |
 | `filter.feed_item` | `{feed:"rss"\|"atom", kind, item:{title,url,published,updated,author,summary}}` | `{"item":{…同构…}}`（只采纳出现的键；title ≤500、summary ≤20000 字；url 须为 `/…` 或 `http(s)://…`） |
+| `filter.register` | `{}`（空对象；站点信息仍在随行的 `site` 字段） | `{"content_types":[{name,label,base,description,fields:[{key,label,type,required,options,default,description}]}],"taxonomies":[{name,label,base,hierarchical,content_types}],"crons":[{name,interval_sec}]}`（声明式注册表，启用/重载时调用一次，字段都可省略；详见下文「0.8.0 扩展能力」） |
+| `filter.theme_region` | `{"name": "区域名", "args": {…}}`（主题 `theme_region()` 触发；小工具区插件扩展为 `widget_area:<区域>`） | `{"html": "…"}`（≤64KB，按插件 id 顺序拼接进模板） |
+| `filter.admin_post_save` | `{"post_id": 1, "type": "post", "status": "publish", "fields": {"键": "值"}}`（后台编辑页保存时，需 `admin_page` 权限） | `{"fields": {"键": "值"}}`（合并写入该内容的自定义字段；可不改任何字段） |
 
 **0.7.4 新增过滤钩子要点**：`filter.post_input` 是写路径入口（后台保存、`/api/v1/posts` 新建与更新、修订回滚、导入器落库前都经过它），之后仍走全部校验，校验失败按原错误返回。`filter.page` 在整页 HTML 渲染完、写缓存与静态页之前调用一次（含 404 与搜索页）。`filter.route` 只在公开 GET/HEAD 上触发（`/admin`、`/api`、`/assets`、`/media`、`/static`、`/healthz` 不走）；`rewrite` 后按正常路由继续，`respond` 由宿主直接返回。`filter.query_args` 在首页/分类/标签/归档/搜索查询之前触发，生效参数进页面缓存键（改参数不会串页）。`filter.login` 在密码（或 2FA）通过后、签发会话前裁决；拒绝时不写会话、记审计 `login.denied` 并回登录页显示原因；超时或非法输出按 `allow` 放行。`filter.comment_meta` 改写评论者 author/mail/url 后仍走原有格式校验；`filter.comment_list` 改写在评论列表渲染前、结果进页面缓存。
 
@@ -214,15 +217,97 @@ description = "演示 settings 如何传给插件"
 | `action.theme.deleted` | `{slug}` |
 | `admin.page` | `{method, path, query, body, user_id}` → `{"status": 200, "content-type": "text/html; charset=utf-8", "body": "<…>"}`，页面挂在 `/admin/ext/<插件 id>/<path>`（需声明 `admin_page` 权限） |
 | `lifecycle.activate` / `lifecycle.deactivate` | `{"plugin_id": "…"}`（后台启用/停用时触发） |
+| `action.cron.task` | `{name, registered: true\|false, payload, due_at, interval_sec}`（`plugin_tasks` 到期触发；需 `cron` 权限；注册任务名带 `reg:` 前缀） |
+| `api.route` | `{method, path, query, body, user: {id, name, role}}`（`/api/v1/ext/<plugin_id>/<path>` 转发；需 `api` 权限；输出直接作为 JSON 响应体，或 `{status, body}` 自定义状态码） |
+| `lifecycle.install` / `lifecycle.upgrade` / `lifecycle.uninstall` | `{"plugin_id": "…"}`；`upgrade` 另带 `{from, to}` 版本号（启用首次安装 / 已启用插件版本变化 / 后台删除前；`uninstall` 触发时插件仍启用） |
 
-权限 `capabilities`（取值：`kv`、`http`、`assets`、`admin_page`、`cron`、`mail`），在 0.7.3 对进程插件全部生效：
+权限 `capabilities`（取值：`kv`、`http`、`assets`、`admin_page`、`cron`、`mail`、`content`、`content_write`、`api`），对进程插件的钩子与回调逐项检查：`action.cron.*`（含 `action.cron.task`）与任务调度需 `cron`；`admin.page` 与后台界面钩子（含 `filter.admin_post_save`）需 `admin_page`；`api.route` 需 `api`；其余宿主回调按下方操作表逐项校验，未声明即返回错误并记日志。
 
-- `kv`：KV 读写。单次模式用响应里的 `kv_set` / `kv_incr` / `kv_delete`；常驻模式另可回调 `kv_get` / `kv_set` / `kv_incr` / `kv_delete` / `kv_list`。
-- `http`：宿主内置最小 HTTP/1.1 客户端（常驻模式回调 `http_get` / `http_post`）。**仅支持明文 `http://`**，单次请求超时 5 秒、响应体上限 1MB、不跟随重定向（3xx 按错误返回并提示 `Location`）。当前构建未链接 TLS 库，`https://` 会返回明确错误——需要 HTTPS 请在插件进程内用脚本语言自带库请求（进程插件无沙箱）。
+- `kv`：KV 读写。单次模式用响应里的 `kv_set` / `kv_incr` / `kv_delete`；常驻模式另可回调 `kv_get` / `kv_set` / `kv_incr` / `kv_delete` / `kv_list`，以及 `entity_meta_*`（术语 / 用户 / 评论扩展键值）。
+- `http`：HTTP(S) 客户端（常驻模式回调 `http_get` / `http_post`，以及通用的 `http_request`）。0.8.0 起同时支持 `http://` 与 `https://`：单次请求超时 5 秒（`http_request` 可指定 1–30 秒）、响应体上限 1MB、不跟随重定向（3xx 按错误返回并提示 `Location`），由宿主调用系统 `curl` 完成（服务器需安装 `curl`；Docker 镜像已内置）。
 - `assets`：静态资源。内置与用户插件同在 `usr/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
-- `admin_page`：`admin.page` 钩子、`/admin/ext/<id>/…` 扩展页，以及后台界面钩子 `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form`；未声明则不触发。
-- `cron`：`action.cron.daily`（每日）与 `action.cron.hourly`（每小时）定时钩子；未声明则不触发（与 `admin_page` 同一规则）。
-- `mail`：常驻模式回调 `mail_send`。当前版本宿主**没有内置 SMTP 发信实现**：`mail_send` 写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志，用于排队/自检；真实发信请在插件进程内自行连接 SMTP（进程插件无沙箱）。
+- `admin_page`：`admin.page` 钩子、`/admin/ext/<id>/…` 扩展页，以及后台界面钩子 `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form` / `filter.admin_post_save`；未声明则不触发。
+- `cron`：`action.cron.daily`（每日）、`action.cron.hourly`（每小时）、`action.cron.task`（插件计划任务），以及回调 `task_schedule` / `task_cancel`；未声明则不触发 / 拒绝（与 `admin_page` 同一规则）。
+- `mail`：常驻模式回调 `mail_send`。0.8.0 起宿主内置 SMTP 发信（基于系统 `curl`，SMTPS / STARTTLS）：`config.toml` 的 `[mail] smtp_host` 非空且 `from` 合法时真实投递，发送失败回退写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志；未配置 SMTP 时只写 `outbox`。
+- `content`：只读查询回调 `query_posts` / `get_post` / `list_terms` / `get_user`（只返回已发布的公开内容，列表不含正文大字段）。
+- `content_write`：写入内容自定义字段回调 `post_fields_set`（只改 `fields`，不改状态、模板、缓存与 `modified_at`）。
+- `api`：开放插件自有 JSON API：`/api/v1/ext/<plugin_id>/<path>` 与 `api.route` 钩子。
+
+### 0.8.0 扩展能力：注册表、宿主回调、插件 API 与生命周期
+
+**`filter.register`（声明内容类型 / 分类法 / 周期任务）**：在 `plugin.toml` 的 `hooks` 里加上 `filter.register`，宿主在插件加载 / 启用 / 重载时以空对象 `{}` 调用一次，插件返回 JSON 对象（字段都可省略；合并进宿主注册表，同名项不覆盖已有声明）：
+
+```json
+{
+  "content_types": [
+    {
+      "name": "book",
+      "label": "图书",
+      "base": "books",
+      "description": "书目条目",
+      "fields": [
+        {"key": "isbn", "label": "ISBN", "type": "text", "required": true, "description": "13 位书号"},
+        {"key": "price", "label": "定价", "type": "number"},
+        {"key": "status", "label": "状态", "type": "select", "options": ["在读", "已读"], "default": "在读"}
+      ]
+    }
+  ],
+  "taxonomies": [
+    {"name": "genre", "label": "体裁", "base": "genre", "hierarchical": false, "content_types": ["book"]}
+  ],
+  "crons": [
+    {"name": "sync", "interval_sec": 3600}
+  ]
+}
+```
+
+- `name` / `base`：小写字母开头，只含小写字母、数字、`_`、`-`；`name` 不能与 `post` / `page` 或已注册项重名，`base` 不能与已有路由前缀 / 保留词冲突（`admin`、`api`、`assets`、`media`、`static`、`search`、`feed`、`sitemap`、`archives`、`category`、`tag`、`author`、`page` 等）；非法或冲突的声明会被忽略并记日志，不影响其它项。
+- 字段 `type`：`text` / `textarea` / `number` / `date`（`YYYY-MM-DD`）/ `url`（`http(s)://` 或站内 `/` 路径）/ `bool`（`"1"` / `"0"`）/ `select`（必须给 `options` 数组）；`required: true` 时为空会拒绝保存；每个类型最多 30 个字段。后台编辑页按定义渲染「类型字段」区，保存与 `/api/v1/posts` 走同一套 `validate_value` 校验。
+- 注册类型自动获得：前台 `/<base>/`（类型归档）与 `/<base>/<slug>/`（单篇，可被 `url_path` 覆盖为自定义链接）、后台 `/admin/contents/<kind>` 完整内容管理（与文章同一套编辑、修订、置顶、定时发布）、`/admin/types` 只读总览、`/api/v1/posts?type=<kind>`、`/api/v1/metas?type=<分类法名>`、sitemap 与 `/healthz`，以及主题数据函数 `query_posts({"type": "book"})`。单篇模板可选 `single_<kind>.html`，不存在时回退 `post.html`（也可在编辑页 `template` 指定）。
+- `crons`：注册为周期任务（内部名 `reg:<name>`，`interval_sec` 60–2592000），到期由宿主 5 秒维护循环调用 `action.cron.task`。
+- 插件停用 / 卸载后注册表立即重建：已注册的类型与分类法在后台、API、公开路由与主题函数中不再可见；数据仍保留在数据库，重新启用后恢复。
+
+**`filter.theme_region`（主题区域）**：主题调用 `{{ theme_region("after_post") }}` 或 `{{ theme_region("banner", {"slot": "top"}) }}` 时，宿主按插件 id 字典序调用挂了该钩子的启用插件，入参 `{"name": "区域名", "args": {…}}`，每个插件返回 `{"html": "…"}`（≤64KB），宿主拼接后注入模板（结果随页面进入缓存 / 静态页）；单个插件失败或超时跳过。小工具区的插件插入区域为 `widget_area:<区域名>`（如 `widget_area:sidebar`）。
+
+**`filter.admin_post_save`（后台保存时补充字段，需 `admin_page`）**：后台编辑页保存内容时（新建或更新；JSON API 与导入不触发），宿主对所有声明 `admin_page` 且挂载该钩子的启用插件依次调用，入参 `{"post_id": 1, "type": "post", "status": "publish", "fields": {"键": "值"}}`（`fields` 是本次提交的普通自定义字段 + 注册类型字段），插件返回的 `{"fields": {...}}` 合并写入该内容的自定义字段（与普通自定义字段同一存储，模板用 `post.fields` 读取）。
+
+**`action.cron.task`（插件计划任务）**：
+
+- 声明式：`filter.register` 的 `crons`；动态式（常驻模式回调）：`{"call": {"id": 1, "op": "task_schedule", "name": "sync", "delay_sec": 30, "interval_sec": 3600, "payload": "任意字符串"}}`（`interval_sec` 0 = 单次；`delay_sec` 缺省为 `interval_sec` 或 60；同名覆盖）。取消用 `task_cancel`（带 `name` 取消单个，`name` 为空取消该插件全部任务）。
+- 到期后宿主调用 `action.cron.task`，入参 `{"name": "任务名（注册任务带 reg: 前缀）", "registered": true|false, "payload": "…", "due_at": 时间戳, "interval_sec": 3600}`；周期任务执行后自动按 `interval_sec` 排下一次（失败也继续排期）；插件停用 / 卸载会自动清理任务，重新启用后按当前 `filter.register` 结果重建注册任务。
+
+**`api.route`（插件自有 JSON API，需 `api` 权限）**：外部脚本用与其它接口相同的 Bearer 令牌访问 `ANY /api/v1/ext/<plugin_id>/<path>`（`<path>` 可多段）。宿主把请求打包为：
+
+```json
+{"method": "POST", "path": "items/42", "query": {"a": "1"}, "body": {"…": "JSON 或纯字符串"}, "user": {"id": 1, "name": "admin", "role": "admin"}}
+```
+
+以 `api.route` 钩子调用插件（`input` 即上述 JSON，`site` 仍随行给出）；插件返回的 JSON 直接作为响应体（HTTP 200，`Content-Type: application/json`）；若返回 `{"status": 201, "body": {…}}`，宿主用 `status` 作状态码、`body` 作响应体（`status` 100–599）。返回非法 JSON 时宿主回 502；插件未启用 / 未声明 `api` / 未挂该钩子一律 404。令牌身份由宿主校验，插件内部请按 `user.role` 做细粒度授权。
+
+**插件生命周期与卸载**：
+
+- 启用（后台或命令行）：先写启用标记并重载插件，再触发 `lifecycle.activate`；若 `options` 中还没有 `plugin.<id>.installed`，随后触发 `lifecycle.install`（入参 `{"plugin_id": "…"}`），并记录 `plugin.<id>.installed`（时间戳）与 `plugin.<id>.version`（清单 `version`）。
+- 已启用插件重载 / 重新安装且清单 `version` 变化：触发 `lifecycle.upgrade`（入参 `{"plugin_id": "…", "from": "旧版本", "to": "新版本"}`），然后更新记录。
+- 后台删除插件：先触发 `lifecycle.uninstall`（此刻插件仍启用，便于清理自己的数据），再删除 `usr/plugins/<id>/` 目录、清理 `plugin_tasks` 与 `plugin.<id>.*` 选项并重载。
+- 扩展页（`admin.page`）处理表单后，输出对象可带 `"redirect": "/admin/…"`（必须以 `/admin/` 开头且不含连续斜杠），宿主 303 跳转到该地址；否则按原有规则渲染 `body`。
+
+**宿主回调（常驻模式 `stream = true`，`{"call": {"id": 1, "op": "…", ...}}`）**：除既有 `kv_*` / `http_get` / `http_post` / `mail_send` 外，0.8.0 新增统一经宿主扩展接口执行的操作（逐项按能力校验；响应为 `{"call_result": {"id": 1, "ok": true, "value": …}}` 或 `ok: false, error`）：
+
+| op | 参数 | 需要能力 | 返回值 `value` |
+| --- | --- | --- | --- |
+| `query_posts` | `{type}` 或 `{types: […]}`、`category` / `tag` / `taxonomy`+`term`、`meta_ids: […]`、`author`（slug 或 id）、`author_id`、`order: newest\|oldest\|views\|sticky`、`sticky_only`、`search`、`exclude`、`limit`（1–50）、`offset` / `page` | `content` | 已发布内容数组（与主题 `query_posts` 同构，含 `fields`） |
+| `get_post` | `{id}` 或 `{slug, type?}` | `content` | 单条内容对象或 `null` |
+| `list_terms` | `{type}` 或 `{taxonomy}`，可选 `{parent_id}` | `content` | 术语数组 `[{id, name, slug, type, description, count, parent_id, sort_order, url}]` |
+| `get_user` | `{id}` 或 `{slug}` | `content` | `{id, name, slug, screen_name, url, role, created_at}` 或 `null` |
+| `entity_meta_get` | `{kind: "term"\|"user"\|"comment", owner_id, name?}` | `kv` | 指定 `name` 返回值字符串；不带 `name` 返回该对象的全部键值对象 |
+| `entity_meta_set` | `{kind, owner_id, name, value}` | `kv` | `{"ok": true}` |
+| `entity_meta_delete` | `{kind, owner_id, name?}` | `kv` | 删除数量 |
+| `post_fields_set` | `{post_id, fields: {名: 值}}` | `content_write` | 更新后的字段对象（值 `null` 删除该字段；不改 `modified_at`） |
+| `task_schedule` | `{name, delay_sec?, interval_sec?, payload?}` | `cron` | 任务信息（含 `name` / `due_at` / `interval_sec`） |
+| `task_cancel` | `{name?}` | `cron` | `{"cancelled": 1}` 或 `{"cancelled": "all"}` |
+| `http_request` | `{method?, url, headers?, body?, timeout_secs?}`（仅 `http://` / `https://`，超时 1–30 秒，响应 ≤1MB，不跟随重定向） | `http` | `{status, body}`（`body` 为 UTF-8 文本） |
+
+读操作只返回已发布公开内容；`entity_meta_*` 的 `kind` 仅限 `term` / `user` / `comment`（`owner_id` 必须是对应对象的有效 ID）；`post_fields_set` 只改自定义字段（字段名 ≤64 字符、值 ≤10000 字符、每篇 ≤30 个）。
 
 ## 5. 内置插件
 

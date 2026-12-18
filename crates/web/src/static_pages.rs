@@ -258,6 +258,23 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
     for m in repo::meta_list(&st.db, "tag").await? {
         routes.push(Route::Tag { slug: m.slug, page: 1 });
     }
+    // 0.8.0：自定义内容类型归档、自定义分类法术语归档、作者归档
+    let regs = crate::site_ext::regs();
+    for t in &regs.content_types {
+        routes.push(Route::TypeArchive { kind: t.name.clone(), page: 1 });
+    }
+    for t in &regs.taxonomies {
+        for m in repo::meta_list(&st.db, &t.name).await.unwrap_or_default() {
+            if m.count > 0 {
+                routes.push(Route::TaxTerm { tax: t.name.clone(), slug: m.slug, page: 1 });
+            }
+        }
+    }
+    for u in repo::list_public_authors(&st.db).await.unwrap_or_default() {
+        if !u.slug.trim().is_empty() {
+            routes.push(Route::Author { slug: u.slug, page: 1 });
+        }
+    }
     routes.push(Route::Archives { page: 1 });
     for y in &years {
         routes.push(Route::Year { year: *y, page: 1 });
@@ -317,11 +334,15 @@ pub async fn rebuild_paths(st: &Arc<AppState>, paths: &[String]) -> Result<(usiz
         let route = if let Some(cid) = idx.get(p) {
             Route::ByPath { path: p.clone(), id: *cid }
         } else {
-            match Route::parse_path(p) {
+            match Route::parse_path(p).map(render_public::resolve_registered_route) {
                 Some(
                     r @ (Route::Home { .. }
                     | Route::Category { .. }
                     | Route::Tag { .. }
+                    | Route::Author { .. }
+                    | Route::TypeArchive { .. }
+                    | Route::TaxTerm { .. }
+                    | Route::Single { .. }
                     | Route::Archives { .. }
                     | Route::Year { .. }
                     | Route::Month { .. }),

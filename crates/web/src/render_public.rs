@@ -13,6 +13,7 @@ use pagella_theme::ThemeRuntime;
 
 use crate::cache::{CacheOutcome, CachedResponse};
 use crate::http_util::csp_with_nonce;
+use crate::site_ext;
 use crate::AppState;
 
 pub const CC_PAGE: &str = "public, max-age=0, must-revalidate";
@@ -30,6 +31,14 @@ pub enum Route {
     ByPath { path: String, id: i64 },
     Category { slug: String, page: u32 },
     Tag { slug: String, page: u32 },
+    /// 作者归档（`/author/<slug>/`）。
+    Author { slug: String, page: u32 },
+    /// 自定义内容类型归档（`/<base>/`）。
+    TypeArchive { kind: String, page: u32 },
+    /// 自定义分类法术语归档（`/<base>/<slug>/`）。
+    TaxTerm { tax: String, slug: String, page: u32 },
+    /// 自定义内容类型单篇（`/<base>/<slug>/`）。
+    Single { kind: String, slug: String },
     Archives { page: u32 },
     Year { year: i32, page: u32 },
     Month { year: i32, month: u32, page: u32 },
@@ -72,6 +81,14 @@ impl Route {
                 page: 1,
             },
             ["tag", slug, "page", n] => Route::Tag {
+                slug: (*slug).to_string(),
+                page: parse_page_no(n)?,
+            },
+            ["author", slug] => Route::Author {
+                slug: (*slug).to_string(),
+                page: 1,
+            },
+            ["author", slug, "page", n] => Route::Author {
                 slug: (*slug).to_string(),
                 page: parse_page_no(n)?,
             },
@@ -155,6 +172,18 @@ impl Route {
             Route::ByPath { path, .. } => path.clone(),
             Route::Category { slug, page } => page_url(&format!("/category/{slug}/"), *page),
             Route::Tag { slug, page } => page_url(&format!("/tag/{slug}/"), *page),
+            Route::Author { slug, page } => page_url(&format!("/author/{slug}/"), *page),
+            Route::TypeArchive { kind, page } => {
+                let base = site_ext::type_base(kind).unwrap_or_else(|| kind.clone());
+                page_url(&format!("/{base}/"), *page)
+            }
+            Route::TaxTerm { tax, slug, page } => {
+                page_url(&format!("/{}/{slug}/", site_ext::tax_base(tax)), *page)
+            }
+            Route::Single { kind, slug } => {
+                let base = site_ext::type_base(kind).unwrap_or_else(|| kind.clone());
+                format!("/{base}/{slug}/")
+            }
             Route::Archives { page } => page_url("/archives/", *page),
             Route::Year { year, page } => page_url(&format!("/archives/{year}/"), *page),
             Route::Month { year, month, page } => {
@@ -170,7 +199,12 @@ impl Route {
         match self {
             Route::Home { page } => *page <= 1,
             Route::PostById { .. } | Route::BySlug { .. } | Route::ByPath { .. } => true,
-            Route::Category { page, .. } | Route::Tag { page, .. } => *page <= 1,
+            Route::Category { page, .. }
+            | Route::Tag { page, .. }
+            | Route::Author { page, .. }
+            | Route::TypeArchive { page, .. }
+            | Route::TaxTerm { page, .. } => *page <= 1,
+            Route::Single { .. } => true,
             Route::Archives { page } | Route::Year { page, .. } | Route::Month { page, .. } => {
                 *page <= 1
             }
@@ -183,6 +217,46 @@ impl Route {
     /// 第一次渲染后其余唯一 404 路径直接命中，不再逐个进入渲染闸门。
     pub fn is_cacheable(&self) -> bool {
         !matches!(self, Route::Search { .. })
+    }
+}
+
+/// 插件注册的 URL 基础段 → 动态路由（静态路径规则解析之后调用）：
+/// `/<base>/` → 类型归档；`/<base>/page/N/` → 类型归档分页；`/<base>/<slug>/` → 自定义类型单篇；
+/// 自定义分类法：`/<base>/<slug>/` 与 `/<base>/<slug>/page/N/` → 术语归档。
+pub fn resolve_registered_route(route: Route) -> Route {
+    match route {
+        Route::BySlug { slug } => match site_ext::type_by_base(&slug) {
+            Some(t) => Route::TypeArchive { kind: t.name, page: 1 },
+            None => Route::BySlug { slug },
+        },
+        Route::ByPath { path, .. } => {
+            let segs: Vec<&str> = path.split('/').filter(|x| !x.is_empty()).collect();
+            let dynamic = match segs.as_slice() {
+                [base, "page", n] => site_ext::type_by_base(base)
+                    .and_then(|t| parse_page_no(n).map(|p| Route::TypeArchive { kind: t.name, page: p })),
+                [base, slug] => {
+                    if let Some(t) = site_ext::type_by_base(base) {
+                        Some(Route::Single { kind: t.name, slug: (*slug).to_string() })
+                    } else {
+                        site_ext::tax_by_base(base).map(|t| Route::TaxTerm {
+                            tax: t.name,
+                            slug: (*slug).to_string(),
+                            page: 1,
+                        })
+                    }
+                }
+                [base, slug, "page", n] => site_ext::tax_by_base(base).and_then(|t| {
+                    parse_page_no(n).map(|p| Route::TaxTerm {
+                        tax: t.name,
+                        slug: (*slug).to_string(),
+                        page: p,
+                    })
+                }),
+                _ => None,
+            };
+            dynamic.unwrap_or(Route::ByPath { path, id: 0 })
+        }
+        other => other,
     }
 }
 
@@ -263,6 +337,11 @@ pub fn first_category_slug(metas: &[Meta]) -> &str {
 
 /// 文章/页面永久链接：自定义链接（`url_path`）优先；页面固定 `/{slug}/`；文章按 `permalink_pattern` 模板渲染。
 pub fn permalink(c: &Content, site: &crate::SiteOptions, category_slug: &str) -> String {
+    // 自定义内容类型（插件注册）：无自定义链接时固定 `/<base>/<slug>/`
+    if c.r#type != "post" && c.r#type != "page" && c.url_path.trim().is_empty() {
+        let base = site_ext::type_base(&c.r#type).unwrap_or_else(|| c.r#type.clone());
+        return format!("/{}/{}/", base, c.slug.trim_matches('/'));
+    }
     let tz = tz_parse(&site.tz_name()).unwrap_or(chrono_tz::UTC);
     let spec = pagella_core::permalink::LinkSpec {
         id: c.id,
@@ -295,22 +374,25 @@ pub async fn build_path_index(st: &AppState) -> HashMap<String, i64> {
 }
 
 fn meta_url(m: &Meta) -> String {
-    if m.r#type == "category" {
-        format!("/category/{}/", m.slug)
-    } else {
-        format!("/tag/{}/", m.slug)
-    }
+    site_ext::term_url(m)
 }
 
-fn meta_json(m: &Meta) -> Value {
+pub fn meta_json(m: &Meta) -> Value {
     json!({
         "id": m.id,
         "name": m.name,
         "slug": m.slug,
         "type": m.r#type,
         "description": m.description,
+        "count": m.count,
+        "parent_id": m.parent_id,
         "url": meta_url(m),
     })
+}
+
+/// 供站点扩展模块使用的公开包装。
+pub fn meta_json_pub(m: &Meta) -> Value {
+    meta_json(m)
 }
 
 /// 卡片（列表项）。除规范字段外，同时提供 WordPress / Typecho 常见字段别名
@@ -348,6 +430,7 @@ fn card(c: &Content, metas: &[Meta], site: &crate::SiteOptions) -> Value {
         "comment_count": c.comments_num,
         "commentsNum": c.comments_num,
         "views": c.views,
+        "sticky": c.sticky != 0,
         "allow_comment": c.allow_comment != 0,
         "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
         "categories": cats,
@@ -448,12 +531,20 @@ fn enrich_page(mut page: Value, site_url: &str, site_desc: &str) -> Value {
             .unwrap_or("/")
             .to_string();
         obj.insert("canonical".into(), json!(format!("{site_url}{base_url}")));
-        obj.insert("description".into(), json!(site_desc));
+        if obj
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            obj.insert("description".into(), json!(site_desc));
+        }
         obj.insert("is_home".into(), json!(kind == "home"));
         obj.insert("is_post".into(), json!(kind == "post"));
         obj.insert("is_page".into(), json!(kind == "page"));
         obj.insert("is_category".into(), json!(kind == "category"));
         obj.insert("is_tag".into(), json!(kind == "tag"));
+        obj.insert("is_author".into(), json!(kind == "author"));
         obj.insert("is_search".into(), json!(kind == "search"));
         obj.insert(
             "is_archive".into(),
@@ -507,6 +598,9 @@ fn cache_variant(st: &AppState, route: &Route) -> String {
         Route::Home { .. }
         | Route::Category { .. }
         | Route::Tag { .. }
+        | Route::Author { .. }
+        | Route::TypeArchive { .. }
+        | Route::TaxTerm { .. }
         | Route::Archives { .. }
         | Route::Year { .. }
         | Route::Month { .. } => format!("l{}", now() / 5),
@@ -723,7 +817,10 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         Route::PostById { .. } | Route::BySlug { .. } | Route::ByPath { .. } => "post",
         Route::Category { .. } => "category",
         Route::Tag { .. } => "tag",
+        Route::Author { .. } => "author",
+        Route::TypeArchive { .. } | Route::TaxTerm { .. } => "archive",
         Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
+        Route::Single { .. } => "post",
         Route::Search { .. } => "search",
         Route::NotFound => "404",
     };
@@ -779,7 +876,9 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
 
     match route {
         Route::Home { page: _ } => {
-            let qf = query_filter_for(st, route, per_page_base).await;
+            let mut qf = query_filter_for(st, route, per_page_base).await;
+            // 置顶：首页列表把 sticky 内容排在最前（仅在按时间排序时生效）
+            qf.args.sticky_first = true;
             let page_no = qf.page;
             let per_page = qf.per_page;
             let total = repo::count_published_q(&st.db, "post", &qf.args).await?;
@@ -847,35 +946,48 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             }
             render_content(st, &found, route, rc, &site, &rt, tz, &csp, &base_ctx).await
         }
-        Route::Category { slug, page: _ } | Route::Tag { slug, page: _ } => {
-            let (mtype, kind) = match route {
-                Route::Category { .. } => ("category", "category"),
-                _ => ("tag", "tag"),
+        Route::Category { slug, page: _ } | Route::Tag { slug, page: _ } | Route::TaxTerm { tax: _, slug, page: _ } => {
+            let (tax, builtin_kind) = match route {
+                Route::Category { .. } => ("category", Some("category")),
+                Route::Tag { .. } => ("tag", Some("tag")),
+                Route::TaxTerm { tax, .. } => (tax.as_str(), None),
+                _ => unreachable!(),
             };
-            let Some(meta) = repo::meta_by_slug(&st.db, mtype, slug).await? else {
+            let Some(meta) = repo::meta_by_slug(&st.db, tax, slug).await? else {
                 return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
             };
             let qf = query_filter_for(st, route, per_page_base).await;
             let page_no = qf.page;
             let per_page = qf.per_page;
-            let total = repo::count_by_meta_q(&st.db, meta.id, &qf.args).await?;
             let offset = (page_no as i64 - 1) * per_page;
-            let posts = repo::list_by_meta_q(&st.db, meta.id, &qf.args, per_page, offset).await?;
+            let types = site_ext::taxonomy_types(tax);
+            // 层级分类法（内置分类或插件声明的 hierarchical 分类法）：聚合全部子孙术语
+            let meta_ids = repo::meta_descendant_ids(&st.db, tax, meta.id)
+                .await
+                .unwrap_or_else(|_| vec![meta.id]);
+            let total = repo::count_by_metaset_q(&st.db, &types, &meta_ids, &qf.args).await?;
+            let posts = repo::list_by_metaset_q(&st.db, &types, &meta_ids, &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
             let cards: Vec<Value> = posts
                 .iter()
                 .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
                 .collect();
-            let base = format!("/{mtype}/{}/", meta.slug);
+            let base = format!("/{}/{}/", site_ext::tax_base(tax), meta.slug);
+            let kind = builtin_kind.unwrap_or("archive");
+            let mut page_val = json!({
+                "kind": kind,
+                "title": meta.name,
+                "page_no": page_no,
+                "base_url": base,
+                "meta": meta_json(&meta),
+                "taxonomy": tax,
+            });
+            if let Some(o) = page_val.as_object_mut() {
+                o.insert("description".into(), json!(meta.description));
+            }
             let ctx = base_ctx(
-                json!({
-                    "kind": kind,
-                    "title": meta.name,
-                    "page_no": page_no,
-                    "base_url": base,
-                    "meta": meta_json(&meta),
-                }),
+                page_val,
                 json!({
                     "posts": cards,
                     "pagination": pagination(page_no, per_page, total, &base, ""),
@@ -886,6 +998,101 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             let html = rt.render("index.html", &ctx)?;
             let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
+        }
+        Route::Author { slug, page: _ } => {
+            let Some(u) = repo::user_by_slug(&st.db, slug).await? else {
+                return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+            };
+            if u.activated == 0 || !matches!(u.role.as_str(), "admin" | "editor" | "author") {
+                return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+            }
+            let qf = query_filter_for(st, route, per_page_base).await;
+            let page_no = qf.page;
+            let per_page = qf.per_page;
+            let offset = (page_no as i64 - 1) * per_page;
+            let types: Vec<String> = Vec::new();
+            let total = repo::count_by_author_q(&st.db, u.id, &types, &qf.args).await?;
+            let posts = repo::list_by_author_q(&st.db, u.id, &types, &qf.args, per_page, offset).await?;
+            let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+            let rels = repo::rels_for_contents(&st.db, &ids).await?;
+            let cards: Vec<Value> = posts
+                .iter()
+                .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
+                .collect();
+            let base = format!("/author/{}/", u.slug);
+            let display = if u.screen_name.trim().is_empty() { u.name.clone() } else { u.screen_name.clone() };
+            let author_json = json!({
+                "id": u.id, "name": u.name, "slug": u.slug, "screen_name": u.screen_name,
+                "display_name": display, "url": u.url, "role": u.role,
+            });
+            let ctx = base_ctx(
+                json!({
+                    "kind": "author",
+                    "title": display,
+                    "page_no": page_no,
+                    "base_url": base,
+                    "author": author_json,
+                }),
+                json!({
+                    "posts": cards,
+                    "pagination": pagination(page_no, per_page, total, &base, ""),
+                    "metas": [],
+                    "query": "",
+                    "author": author_json,
+                }),
+            );
+            let html = rt.render("index.html", &ctx)?;
+            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
+            Ok(c)
+        }
+        Route::TypeArchive { kind, page: _ } => {
+            let Some(t) = site_ext::type_def(kind) else {
+                return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
+            };
+            let qf = query_filter_for(st, route, per_page_base).await;
+            let page_no = qf.page;
+            let per_page = qf.per_page;
+            let offset = (page_no as i64 - 1) * per_page;
+            let total = repo::count_published_q(&st.db, &t.name, &qf.args).await?;
+            let posts = repo::list_published_q(&st.db, &t.name, &qf.args, per_page, offset).await?;
+            let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
+            let rels = repo::rels_for_contents(&st.db, &ids).await?;
+            let cards: Vec<Value> = posts
+                .iter()
+                .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
+                .collect();
+            let base = format!("/{}/", t.base);
+            let mut page_val = json!({
+                "kind": "archive",
+                "title": t.label_or_name(),
+                "page_no": page_no,
+                "base_url": base,
+                "content_type": t.name,
+            });
+            if let Some(o) = page_val.as_object_mut() {
+                o.insert("description".into(), json!(t.description));
+            }
+            let ctx = base_ctx(
+                page_val,
+                json!({
+                    "posts": cards,
+                    "pagination": pagination(page_no, per_page, total, &base, ""),
+                    "metas": [],
+                    "query": "",
+                }),
+            );
+            let html = rt.render("index.html", &ctx)?;
+            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
+            Ok(c)
+        }
+        Route::Single { kind, slug } => {
+            let found = repo::content_by_slug(&st.db, kind, slug).await?;
+            match found {
+                Some(c) if c.status == "publish" => {
+                    render_content(st, &c, route, rc, &site, &rt, tz, &csp, &base_ctx).await
+                }
+                _ => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
+            }
         }
         Route::Archives { page } => render_listing(
             st,
@@ -1021,13 +1228,22 @@ async fn query_filter_for(st: &Arc<AppState>, route: &Route, per_page: i64) -> Q
     if !st.plugins.has_hook("filter.query_args") {
         return match route {
             Route::Home { page } | Route::Category { page, .. } | Route::Tag { page, .. }
-            | Route::Archives { page } | Route::Year { page, .. } | Route::Month { page, .. }
-            | Route::Search { page, .. } => QFilter { page: (*page).max(1), ..base },
+            | Route::Author { page, .. } | Route::TypeArchive { page, .. }
+            | Route::TaxTerm { page, .. } | Route::Archives { page } | Route::Year { page, .. }
+            | Route::Month { page, .. } | Route::Search { page, .. } => {
+                QFilter { page: (*page).max(1), ..base }
+            }
             _ => base,
         };
     }
     let (kind, page, cat_id, tag_id, year, month, q) = match route {
         Route::Home { page } => ("home", (*page).max(1), 0, 0, 0, 0, String::new()),
+        Route::Author { page, .. } => ("author", (*page).max(1), 0, 0, 0, 0, String::new()),
+        Route::TypeArchive { page, .. } => ("archive", (*page).max(1), 0, 0, 0, 0, String::new()),
+        Route::TaxTerm { slug, page, .. } => {
+            let id = repo::meta_by_slug(&st.db, "category", slug).await.ok().flatten().map(|m| m.id).unwrap_or(0);
+            ("taxonomy", (*page).max(1), 0, 0, 0, 0, format!("{}:{id}", ""))
+        }
         Route::Category { slug, page } => {
             let id = repo::meta_by_slug(&st.db, "category", slug).await.ok().flatten().map(|m| m.id).unwrap_or(0);
             ("category", (*page).max(1), id, 0, 0, 0, String::new())
@@ -1103,7 +1319,16 @@ async fn page_type_for(st: &Arc<AppState>, route: &Route) -> &'static str {
         Route::Home { .. } => "home",
         Route::Category { .. } => "category",
         Route::Tag { .. } => "tag",
+        Route::Author { .. } => "author",
+        Route::TypeArchive { .. } | Route::TaxTerm { .. } => "archive",
         Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
+        Route::Single { kind, .. } => {
+            if kind == "page" {
+                "page"
+            } else {
+                "post"
+            }
+        }
         Route::Search { .. } => "search",
         Route::NotFound => "404",
         Route::BySlug { slug } => {
@@ -1236,6 +1461,7 @@ fn search_card(h: &SearchHit, site: &crate::SiteOptions, category_slug: &str) ->
         sort_order: 0,
         cover_media_id: None,
         url_path: String::new(),
+        sticky: 0,
     };
     let mut v = card(&c, &[], site);
     let u = permalink(&c, site, category_slug);
@@ -1441,12 +1667,60 @@ async fn render_content(
     );
     pm.insert("fields".into(), fields_val.clone());
     pm.insert("toc".into(), Value::Array(toc));
+    pm.insert("sticky".into(), json!(c.sticky != 0));
+    pm.insert("type".into(), json!(c.r#type));
     let post_json = Value::Object(pm);
+    // SEO：摘要描述、文章时间、作者、封面图与 JSON-LD 结构化数据
+    let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let seo_desc = {
+        let d = if c.excerpt.trim().is_empty() {
+            site.get_or("site_description", "")
+        } else {
+            c.excerpt.clone()
+        };
+        d.chars().take(300).collect::<String>()
+    };
+    let cover_url = match c.cover_media_id {
+        Some(mid) if mid > 0 => repo::media_by_id(&st.db, mid)
+            .await
+            .ok()
+            .flatten()
+            .map(|m| format!("{site_url}/media/{}", m.path)),
+        _ => None,
+    };
+    let ld_type = if !is_post {
+        "WebPage"
+    } else if c.r#type == "post" {
+        "BlogPosting"
+    } else {
+        "Article"
+    };
+    let json_ld = serde_json::to_string(&json!({
+        "@context": "https://schema.org",
+        "@type": ld_type,
+        "headline": c.title,
+        "description": seo_desc,
+        "datePublished": fmt_rfc3339(c.created_at, tz),
+        "dateModified": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
+        "author": {"@type": "Person", "name": author_name},
+        "publisher": {"@type": "Organization", "name": site.get_or("site_name", "Pagella")},
+        "mainEntityOfPage": format!("{site_url}{url}"),
+    }))
+    .unwrap_or_default()
+    .replace('<', "\\u003c");
     let page_val = json!({
         "kind": if is_post { "post" } else { "page" },
+        "content_type": c.r#type,
         "title": c.title,
         "page_no": 1,
         "base_url": url,
+        "description": seo_desc,
+        "lang": site.get_or("locale", "zh-CN"),
+        "published_time": fmt_rfc3339(c.created_at, tz),
+        "modified_time": fmt_rfc3339(c.modified_at.max(c.created_at), tz),
+        "author_name": author_name,
+        "image": cover_url,
+        "json_ld": json_ld,
     });
     let mut em = serde_json::Map::with_capacity(17);
     // post 与 page_content 两个模板变量保存同一份内容：整棵 Value 树只在此处深拷贝一次，其余全部移动
@@ -1475,12 +1749,17 @@ async fn render_content(
     em.insert("pagination".into(), json!({"page":1,"total_pages":1,"total":0,"items":[]}));
     em.insert("query".into(), Value::String(String::new()));
     let ctx = base_ctx(page_val, Value::Object(em));
-    let template = if is_post {
-        if c.template.trim().is_empty() { "post.html" } else { c.template.trim() }
+    let template = if c.r#type == "page" {
+        if c.template.trim().is_empty() { "page.html".to_string() } else { c.template.trim().to_string() }
+    } else if c.r#type == "post" {
+        if c.template.trim().is_empty() { "post.html".to_string() } else { c.template.trim().to_string() }
+    } else if !c.template.trim().is_empty() {
+        c.template.trim().to_string()
     } else {
-        "page.html"
+        let by_type = format!("single_{}.html", c.r#type);
+        if rt.has_template(&by_type) { by_type } else { "post.html".to_string() }
     };
-    let html = rt.render(template, &ctx)?;
+    let html = rt.render(&template, &ctx)?;
     let d_render = t_render.elapsed();
     if trace {
         tracing::info!(
@@ -1802,6 +2081,20 @@ pub async fn render_sitemap(st: &Arc<AppState>, nonce: &str) -> Result<CachedRes
     for m in repo::meta_list(&st.db, "tag").await? {
         urls.push(json!({"loc": format!("{site_url}/tag/{}/", m.slug)}));
     }
+    // 插件注册：自定义内容类型归档与自定义分类法术语
+    let regs = site_ext::regs();
+    for t in &regs.content_types {
+        urls.push(json!({"loc": format!("{site_url}/{}/", t.base)}));
+    }
+    for tx in &regs.taxonomies {
+        for m in repo::meta_list(&st.db, &tx.name).await.unwrap_or_default() {
+            urls.push(json!({"loc": format!("{site_url}/{}/{}/", tx.base, m.slug)}));
+        }
+    }
+    // 作者归档
+    for u in repo::list_public_authors(&st.db).await.unwrap_or_default() {
+        urls.push(json!({"loc": format!("{site_url}/author/{}/", u.slug)}));
+    }
     let ctx = json!({"site": site_json(&site), "site_url": site_url, "urls": urls});
     let xml = rt.render_or("sitemap.xml.j2", SITEMAP_FALLBACK, &ctx)?;
     Ok(CachedResponse::new(
@@ -1904,6 +2197,8 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         "mem_pending_2fa": mem_pending_2fa,
         "comment_vers": comment_vers,
         "uptime_sec": now() - st.started_at,
+        "content_types": site_ext::regs().content_types.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+        "taxonomies": site_ext::regs().taxonomies.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
     });
     if std::env::var_os("PAGELLA_MEMSTATS").is_some() {
         unsafe {

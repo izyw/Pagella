@@ -130,6 +130,38 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         }
+        if cur < 6 {
+            // schema 6 重建 contents / metas（需摘掉 CHECK 约束）：在关闭外键的专用连接上执行，
+            // 避免 DROP TABLE 触发子表（comments/relationships/...）级联删除；提交前做 foreign_key_check。
+            let _g = self.write().await;
+            const M6: &str = include_str!("../../../migrations/0006_extension_model.sql");
+            let mut conn = self.pool.acquire().await?;
+            sqlx::query("PRAGMA foreign_keys = OFF").execute(&mut *conn).await?;
+            let res = async {
+                sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+                sqlx::raw_sql(M6).execute(&mut *conn).await.context("执行 0006_extension_model.sql 失败")?;
+                let bad = sqlx::query("PRAGMA foreign_key_check").fetch_all(&mut *conn).await?;
+                if !bad.is_empty() {
+                    bail!("schema 6 迁移后外键校验失败（{} 行）", bad.len());
+                }
+                sqlx::query("INSERT INTO options(name, value) VALUES('db_schema', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value")
+                    .bind("6")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
+            match res {
+                Ok(()) => {
+                    sqlx::query("COMMIT").execute(&mut *conn).await?;
+                }
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(e);
+                }
+            }
+            sqlx::query("PRAGMA foreign_keys = ON").execute(&mut *conn).await?;
+        }
         // 虚表可查（§7.2 启动断言）
         sqlx::query("SELECT rowid FROM post_fts LIMIT 1").fetch_optional(&self.pool).await.context("FTS5 虚表不可用")?;
         Ok(self.schema_version().await?)

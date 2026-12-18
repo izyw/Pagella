@@ -5,12 +5,87 @@ use super::*;
 use pagella_core::util::slugify_ascii;
 use pagella_render::{excerpt_from_html, html_hash, render_markdown};
 
+/// 内容类型的权限分区：post 归 posts，page 归 pages，自定义类型归 posts。
+fn kind_section(kind: &str) -> &'static str {
+    if kind == "page" {
+        "pages"
+    } else {
+        "posts"
+    }
+}
+
+/// 内容类型的后台基路径：post→/admin/posts，page→/admin/pages，自定义类型→/admin/contents/<kind>。
+fn kind_base(kind: &str) -> String {
+    match kind {
+        "post" => "/admin/posts".to_string(),
+        "page" => "/admin/pages".to_string(),
+        other => format!("/admin/contents/{other}"),
+    }
+}
+
+/// 内容类型的中文标签（内置文章/页面或插件注册类型的 label）。
+fn kind_label(kind: &str) -> String {
+    match kind {
+        "post" => "文章".to_string(),
+        "page" => "页面".to_string(),
+        other => crate::site_ext::type_def(other)
+            .map(|t| t.label_or_name())
+            .unwrap_or_else(|| other.to_string()),
+    }
+}
+
+/// 注册类型字段 → 后台表单控件（`tf_<key>`；布尔为复选框，其余按类型选控件）。
+fn type_field_html(f: &pagella_plugin::registry::FieldDef, val: &str) -> String {
+    let ctrl = format!("tf_{}", f.key);
+    let name = esc(&ctrl);
+    let req = if f.required { " required" } else { "" };
+    let mark = if f.required { " *" } else { "" };
+    let hint = if f.description.trim().is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"muted small\">{}</span>", esc(&f.description))
+    };
+    if f.field_type == "bool" {
+        let checked = if matches!(val.trim(), "1" | "true" | "yes" | "on") { " checked" } else { "" };
+        return format!(
+            "<label class=\"row\"><input type=\"checkbox\" name=\"{name}\" value=\"1\"{checked}> {label}{mark}</label>{hint}",
+            label = esc(&f.label_or_key()),
+        );
+    }
+    let label = esc(&f.label_or_key());
+    if f.field_type == "textarea" {
+        return format!(
+            "<label>{label}{mark}<textarea name=\"{name}\" rows=\"3\"{req}>{val}</textarea></label>{hint}",
+            val = esc(val)
+        );
+    }
+    if f.field_type == "select" {
+        let opts: String = f
+            .options
+            .iter()
+            .map(|o| format!("<option value=\"{o}\"{}>{o}</option>", sel(o == val.trim()), o = esc(o)))
+            .collect();
+        return format!("<label>{label}{mark}<select name=\"{name}\">{opts}</select></label>{hint}");
+    }
+    let input_type = match f.field_type.as_str() {
+        "number" => "number",
+        "date" => "date",
+        "url" => "url",
+        _ => "text",
+    };
+    let step = if input_type == "number" { " step=\"any\"" } else { "" };
+    format!(
+        "<label>{label}{mark}<input type=\"{input_type}\" name=\"{name}\" value=\"{val}\"{step}{req}></label>{hint}",
+        val = esc(val)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 文章 / 页面
 // ---------------------------------------------------------------------------
 
 async fn render_editor_list(a: &Actx, kind: &str) -> Response {
-    let section = if kind == "post" { "posts" } else { "pages" };
+    let section = kind_section(kind);
     if !a.can(section) {
         return a.forbidden("当前角色无权管理内容");
     }
@@ -25,7 +100,7 @@ async fn render_editor_list(a: &Actx, kind: &str) -> Response {
     let all_count: i64 = counts.values().sum();
     let site = a.st.site_opts();
     let tz = a.tz();
-    let base = if kind == "post" { "/admin/posts" } else { "/admin/pages" };
+    let base = kind_base(kind);
     let row_ids: Vec<i64> = rows.iter().map(|c| c.id).collect();
     let row_cats = repo::first_category_slugs(&a.st.db, &row_ids).await.unwrap_or_default();
     let mut trs = String::new();
@@ -68,7 +143,7 @@ async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         ("status", status.as_deref().unwrap_or("")),
         ("q", q.as_deref().unwrap_or("")),
     ];
-    let pager = pager_html(base, page, total_pages, extra);
+    let pager = pager_html(&base, page, total_pages, extra);
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
     let tab = |label: &str, st: &str, n: i64| -> String {
         let mut href = if st.is_empty() {
@@ -93,12 +168,13 @@ async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         )
     };
     let tabs = format!(
-        "{}{}{}{}{}",
+        "{}{}{}{}{}{}",
         tab("全部", "", all_count),
         tab("已发布", "publish", *counts.get("publish").unwrap_or(&0)),
         tab("草稿", "draft", *counts.get("draft").unwrap_or(&0)),
         tab("隐藏", "hidden", *counts.get("hidden").unwrap_or(&0)),
         tab("待审", "waiting", *counts.get("waiting").unwrap_or(&0)),
+        tab("定时", "scheduled", *counts.get("scheduled").unwrap_or(&0)),
     );
     let hidden_status = match status.as_deref() {
         Some(s) if !s.is_empty() => format!("<input type=\"hidden\" name=\"status\" value=\"{}\">", esc(s)),
@@ -110,19 +186,19 @@ async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         hidden_status = hidden_status,
         q = esc(q.as_deref().unwrap_or("")),
     );
-    let title = if kind == "post" { "文章" } else { "页面" };
+    let title = kind_label(kind);
     let body = format!(
         "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}</div><div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
         tabs = tabs,
         search = search,
-        title = esc(title),
+        title = esc(&title),
         total = total,
         page = page,
         trs = trs,
         pager = pager,
         del_forms = del_forms,
     );
-    a.admin_page(title, section, &body)
+    a.admin_page(&title, section, &body)
 }
 
 pub(super) async fn posts_list(a: &Actx, kind: &str) -> Response {
@@ -135,6 +211,7 @@ fn status_label(s: &str) -> &'static str {
         "draft" => "草稿",
         "hidden" => "隐藏",
         "waiting" => "待审",
+        "scheduled" => "定时",
         "spam" => "垃圾",
         "trash" => "回收站",
         "approved" => "已通过",
@@ -148,7 +225,7 @@ fn badge_cls(s: &str) -> &'static str {
         "publish" | "approved" => "pub",
         "draft" => "draft",
         "hidden" => "hidden",
-        "waiting" | "pending" => "pending",
+        "waiting" | "pending" | "scheduled" => "pending",
         "spam" => "spam",
         "trash" => "trash",
         "private" => "private",
@@ -164,9 +241,13 @@ fn sel(cond: bool) -> &'static str {
     }
 }
 
-fn status_options(current: &str) -> String {
-    ["publish", "draft", "hidden", "waiting"]
-        .iter()
+fn status_options(kind: &str, current: &str) -> String {
+    let list: &[&str] = if kind == "page" {
+        &["publish", "draft", "hidden"]
+    } else {
+        &["publish", "draft", "hidden", "waiting", "scheduled"]
+    };
+    list.iter()
         .map(|s| {
             format!(
                 "<option value=\"{s}\"{}>{}</option>",
@@ -178,7 +259,7 @@ fn status_options(current: &str) -> String {
 }
 
 pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
-    let section = if kind == "post" { "posts" } else { "pages" };
+    let section = kind_section(kind);
     if !a.can(section) {
         return a.forbidden("当前角色无权编辑内容");
     }
@@ -238,6 +319,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
             String::new(),
         ),
     };
+    let sticky = existing.as_ref().map(|c| c.sticky != 0).unwrap_or(false);
     let permalink_rule = site.get_or("permalink_pattern", "/{slug}/");
     let effective_url = match &existing {
         Some(c) => render_public::permalink(c, &site, &cat_slug_existing),
@@ -288,8 +370,8 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     };
     let del_form = if id_val > 0 {
         format!(
-            "<form id=\"del-form\" method=\"post\" action=\"/admin/{base}/{id}/delete\" class=\"hidden\">{csrf}</form>",
-            base = if kind == "post" { "posts" } else { "pages" },
+            "<form id=\"del-form\" method=\"post\" action=\"{base}/{id}/delete\" class=\"hidden\">{csrf}</form>",
+            base = kind_base(kind),
             id = id_val,
             csrf = a.form_hidden()
         )
@@ -309,6 +391,28 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     if field_src.is_empty() {
         field_src.push((String::new(), String::new()));
     }
+    let mut existing_field_map: std::collections::HashMap<String, String> = field_src.iter().cloned().collect();
+    let type_def = crate::site_ext::type_def(kind);
+    if let Some(def) = &type_def {
+        field_src.retain(|(n, _)| !def.fields.iter().any(|f| f.key == n.trim()));
+        if field_src.is_empty() {
+            field_src.push((String::new(), String::new()));
+        }
+    }
+    let type_fields = match &type_def {
+        Some(def) if !def.fields.is_empty() => {
+            let mut html = String::from("<details open><summary>类型字段</summary>");
+            for f in &def.fields {
+                let cur = existing_field_map
+                    .remove(&f.key)
+                    .unwrap_or_else(|| f.default.clone());
+                html.push_str(&type_field_html(f, &cur));
+            }
+            html.push_str("</details>");
+            html
+        }
+        _ => String::new(),
+    };
     let field_rows: String = field_src
         .iter()
         .enumerate()
@@ -326,17 +430,18 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     };
     let rev_link = if id_val > 0 {
         format!(
-            "<a class=\"btn ghost\" href=\"/admin/{base}/{id}/revisions\">历史版本（{rev_count}）</a>",
-            base = if kind == "post" { "posts" } else { "pages" },
+            "<a class=\"btn ghost\" href=\"{base}/{id}/revisions\">历史版本（{rev_count}）</a>",
+            base = kind_base(kind),
             id = id_val,
         )
     } else {
         String::new()
     };
+    let klabel = kind_label(kind);
     let heading = if id_val > 0 {
-        format!("编辑{}：{}", if kind == "post" { "文章" } else { "页面" }, esc(&title))
+        format!("编辑{klabel}：{}", esc(&title))
     } else {
-        format!("新建{}", if kind == "post" { "文章" } else { "页面" })
+        format!("新建{klabel}")
     };
     // 插件编辑页表单区：filter.admin_post_form，输出过 ammonia 清洗、≤32KB。
     let mut form_panels = String::new();
@@ -364,7 +469,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         }
     }
     let body = format!(
-        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details>{form_panels}<div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label><label class=\"row\"><input type=\"checkbox\" name=\"sticky\" value=\"1\"{sticky_chk}> 置顶（首页与列表优先展示）</label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details>{type_fields}<details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details>{form_panels}<div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
         csrf = a.form_hidden(),
         id = id_val,
         kind = kind,
@@ -372,7 +477,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         title = esc(&title),
         toolbar = md_toolbar,
         text = esc(&text),
-        status_opts = status_options(&status),
+        status_opts = status_options(kind, &status),
         tz = esc(&tz),
         created = esc(&created_str),
         slug = esc(&slug),
@@ -388,12 +493,14 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         tags = esc(&tags),
         view = view_link,
         delete_btn = delete_btn,
-        base = if kind == "post" { "posts" } else { "pages" },
+        base = kind_base(kind),
         dkey = esc(&draft_key),
         field_rows = field_rows,
         rev_link = rev_link,
         del_form = del_form,
         form_panels = form_panels,
+        sticky_chk = if sticky { " checked" } else { "" },
+        type_fields = type_fields,
     );
     a.admin_page(&heading, section, &body)
 }
@@ -430,33 +537,71 @@ fn parse_field_rows(form: &std::collections::HashMap<String, String>) -> Vec<(St
 
 pub(super) async fn post_save(a: &mut Actx) -> Response {
     let form = a.form();
-    let kind = match a.f(&form, "type").as_str() {
-        "page" => "page",
-        _ => "post",
+    let kind_raw = a.f(&form, "type");
+    let kind_s: String = if kind_raw == "page" {
+        "page".to_string()
+    } else if kind_raw.is_empty() || kind_raw == "post" {
+        "post".to_string()
+    } else if crate::site_ext::is_registered_type(&kind_raw) {
+        kind_raw.clone()
+    } else {
+        return a.message_page("保存失败", "未知的内容类型（插件未启用或类型名不合法）。");
     };
-    let section = if kind == "post" { "posts" } else { "pages" };
-    if !a.can(section) {
+    let kind = kind_s.as_str();
+    if !a.can(kind_section(kind)) {
         return a.forbidden("当前角色无权保存内容");
     }
     let id: i64 = a.f(&form, "id").trim().parse().unwrap_or(0);
     let tz = a.tz();
+    let status_in = a.f(&form, "status");
+    let mut fields_vec = parse_field_rows(&form);
+    // 已注册自定义类型字段（控件名 tf_<key>）
+    if let Some(def) = crate::site_ext::type_def(kind) {
+        for f in &def.fields {
+            if f.key.is_empty() {
+                continue;
+            }
+            let ctrl = format!("tf_{}", f.key);
+            let val = if f.field_type == "bool" {
+                if form.contains_key(&ctrl) { "1".to_string() } else { "0".to_string() }
+            } else {
+                form.get(&ctrl).cloned().unwrap_or_default()
+            };
+            fields_vec.retain(|(n, _)| n.trim() != f.key);
+            fields_vec.push((f.key.clone(), val));
+        }
+    }
+    // 插件元盒字段（filter.admin_post_save）：以已提交字段为底，合并插件返回的字段
+    let base_map: std::collections::HashMap<String, String> = fields_vec
+        .iter()
+        .map(|(k, v)| (k.trim().to_string(), v.clone()))
+        .collect();
+    let merged = a.st.plugins.admin_post_save_fields(&a.st.db, id, kind, &status_in, &base_map).await;
+    for (k, v) in merged {
+        if let Some(slot) = fields_vec.iter_mut().find(|(n, _)| n.trim() == k) {
+            slot.1 = v;
+        } else {
+            fields_vec.push((k, v));
+        }
+    }
     let draft = crate::content_write::ContentDraft {
         id,
         kind: kind.to_string(),
         title: a.f(&form, "title"),
         slug: a.f(&form, "slug"),
         text: a.f(&form, "text"),
-        status: a.f(&form, "status"),
+        status: status_in,
         created_at: parse_datetime_local(&a.f(&form, "created_at"), &tz),
         allow_comment: if form.contains_key("allow_comment") { 1 } else { 0 },
         password: a.f(&form, "password"),
         template: a.f(&form, "template"),
         sort_order: a.f(&form, "sort_order").trim().parse().unwrap_or(0),
         cover_media_id: a.f(&form, "cover_media_id").trim().parse::<i64>().ok(),
+        sticky: form.contains_key("sticky"),
         url_path: a.f(&form, "url_path"),
         categories: split_names(&a.f(&form, "categories")),
         tags: split_names(&a.f(&form, "tags")),
-        fields: parse_field_rows(&form),
+        fields: fields_vec,
         author_id: a.uid(),
         modified_at: now(),
     };
@@ -474,8 +619,8 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
     } else {
         a.audit("content.update", &ok.slug, &format!("id={} status={}", ok.id, ok.status)).await;
     }
-    let base = if kind == "post" { "posts" } else { "pages" };
-    a.redirect(&format!("/admin/{base}/{}?m=saved", ok.id))
+    let base = kind_base(kind);
+    a.redirect(&format!("{base}/{}?m=saved", ok.id))
 }
 
 pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
@@ -483,7 +628,7 @@ pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
     let Some(c) = repo::content_by_id(&a.st.db, id).await.ok().flatten() else {
         return not_found(a);
     };
-    let section = if c.r#type == "post" { "posts" } else { "pages" };
+    let section = kind_section(&c.r#type);
     if !a.can(section) {
         return a.forbidden("当前角色无权删除内容");
     }
@@ -508,7 +653,8 @@ pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
         )
         .await;
     a.st.spawn_static_rebuild();
-    a.redirect(&format!("/admin/{}?m=deleted", if section == "posts" { "posts" } else { "pages" }))
+    let _ = section;
+    a.redirect(&format!("{}?m=deleted", kind_base(&c.r#type)))
 }
 
 // ---------------------------------------------------------------------------
@@ -517,8 +663,7 @@ pub(super) async fn post_delete(a: &mut Actx, id: i64) -> Response {
 
 /// 内容存在 + 类型匹配 + 当前角色可操作（作者只能动自己的）。
 async fn revision_guard(a: &Actx, kind: &str, id: i64) -> Result<(pagella_core::models::Content, String), Response> {
-    let base = if kind == "post" { "posts" } else { "pages" };
-    if !a.can(base) {
+    if !a.can(kind_section(kind)) {
         return Err(a.forbidden("当前角色无权操作该内容"));
     }
     let Some(c) = repo::content_by_id(&a.st.db, id).await.ok().flatten() else {
@@ -530,7 +675,7 @@ async fn revision_guard(a: &Actx, kind: &str, id: i64) -> Result<(pagella_core::
     if a.role() == "author" && c.author_id != a.uid() {
         return Err(a.forbidden("作者只能操作自己的文章"));
     }
-    Ok((c, base.to_string()))
+    Ok((c, kind_base(kind)))
 }
 
 pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
@@ -538,7 +683,7 @@ pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let section = if kind == "post" { "posts" } else { "pages" };
+    let section = kind_section(kind);
     let tz = a.tz();
     let revs = repo::revisions_for_content(&a.st.db, id, 100).await.unwrap_or_default();
     let uname: std::collections::HashMap<i64, String> = repo::user_list(&a.st.db)
@@ -558,7 +703,7 @@ pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
         let preview: String = r.excerpt.chars().take(60).collect();
         let rev_title = if r.title_raw.is_empty() { &r.title } else { &r.title_raw };
         rows.push_str(&format!(
-            "<tr><td><code>#{rid}</code>{cur}</td><td class=\"col-date\">{when}</td><td>{editor}</td><td>{status}</td><td>{title}</td><td class=\"small\">{preview}</td><td class=\"small\">{fields}</td><td class=\"col-ops\"><div class=\"actions\"><form method=\"post\" action=\"/admin/{base}/{id}/revisions/{rid}/restore\" data-confirm=\"确认把内容回滚到这个版本？当前版本会先存入历史。\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">回滚到此版本</button></form><form method=\"post\" action=\"/admin/{base}/{id}/revisions/{rid}/delete\" data-confirm=\"确认删除这条历史版本？\">{csrf}<button class=\"btn ghost btn--sm\" type=\"submit\">删除</button></form></div></td></tr>",
+            "<tr><td><code>#{rid}</code>{cur}</td><td class=\"col-date\">{when}</td><td>{editor}</td><td>{status}</td><td>{title}</td><td class=\"small\">{preview}</td><td class=\"small\">{fields}</td><td class=\"col-ops\"><div class=\"actions\"><form method=\"post\" action=\"{base}/{id}/revisions/{rid}/restore\" data-confirm=\"确认把内容回滚到这个版本？当前版本会先存入历史。\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">回滚到此版本</button></form><form method=\"post\" action=\"{base}/{id}/revisions/{rid}/delete\" data-confirm=\"确认删除这条历史版本？\">{csrf}<button class=\"btn ghost btn--sm\" type=\"submit\">删除</button></form></div></td></tr>",
             rid = r.id,
             cur = if i == 0 { " <span class=\"muted small\">最近</span>" } else { "" },
             when = esc(&when),
@@ -577,7 +722,7 @@ pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
     }
     let title_now = if c.title_raw.is_empty() { c.title.clone() } else { c.title_raw.clone() };
     let body = format!(
-        "<div class=\"card\"><div class=\"actions\"><a class=\"btn ghost\" href=\"/admin/{base}/{id}\">返回编辑</a></div><p class=\"muted small\">当前版本：{title_now}（{status}，{modified}）。每次保存前旧版本自动存入这里，最多保留 50 条；回滚前也会先把当前版本存进来。</p><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>版本</th><th>时间</th><th>修改人</th><th>状态</th><th>标题</th><th>摘要</th><th>自定义字段</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
+        "<div class=\"card\"><div class=\"actions\"><a class=\"btn ghost\" href=\"{base}/{id}\">返回编辑</a></div><p class=\"muted small\">当前版本：{title_now}（{status}，{modified}）。每次保存前旧版本自动存入这里，最多保留 50 条；回滚前也会先把当前版本存进来。</p><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>版本</th><th>时间</th><th>修改人</th><th>状态</th><th>标题</th><th>摘要</th><th>自定义字段</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
         base = base,
         id = id,
         title_now = esc(&title_now),
@@ -605,7 +750,7 @@ pub(super) async fn revision_restore(a: &mut Actx, kind: &str, id: i64, rid: i64
         }
     };
     a.audit("content.revision.restore", &ok.slug, &format!("id={} revision={rid} status={}", ok.id, ok.status)).await;
-    a.redirect(&format!("/admin/{base}/{id}?m=revision_restored"))
+    a.redirect(&format!("{base}/{id}?m=revision_restored"))
 }
 
 pub(super) async fn revision_delete(a: &mut Actx, kind: &str, id: i64, rid: i64) -> Response {
@@ -615,7 +760,7 @@ pub(super) async fn revision_delete(a: &mut Actx, kind: &str, id: i64, rid: i64)
     };
     let _ = repo::revision_delete(&a.st.db, id, rid).await;
     a.audit("content.revision.delete", &c.slug, &format!("id={id} revision={rid}")).await;
-    a.redirect(&format!("/admin/{base}/{id}/revisions?m=revision_deleted"))
+    a.redirect(&format!("{base}/{id}/revisions?m=revision_deleted"))
 }
 
 // ---------------------------------------------------------------------------
@@ -626,23 +771,44 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
     if !a.can("metas") {
         return a.forbidden("当前角色无权管理分类与标签");
     }
-    let cats = repo::meta_list(&a.st.db, "category").await.unwrap_or_default();
-    let tags = repo::meta_list(&a.st.db, "tag").await.unwrap_or_default();
+    let mut tax_list: Vec<(String, String, bool)> = vec![
+        ("category".to_string(), "分类".to_string(), true),
+        ("tag".to_string(), "标签".to_string(), false),
+    ];
+    for t in crate::site_ext::regs().taxonomies {
+        tax_list.push((t.name.clone(), t.label_or_name(), t.hierarchical));
+    }
     let mut del_forms = String::new();
     let mut body = String::new();
-    for (mtype, label, list) in [("category", "分类", &cats), ("tag", "标签", &tags)] {
+    for (mtype, label, hierarchical) in &tax_list {
+        let list = repo::meta_list(&a.st.db, mtype).await.unwrap_or_default();
         let mut trs = String::new();
         for m in list.iter() {
+            let parent_ctrl = if *hierarchical {
+                let mut opts = String::from("<option value=\"0\">无（顶级）</option>");
+                for p in list.iter().filter(|p| p.id != m.id) {
+                    opts.push_str(&format!(
+                        "<option value=\"{}\"{}>{}</option>",
+                        p.id,
+                        if p.id == m.parent_id { " selected" } else { "" },
+                        esc(&p.name)
+                    ));
+                }
+                format!("<select name=\"parent_id\" aria-label=\"父级\">{opts}</select>")
+            } else {
+                String::new()
+            };
             trs.push_str(&format!(
-                "<tr><td><form id=\"mf-{id}\" method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><input name=\"name\" value=\"{name}\" required><input name=\"slug\" value=\"{slug}\" placeholder=\"slug\"><input name=\"description\" value=\"{desc}\" placeholder=\"描述\"><input name=\"sort_order\" value=\"{so}\" class=\"w60\"></form></td><td class=\"mono\">{cnt}</td><td class=\"mono\">{created}</td><td class=\"ops\"><button class=\"link\" type=\"submit\" form=\"mf-{id}\">保存</button><button class=\"link danger\" type=\"submit\" form=\"md-{id}\" data-confirm=\"确认删除{mtype_label}「{name}」？关联关系会一并解除。\">删除</button></td></tr>",
+                "<tr><td><form id=\"mf-{id}\" method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><input name=\"name\" value=\"{name}\" required><input name=\"slug\" value=\"{slug}\" placeholder=\"slug\"><input name=\"description\" value=\"{desc}\" placeholder=\"描述\"><input name=\"sort_order\" value=\"{so}\" class=\"w60\">{parent_ctrl}</form></td><td class=\"mono\">{cnt}</td><td class=\"mono\">{created}</td><td class=\"ops\"><button class=\"link\" type=\"submit\" form=\"mf-{id}\">保存</button><button class=\"link danger\" type=\"submit\" form=\"md-{id}\" data-confirm=\"确认删除{mtype_label}「{name}」？关联关系会一并解除。\">删除</button></td></tr>",
                 id = m.id,
                 csrf = a.form_hidden(),
                 mtype = mtype,
-                mtype_label = if mtype == "category" { "分类" } else { "标签" },
+                mtype_label = esc(label),
                 name = esc(&m.name),
                 slug = esc(&m.slug),
                 desc = esc(&m.description),
                 so = m.sort_order,
+                parent_ctrl = parent_ctrl,
                 cnt = m.count,
                 created = m.id,
             ));
@@ -655,11 +821,21 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
         if trs.is_empty() {
             trs.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无</td></tr>");
         }
+        let parent_new = if *hierarchical {
+            let mut opts = String::from("<option value=\"0\">无（顶级）</option>");
+            for p in list.iter() {
+                opts.push_str(&format!("<option value=\"{}\">{}</option>", p.id, esc(&p.name)));
+            }
+            format!("<label>父级<select name=\"parent_id\">{opts}</select></label>")
+        } else {
+            String::new()
+        };
         body.push_str(&format!(
-            "<div class=\"card\"><h2>{label}</h2><form method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"0\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><label>名称<input name=\"name\" required placeholder=\"新{label}名称\"></label><label>slug<input name=\"slug\" placeholder=\"留空自动\"></label><label>描述<input name=\"description\"></label><button class=\"btn primary\" type=\"submit\">新增{label}</button></form><table class=\"table\"><thead><tr><th>名称 / slug / 描述 / 排序</th><th>数量</th><th>ID</th><th></th></tr></thead><tbody>{trs}</tbody></table></div>",
-            label = label,
-            csrf = a.form_hidden(),
+            "<div class=\"card\"><h2>{label} <span class=\"mono muted\">{mtype}</span></h2><form method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"0\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><label>名称<input name=\"name\" required placeholder=\"新{label}名称\"></label><label>slug<input name=\"slug\" placeholder=\"留空自动\"></label><label>描述<input name=\"description\"></label>{parent_new}<label>排序<input name=\"sort_order\" value=\"0\" class=\"w60\"></label><button class=\"btn primary\" type=\"submit\">新增{label}</button></form><table class=\"table\"><thead><tr><th>名称 / slug / 描述 / 排序 / 父级</th><th>数量</th><th>ID</th><th></th></tr></thead><tbody>{trs}</tbody></table></div>",
+            label = esc(label),
             mtype = mtype,
+            csrf = a.form_hidden(),
+            parent_new = parent_new,
             trs = trs,
         ));
     }
@@ -673,7 +849,12 @@ pub(super) async fn meta_save(a: &mut Actx) -> Response {
     }
     let form = a.form();
     let id: i64 = a.f(&form, "id").trim().parse().unwrap_or(0);
-    let mtype = if a.f(&form, "type") == "tag" { "tag" } else { "category" };
+    let mtype_in = a.f(&form, "type");
+    let mtype: String = if mtype_in == "category" || mtype_in == "tag" || crate::site_ext::tax_def(&mtype_in).is_some() {
+        mtype_in
+    } else {
+        "category".to_string()
+    };
     let name = a.f(&form, "name").trim().to_string();
     if name.is_empty() {
         return a.message_page("保存失败", "名称不能为空。");
@@ -686,6 +867,23 @@ pub(super) async fn meta_save(a: &mut Actx) -> Response {
     };
     let description = a.f(&form, "description").trim().to_string();
     let sort_order: i64 = a.f(&form, "sort_order").trim().parse().unwrap_or(0);
+    let parent_raw: i64 = a.f(&form, "parent_id").trim().parse().unwrap_or(0);
+    let parent_id: i64 = if parent_raw <= 0 || parent_raw == id {
+        0
+    } else {
+        match repo::meta_by_id(&a.st.db, parent_raw).await.ok().flatten() {
+            Some(p) if p.r#type == mtype => {
+                if id > 0 {
+                    let desc = repo::meta_descendant_ids(&a.st.db, &mtype, id).await.unwrap_or_default();
+                    if desc.contains(&parent_raw) {
+                        return a.message_page("保存失败", "父级不能选择当前术语的下级。");
+                    }
+                }
+                parent_raw
+            }
+            _ => return a.message_page("保存失败", "父级术语不存在或不属于同一分类法。"),
+        }
+    };
     let old = if id > 0 { repo::meta_by_id(&a.st.db, id).await.ok().flatten() } else { None };
     let mut meta_changed: Vec<&'static str> = Vec::new();
     let new_id = if id > 0 {
@@ -707,24 +905,27 @@ pub(super) async fn meta_save(a: &mut Actx) -> Response {
             if o.sort_order != sort_order {
                 meta_changed.push("sort_order");
             }
+            if o.parent_id != parent_id {
+                meta_changed.push("parent_id");
+            }
         }
-        if let Err(e) = repo::meta_update(&a.st.db, id, &name, &slug_final, &description, sort_order).await {
+        if let Err(e) = repo::meta_update_full(&a.st.db, id, &name, &slug_final, &description, sort_order, parent_id).await {
             return a.message_page("保存失败", &format!("{e:#}"));
         }
         id
     } else {
-        match repo::meta_create(&a.st.db, &name, &slug, mtype, &description, sort_order).await {
+        match repo::meta_create_full(&a.st.db, &name, &slug, &mtype, &description, sort_order, parent_id).await {
             Ok(nid) => nid,
             Err(e) => return a.message_page("保存失败", &format!("{e:#}")),
         }
     };
     if id > 0 {
         if !meta_changed.is_empty() && a.st.plugins.has_hook("action.meta.updated") {
-            let ev = json!({"type": mtype, "id": id, "changed": meta_changed});
+            let ev = json!({"type": mtype.as_str(), "id": id, "changed": meta_changed});
             a.st.plugins.run_action("action.meta.updated", &a.st.db, &ev.to_string()).await;
         }
     } else if a.st.plugins.has_hook("action.meta.created") {
-        let ev = json!({"type": mtype, "id": new_id, "name": name, "slug": slug, "parent_id": 0});
+        let ev = json!({"type": mtype.as_str(), "id": new_id, "name": name, "slug": slug, "parent_id": parent_id});
         a.st.plugins.run_action("action.meta.created", &a.st.db, &ev.to_string()).await;
     }
     let _ = a.st.bump_epoch().await;
@@ -789,13 +990,20 @@ pub(super) async fn comments_page(a: &Actx) -> Response {
             "<button class=\"link danger\" type=\"submit\" form=\"cd-{id}\" data-confirm=\"确认删除该评论及其回复？\">删除</button>",
             id = c.id
         ));
+        let tools = format!(
+            "<details><summary class=\"small\">编辑 / 回复</summary><form method=\"post\" action=\"/admin/comments/{id}/edit\" class=\"inline-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><textarea name=\"text\" rows=\"3\" required>{text}</textarea><button class=\"btn btn--sm\" type=\"submit\">保存正文</button></form><form method=\"post\" action=\"/admin/comments/{id}/reply\" class=\"inline-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><textarea name=\"text\" rows=\"2\" placeholder=\"以管理员身份回复 {author}…\" required></textarea><button class=\"btn btn--sm\" type=\"submit\">发表回复</button></form></details>",
+            id = c.id,
+            csrf = a.csrf.as_str(),
+            text = esc(&c.text),
+            author = esc(&c.author),
+        );
         del_forms.push_str(&format!(
             "<form id=\"cd-{id}\" method=\"post\" action=\"/admin/comments/{id}/delete\" class=\"hidden\">{csrf}</form>",
             id = c.id,
             csrf = a.form_hidden()
         ));
         trs.push_str(&format!(
-            "<tr><td class=\"mono\">{id}</td><td><b>{author}</b><br><span class=\"muted small\">{mail}<br>{url}</span></td><td class=\"cm-text\">{text}<br><a class=\"small\" href=\"/admin/posts/{cid}\">文章 #{cid}</a></td><td><span class=\"tag st-{st}\">{st_label}</span></td><td class=\"mono\">{time}<br><span class=\"muted small\">{ip}</span></td><td class=\"ops\">{ops}</td></tr>",
+            "<tr><td class=\"mono\">{id}</td><td><b>{author}</b><br><span class=\"muted small\">{mail}<br>{url}</span></td><td class=\"cm-text\">{text}<br><a class=\"small\" href=\"/admin/posts/{cid}\">文章 #{cid}</a>{tools}</td><td><span class=\"tag st-{st}\">{st_label}</span></td><td class=\"mono\">{time}<br><span class=\"muted small\">{ip}</span></td><td class=\"ops\">{ops}</td></tr>",
             id = c.id,
             author = esc(&c.author),
             mail = esc(&c.mail),
@@ -807,6 +1015,7 @@ pub(super) async fn comments_page(a: &Actx) -> Response {
             time = esc(&fmt_dt(c.created_at, &tz, "%Y-%m-%d %H:%M")),
             ip = esc(&c.ip_prefix),
             ops = ops,
+            tools = tools,
         ));
     }
     if trs.is_empty() {
@@ -890,6 +1099,97 @@ pub(super) async fn comment_delete(a: &mut Actx, id: i64) -> Response {
     a.redirect("/admin/comments?m=deleted")
 }
 
+pub(super) async fn comment_edit(a: &mut Actx, id: i64) -> Response {
+    if !a.can("comments") {
+        return a.forbidden("当前角色无权管理评论");
+    }
+    let form = a.form();
+    let text = a.f(&form, "text").trim().to_string();
+    if text.is_empty() || text.chars().count() > 5000 {
+        return a.message_page("保存失败", "评论内容需为 1–5000 个字符。");
+    }
+    let Some(c) = repo::comment_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    if let Err(e) = repo::comment_set_text(&a.st.db, id, &text).await {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    a.audit("comment.edit", &format!("comment#{id}"), &format!("cid={}", c.cid)).await;
+    if a.st.plugins.has_hook("action.comment.updated") {
+        let ev = json!({"comment_id": id, "post_id": c.cid});
+        a.st.plugins.run_action("action.comment.updated", &a.st.db, &ev.to_string()).await;
+    }
+    crate::public::invalidate_after_comment_change(&a.st, c.cid).await;
+    a.redirect("/admin/comments?m=saved")
+}
+
+pub(super) async fn comment_reply(a: &mut Actx, id: i64) -> Response {
+    if !a.can("comments") {
+        return a.forbidden("当前角色无权管理评论");
+    }
+    let form = a.form();
+    let text = a.f(&form, "text").trim().to_string();
+    if text.is_empty() || text.chars().count() > 5000 {
+        return a.message_page("回复失败", "回复内容需为 1–5000 个字符。");
+    }
+    let Some(parent) = repo::comment_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    let Some(u) = a.user().cloned() else {
+        return a.forbidden("需要登录");
+    };
+    let uname = {
+        let s = u.screen_name.trim();
+        if s.is_empty() { u.name.clone() } else { s.to_string() }
+    };
+    let input = repo::CommentInput {
+        cid: parent.cid,
+        parent_id: id,
+        author_id: u.id,
+        author: uname.clone(),
+        mail: u.mail.clone(),
+        url: u.url.clone(),
+        ip_prefix: a.ip.clone(),
+        agent: "admin-reply".to_string(),
+        text: text.clone(),
+        status: "approved".to_string(),
+    };
+    let new_id = match a.st.submit_comment(input).await {
+        Ok(v) => v,
+        Err(e) => return a.message_page("回复失败", &e),
+    };
+    a.audit("comment.reply", &format!("comment#{new_id}"), &format!("parent={id} cid={}", parent.cid)).await;
+    let site = a.st.site_opts();
+    let content = repo::content_by_id(&a.st.db, parent.cid).await.ok().flatten();
+    let (ptitle, purl) = match &content {
+        Some(c) => {
+            let rels = repo::rels_for_content(&a.st.db, c.id).await.unwrap_or_default();
+            (c.title.clone(), render_public::permalink(c, &site, render_public::first_category_slug(&rels)))
+        }
+        None => (String::new(), String::new()),
+    };
+    crate::notify::comment_submitted(
+        &a.st, &ptitle, &purl, &uname, &u.mail, &text, "approved", id, Some(parent.mail.clone()),
+    )
+    .await;
+    if a.st.plugins.has_hook("action.comment.created") || a.st.plugins.has_hook("action.comment.approved") {
+        let payload = json!({
+            "id": new_id, "post_id": parent.cid, "cid": parent.cid, "parent": id,
+            "author": uname, "mail": u.mail, "url": u.url, "text": text, "status": "approved",
+            "created_at": now(), "post_title": ptitle, "post_url": purl, "admin_reply": true,
+        })
+        .to_string();
+        if a.st.plugins.has_hook("action.comment.created") {
+            a.st.plugins.run_action("action.comment.created", &a.st.db, &payload).await;
+        }
+        if a.st.plugins.has_hook("action.comment.approved") {
+            a.st.plugins.run_action("action.comment.approved", &a.st.db, &payload).await;
+        }
+    }
+    crate::public::invalidate_after_comment_change(&a.st, parent.cid).await;
+    a.redirect("/admin/comments?m=saved")
+}
+
 // ---------------------------------------------------------------------------
 // 媒体
 // ---------------------------------------------------------------------------
@@ -905,15 +1205,24 @@ pub(super) async fn media_page(a: &Actx) -> Response {
     let mut cards = String::new();
     for m in &rows {
         let url = format!("/media/{}", m.path);
+        let img_alt = if m.alt.trim().is_empty() {
+            pagella_core::util::take_chars(&m.path, 24)
+        } else {
+            m.alt.clone()
+        };
         cards.push_str(&format!(
-            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{w}×{h} · {kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span></figcaption></figure>",
+            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{w}×{h} · {kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span><details><summary class=\"small\">标题 / 替代文本 / 说明</summary><form method=\"post\" action=\"/admin/media/{id}/meta\" class=\"inline-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><label>标题<input name=\"title\" value=\"{title}\"></label><label>替代文本<input name=\"alt\" value=\"{altv}\"></label><label>说明<input name=\"caption\" value=\"{caption}\"></label><button class=\"btn btn--sm\" type=\"submit\">保存元数据</button></form></details></figcaption></figure>",
             url = esc(&url),
-            alt = esc(&pagella_core::util::take_chars(&m.path, 24)),
+            alt = esc(&img_alt),
             path = esc(&m.path),
             w = m.width,
             h = m.height,
             kb = m.bytes as f64 / 1024.0,
-            id = m.id
+            id = m.id,
+            csrf = a.csrf.as_str(),
+            title = esc(&m.title),
+            altv = esc(&m.alt),
+            caption = esc(&m.caption),
         ));
     }
     if cards.is_empty() {
@@ -1020,6 +1329,27 @@ pub(super) async fn media_delete(a: &mut Actx, id: i64) -> Response {
         a.st.plugins.run_action("action.media.deleted", &a.st.db, &ev.to_string()).await;
     }
     a.redirect("/admin/media?m=deleted")
+}
+
+pub(super) async fn media_meta_save(a: &mut Actx, id: i64) -> Response {
+    if !a.can("media") {
+        return a.forbidden("当前角色无权管理媒体");
+    }
+    let Some(m) = repo::media_by_id(&a.st.db, id).await.ok().flatten() else {
+        return not_found(a);
+    };
+    if a.role() == "author" && m.author_id != a.uid() {
+        return a.forbidden("作者只能编辑自己上传的媒体");
+    }
+    let form = a.form();
+    let title = pagella_core::util::take_chars(a.f(&form, "title").trim(), 200);
+    let alt = pagella_core::util::take_chars(a.f(&form, "alt").trim(), 300);
+    let caption = pagella_core::util::take_chars(a.f(&form, "caption").trim(), 500);
+    if let Err(e) = repo::media_update_meta(&a.st.db, id, &title, &alt, &caption).await {
+        return a.message_page("保存失败", &format!("{e:#}"));
+    }
+    a.audit("media.meta", &m.path, &format!("id={id}")).await;
+    a.redirect("/admin/media?m=saved")
 }
 
 // ---------------------------------------------------------------------------
@@ -1640,21 +1970,11 @@ pub(super) async fn plugin_delete(a: &mut Actx, id: &str) -> Response {
         return a.message_page("删除失败", "内置插件不可删除。");
     }
     let write_before = has_write_path_filter(&a.st);
-    if p.enabled {
-        // 先触发 lifecycle.deactivate（此刻插件仍处于启用状态，钩子才会被执行），再停用并重载
-        let _ = a
-            .st
-            .plugins
-            .run_action("lifecycle.deactivate", &a.st.db, &json!({"plugin_id": id}).to_string())
-            .await;
-        let _ = repo::opt_set(&a.st.db, &format!("plugin.{id}.enabled"), "0").await;
-        let _ = a.st.reload_plugins().await;
-    }
-    match a.st.plugins.delete_plugin(id) {
+    match a.st.plugins.uninstall_plugin(id, &a.st.db).await {
         Ok(()) => {
             let _ = a.st.reload_plugins().await;
             let _ = a.st.bump_epoch().await;
-            a.audit("plugin.delete", id, "删除用户插件目录").await;
+            a.audit("plugin.uninstall", id, "卸载用户插件（生命周期钩子 / 任务取消 / 设置清理）").await;
             if write_before || has_write_path_filter(&a.st) {
                 spawn_plugin_change_rebuild(&a.st);
             } else {
@@ -1693,6 +2013,13 @@ pub(super) async fn plugin_admin_ext(a: &mut Actx, id: &str, rest: &[&str]) -> R
             "插件不存在、未启用、未声明 admin_page 权限，或没有返回内容。",
         );
     };
+    if let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(&out) {
+        if let Some(loc) = m.get("redirect").and_then(|v| v.as_str()) {
+            if loc.starts_with("/admin/") && !loc.contains("//") && !loc.contains('\\') {
+                return a.redirect(loc);
+            }
+        }
+    }
     let (status, ct, body) = match serde_json::from_str::<serde_json::Value>(&out) {
         Ok(serde_json::Value::Object(m)) => {
             let status = m.get("status").and_then(|v| v.as_u64()).unwrap_or(200) as u16;

@@ -537,7 +537,15 @@ async fn run_callback(host: &dyn HostApi, call: &Value) -> Value {
             let body = s("body").unwrap_or_default();
             host.mail_send(&to, &subject, &body).await.map(|_| Value::Null)
         }
-        other => Err(format!("未知回调 op: {other}")),
+        // 其余扩展回调（query_posts / get_post / list_terms / get_user / entity_meta_* /
+        // post_fields_set / task_* / http_request）统一交给宿主 `extended`（内部按能力校验）。
+        other => match host.extended(other, &call.to_string()).await {
+            Ok(s) => match serde_json::from_str::<Value>(&s) {
+                Ok(v) => Ok(v),
+                Err(e) => Err(format!("宿主回调返回值不是合法 JSON: {e}")),
+            },
+            Err(e) => Err(e),
+        },
     };
     match res {
         Ok(value) => serde_json::json!({ "id": id, "ok": true, "value": value }),

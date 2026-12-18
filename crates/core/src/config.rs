@@ -13,6 +13,7 @@ pub struct Config {
     pub media: MediaConfig,
     pub security: SecurityConfig,
     pub mail: MailConfig,
+    pub market: MarketConfig,
     pub update: UpdateConfig,
     pub log: LogConfig,
 }
@@ -79,6 +80,19 @@ pub struct MailConfig {
     pub smtp_pass: String,
     pub from: String,
     pub tls: String,
+    /// 新评论（含待审）时通知管理员（发往第一个可用管理员的邮箱）。
+    pub notify_admin: bool,
+    /// 回复评论时通知被回复者（其邮箱非空且与回复者不同）。
+    pub notify_commenter: bool,
+}
+
+/// 扩展市场（简易目录）：索引 JSON 地址与可选的包签名公钥（PEM 文件路径）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarketConfig {
+    pub index_url: String,
+    /// 公钥 PEM 文件路径；非空时市场安装强制要求包带 `.sig` 且通过 openssl 校验。
+    pub public_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +120,7 @@ impl Default for Config {
             media: MediaConfig::default(),
             security: SecurityConfig::default(),
             mail: MailConfig::default(),
+            market: MarketConfig::default(),
             update: UpdateConfig::default(),
             log: LogConfig::default(),
         }
@@ -173,6 +188,16 @@ impl Default for MailConfig {
             smtp_pass: String::new(),
             from: String::new(),
             tls: "implicit".into(),
+            notify_admin: true,
+            notify_commenter: false,
+        }
+    }
+}
+impl Default for MarketConfig {
+    fn default() -> Self {
+        Self {
+            index_url: "https://raw.githubusercontent.com/izyw/pagella/main/catalog/index.json".into(),
+            public_key: String::new(),
         }
     }
 }

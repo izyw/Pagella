@@ -24,13 +24,8 @@
     </div>
     <div class="mast-rule" aria-hidden="true"></div>
     <nav class="mast-nav" aria-label="站点导航">
-      {% for raw in settings('nav_links')|default('首页 | /')|split('\n') %}
-      {% set parts = raw|trim|split('|') %}
-      {% set label = parts[0]|trim %}
-      {% set href = (parts[1]|default('/'))|trim %}
-      {% if label %}
-      <a href="{{ href }}"{% if (href == '/' and page.kind == 'home') or (href == '/archives/' and page.kind in ['archives', 'year', 'month']) or (href != '/' and page.base_url and page.base_url == href) %} aria-current="page"{% endif %}>{{ label }}</a>
-      {% endif %}
+      {% for it in menu('main') %}
+      <a href="{{ it.url }}"{% if (it.url == '/' and page.kind == 'home') or (it.url == '/archives/' and page.kind in ['archives', 'year', 'month']) or (it.url != '/' and page.base_url and page.base_url == it.url) %} aria-current="page"{% endif %}>{{ it.label }}</a>
       {% endfor %}
       <span class="nav-end"><a href="/feed/">RSS · 订阅</a></span>
     </nav>

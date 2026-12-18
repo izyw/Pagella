@@ -238,7 +238,8 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         Route::Search { q, page }
     } else {
         match Route::parse_path(&path) {
-            Some(r) => r,
+            // 插件注册的自定义类型/分类法路由（`/<base>/…`）在解析后统一裁决。
+            Some(r) => render_public::resolve_registered_route(r),
             None => Route::NotFound,
         }
     };
@@ -1107,6 +1108,16 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     // 只让该内容页的 moka 键失效（comment_ver），受影响的静态页入队攒 5 秒局部更新（去重 + 单飞 + 独立线程）。
     st.bump_comment_ver(cid);
     st.schedule_static_paths(comment_static_paths(&st, &content, &metas, &site));
+    // 0.8.0：配置了 SMTP 时按 [mail] notify_admin / notify_commenter 发通知（失败只记日志）
+    let pmail = if parent_id > 0 {
+        repo::comment_by_id(&st.db, parent_id).await.ok().flatten().map(|p| p.mail)
+    } else {
+        None
+    };
+    crate::notify::comment_submitted(
+        &st, &content.title, &back, &author, &mail, &text, status, parent_id, pmail,
+    )
+    .await;
     if st.plugins.has_hook("action.comment.created") || st.plugins.has_hook("action.comment.approved") {
         let payload = serde_json::json!({
             "id": new_id,

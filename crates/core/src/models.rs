@@ -45,6 +45,8 @@ pub struct Content {
     pub cover_media_id: Option<i64>,
     /// 单篇自定义链接（空串表示按站点永久链接模板自动生成）。
     pub url_path: String,
+    /// 置顶（1 = 首页列表优先展示）。
+    pub sticky: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
@@ -86,6 +88,12 @@ pub struct Media {
     pub variants: String,
     pub created_at: i64,
     pub author_id: i64,
+    /// 媒体标题（空串表示未设置）。
+    pub title: String,
+    /// 替代文本（alt）。
+    pub alt: String,
+    /// 说明文字（caption）。
+    pub caption: String,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
@@ -161,4 +169,15 @@ pub struct SearchHit {
     pub excerpt: String,
     pub comments_num: i64,
     pub snippet: String,
+}
+
+/// 插件任务（自定义间隔定时任务或单次任务）。
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
+pub struct PluginTask {
+    pub plugin_id: String,
+    pub name: String,
+    pub due_at: i64,
+    pub interval_sec: i64,
+    pub payload: String,
+    pub created_at: i64,
 }

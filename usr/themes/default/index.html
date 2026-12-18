@@ -2,6 +2,7 @@
 {% block content %}
 {% set WD = ['一', '二', '三', '四', '五', '六', '日'] %}
 {% if page.kind == "home" %}
+  {% set w_top = widget_area('home_top') %}{% if w_top %}<div class="widgets-area widgets-top">{{ w_top|safe }}</div>{% endif %}
   {% if posts and posts|length > 0 %}
   <ol class="post-list">
   {% for post in posts %}
@@ -22,6 +23,7 @@
   {% endfor %}
   </ol>
   {% include "partials/pagination.html" %}
+  {% set w_bot = widget_area('home_bottom') %}{% if w_bot %}<div class="widgets-area widgets-bottom">{{ w_bot|safe }}</div>{% endif %}
   {% else %}
   <section class="empty-block">
     <h2>这里还没有文章</h2>
@@ -29,6 +31,7 @@
     <a class="btn" href="/admin">进入后台</a>
   </section>
   {% endif %}
+  {% set w_side = widget_area('sidebar') %}{% if w_side %}<aside class="widgets-area widgets-side" aria-label="侧栏">{{ w_side|safe }}</aside>{% endif %}
 {% elif page.kind == "search" %}
   <div class="page-head">
     <h1>搜索</h1>

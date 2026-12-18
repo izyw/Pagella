@@ -1,6 +1,6 @@
 # 主题开发与 WordPress / Typecho 主题移植指南
 
-适用版本：Pagella 0.7.6（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
+适用版本：Pagella 0.8.0（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
 
 ## 1. 目录结构与 `theme.toml`
 
@@ -61,7 +61,39 @@ description = "说明（可选）"
 | `url` | `{{ '/tag/rust/'|url }}` | 拼站点 URL |
 | `json` | `{{ data|json }}` | 序列化为 JSON |
 
-函数：`theme_url()`、`site_url(path)`、`settings(key)`、`has_setting(key)`。
+函数：`theme_url()`、`site_url(path)`、`settings(key)`、`has_setting(key)`，以及 0.8.0 的受控数据函数 / 菜单 / 小工具 / 主题区域（见下）。
+
+### 数据函数、菜单、小工具与主题区域（0.8.0）
+
+模板内可直接调用下列只读数据函数（只返回已发布的公开内容；列表卡片不含正文大字段；结果随页面缓存 / 静态页缓存复用）：
+
+| 函数 | 用法示例 | 返回 |
+| --- | --- | --- |
+| `query_posts(args)` | `query_posts({"type": "post", "limit": 5, "order": "views"})` | 内容数组；`args` 支持 `type` / `types: […]`、`category` / `tag` / `taxonomy`+`term`（按名称或 slug）、`meta_ids: […]`、`author`（slug 或 id）、`author_id`、`order`（`newest` / `oldest` / `views` / `sticky`）、`sticky_only`、`search`、`exclude: […]`、`limit`（1–50，默认 10）、`offset`（或 `page` + `per_page`）；每项含 `id/type/title/slug/url/excerpt/created_at/modified_at/author_id/comments_num/views/sticky/cover_url/fields` 等 |
+| `get_post(id 或 slug)` | `get_post(42)`、`get_post("hello")` 或 `get_post({"slug": "my-book", "type": "book"})` | 单条内容对象或 `null`（含 `url`、`excerpt`、`fields` 等；不含正文 HTML） |
+| `query_terms(type, args?)` | `query_terms("category", {"hide_empty": true, "order": "count"})` | 术语数组；`args` 支持 `hide_empty`、`parent`、`child_of`、`order: "count"`；每项 `id/name/slug/type/description/count/parent_id/url` |
+| `get_terms(type, args?)` | 与 `query_terms` 等价的别名 | 同上 |
+| `get_user(id 或 slug)` | `get_user("admin")`、`get_user({"id": 1})` | `{id, name, slug, screen_name, url, role, created_at}` 或 `null` |
+| `menu(name)` | `menu('main')`、`menu('footer')`、`menu('sidebar')` | 菜单项数组 `[{label, title, url}]`；在后台「外观 → 菜单」编辑，未配置时 `main` 回退主题 `nav_links` 设置 |
+| `theme_region(name, args?)` | `theme_region("after_post")`、`theme_region("banner", {"slot": "top"})` | 已启用插件经 `filter.theme_region` 注入的 HTML 字符串（用 `\|safe` 输出；无插件时为空串） |
+| `widget_area(area)` | `widget_area("sidebar")` | 后台「外观 → 小工具」为 `sidebar / footer / home_top / home_bottom` 配置的小工具 HTML（用 `\|safe` 输出；未配置时为空串；插件扩展区域为 `widget_area:<area>`） |
+
+```jinja
+{# 首页侧栏：最近访问最多的 5 篇文章 #}
+{% set hot = query_posts({"limit": 5, "order": "views"}) %}
+<ol>{% for p in hot %}<li><a href="{{ p.url }}">{{ p.title }}</a></li>{% endfor %}</ol>
+
+{# 插件注册的自定义类型（kind=book）最新条目及其自定义字段 #}
+{% for b in query_posts({"type": "book", "limit": 3}) %}
+  <p>{{ b.title }} · {{ b.fields.get("isbn", "") }}</p>
+{% endfor %}
+
+{# 主题区域 + 小工具区 #}
+{{ theme_region("after_post")|safe }}
+{% set ws = widget_area("sidebar") %}{% if ws %}<aside class="widgets-area">{{ ws|safe }}</aside>{% endif %}
+```
+
+内容页 `page` 变量另提供 `description`、`image`（封面 URL）、`lang`、`published_time`、`modified_time`、`author_name`、`content_type` 与 `json_ld`（schema.org `BlogPosting` / `Article` / `WebPage` JSON-LD 字符串，默认主题用 `<script type="application/ld+json">` 输出）；列表卡片 `posts[]` 新增 `sticky` 布尔字段。
 
 ## 3. 模板上下文
 

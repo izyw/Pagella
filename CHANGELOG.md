@@ -2,6 +2,67 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.8.0] - 2026-12-19
+
+**扩展能力大版本（数据库 schema 6）**：在坚持「单二进制、无 PHP、不牺牲缓存与静态页性能」的前提下，用受控接口补齐 WordPress / Typecho 式的主题与插件扩展能力，并完成内容、媒体、SEO、评论、JSON API 五项功能缺口；新增简易扩展市场（目录索引 + 校验/验签 + 更新检查）。国际化为下一版本待办，多站点与商业插件生态不做。
+
+### 数据库（schema 5 → 6，启动自动备份后迁移）
+- 迁移 `0006_extension_model.sql`：`contents` 去掉 `type` 的 CHECK 限制（允许插件注册的自定义内容类型）、`status` 允许 `scheduled`、新增 `sticky` 列与索引；`metas` 去掉 `type` 限制并启用 `parent_id` 层级索引；新增 `entity_meta`（术语 / 用户 / 评论的扩展键值）与 `plugin_tasks`（插件定时任务）表；`media` 新增 `title` / `alt` / `caption`。
+
+### 内容
+- **定时发布**：`status = scheduled`（文章与自定义类型；页面不支持），5 秒维护循环到期后自动转为 `publish`，触发 `action.post.published` 并轮换、重建静态页；后台编辑页与 API 均可设置。
+- **置顶**：内容 `sticky` 标记（后台编辑页复选框、API 字段），首页 / 列表与 `query_posts` 默认优先展示，API 与主题对象返回 `sticky`。
+- **作者归档** `/author/<slug>/`（分页、可静态化、进 sitemap）。
+- **分类层级**：分类与声明为层级的自定义分类法支持 `parent_id` 父子结构；后台「分类与标签」可选父级并阻止成环；分类页 / 术语归档聚合后代术语的文章并递归汇总计数；API 与主题数据函数同步返回 `parent_id` 与层级 URL。
+- **自定义内容类型与字段**：插件经 `filter.register` 声明 `content_types`（`name/label/base/description/fields`）；字段支持 `text / textarea / number / date / url / bool / select`，带标签、必填、默认值、选项与说明，保存与 API 走同一套校验。后台 `/admin/contents/<kind>` 列表 / 新建 / 编辑 / 删除 / 修订与 `/admin/types` 只读总览；前台 `/<base>/` 类型归档与 `/<base>/<slug>/` 单篇（可配自定义链接与模板，回退 `post.html`），进入 sitemap 与 `/healthz`。
+- **自定义分类法**：`taxonomies`（`name/label/base/hierarchical/content_types`）自动获得术语归档 `/<base>/<slug>/`、后台管理、API `/metas` 与主题数据函数支持。
+- **公开查询** `query_posts / get_post / query_terms / get_user` 作为受控接口同时提供给主题模板与插件回调（只返回公开 `publish` 内容；列表卡片不含正文大字段）。
+
+### 主题扩展（受控接口，无 PHP）
+- 模板数据函数：`query_posts(args)`（`type/types`、`category/tag/taxonomy+term`、`meta_ids`、`author`、`order=newest|oldest|views|sticky`、`limit`、`offset`）、`get_post(id/slug/type)`、`query_terms(type, args)`、`get_terms`（别名）、`get_user(id/slug)`、`menu(name)`、`theme_region(name, args)`、`widget_area(area)`。
+- 内容页模板变量增强：`page.description / page.image / page.lang / page.published_time / page.modified_time / page.author_name / page.json_ld / page.content_type`。
+- **主题区域**：主题用 `theme_region("名称", 可选参数)` 声明插槽，插件以 `filter.theme_region` 按名称注入 HTML。
+- **小工具**：后台「外观 → 小工具」（`/admin/widgets`）为 `sidebar / footer / home_top / home_bottom` 勾选内置小工具（搜索、最新文章、分类、标签、归档）、附加自定义 HTML 或由插件扩展；主题用 `widget_area("sidebar")` 输出，插件区域为 `widget_area:<区域>`。
+- **菜单**：后台「外观 → 菜单」（`/admin/menu`）编辑 `main / footer / sidebar` 菜单（每行 `标签 | 链接`）；主题用 `menu('main')` 读取，未配置时回退原有导航设置。
+- **默认主题**：接入 `menu('main')` 与 `widget_area`，`<head>` 输出 Open Graph / Twitter Card / JSON-LD，描述优先页面摘要；新增 `.widget` 样式。
+
+### SEO
+- 默认主题输出 `og:site_name / og:title / og:description / og:type / og:url / og:locale / og:image`、`twitter:card` 与 schema.org `BlogPosting` / `Article` / `WebPage` JSON-LD，canonical 与描述按页面取值。
+- `sitemap.xml` 增补自定义内容类型归档与单篇、自定义分类法术语归档、作者归档；`/healthz` 增加 `content_types` / `taxonomies` 列表。
+
+### 媒体
+- 媒体元数据：标题 `title`、替代文本 `alt`、说明 `caption`。后台媒体页可展开编辑，`<img alt>` 优先使用 `alt`；API 读写同一字段。
+
+### 评论与通知
+- 后台评论管理新增「编辑 / 回复」：可修改评论正文（`POST /admin/comments/{id}/edit`），或以管理员身份直接回复（`POST /admin/comments/{id}/reply`，自动通过审核、触发通知与 `action.comment.created/approved`，事件带 `admin_reply: true`）。
+- **SMTP 发信**（`[mail]`）：基于系统 `curl` 的无依赖 SMTP 发信（SMTPS / STARTTLS，RFC 2047 头部编码，base64 正文）；`notify_admin`（新评论通知管理员）与 `notify_commenter`（回复通知被回复者）开关，失败只记日志；后台「忘记密码」在配置 SMTP 且账号有邮箱时直接发重置邮件，否则仍回显重置链接。
+- 插件 `mail_send` 回调：配置 SMTP 时真实投递，否则继续写 KV `outbox`。
+
+### JSON API（`/api/v1`）
+- `posts`：`type` 支持已注册自定义类型与列表过滤，新增 `sticky`、`status=scheduled`，条目含 `sticky`。
+- 新增 `comments`：`GET`（管理员 / 编辑，支持 `status / post_id / q / limit / offset`）、`POST`（可写角色，支持 `parent_id / author / mail / url / status`，走通知与 `action.comment.*`）、`GET/PATCH/DELETE /comments/{id}`（改状态 / 正文、删除并刷新计数与缓存）。
+- 新增 `media`：`GET` 列表（作者仅见自己）、`POST` 上传（`multipart` 字段 `file`，或 JSON `{"data":"<base64>"}`，每小时 60 次限流，走同一套重编码 / 缩略图 / 事件）、`GET/PATCH/DELETE /media/{id}`（元数据与删除，作者仅限自己的媒体）。
+- 新增 `users`（仅管理员，列表不含口令等敏感字段）、`options`（仅管理员：`GET` 隐藏敏感键名；`PUT` 仅允许后台设置页同款 16 个选项并做同一套校验，维护模式切换同步切换静态目录）、`types`（已注册内容类型 / 分类法 / 周期任务）。
+- `metas`：`type` 支持 `category / tag /` 自定义分类法；支持 `slug / description / sort_order / parent_id`（层级校验、防成环、同类型重名 409）；新增 `GET/PATCH/DELETE /metas/{id}`。
+- 新增插件扩展路由 `ANY /api/v1/ext/<plugin_id>/<path>`：需 Bearer 令牌且插件声明 `api` 能力与 `api.route` 钩子；宿主透传 `{method, path, query, body, user}`，插件返回 JSON 即响应体（`{"status": n, "body": …}` 可自定义状态码）。
+
+### 插件扩展与生命周期
+- 新钩子：`filter.register`、`filter.theme_region`、`filter.admin_post_save`、`action.cron.task`、`api.route`、`lifecycle.install / upgrade / uninstall`；钩子总数 56（23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期）。
+- 新能力 `api`；新增宿主回调 / 扩展操作（逐项按能力校验）：`query_posts / get_post / list_terms / get_user / entity_meta_get|set|delete / post_fields_set / task_schedule / task_cancel / http_request`。
+- 插件计划任务：`plugin_tasks` 表记录到期时间与周期；任务经 `filter.register` 声明（`crons: [{name, interval_sec}]`，60–2592000 秒）或运行期 `task_schedule` 动态安排，由 5 秒维护循环触发 `action.cron.task`；停用 / 卸载自动清理。
+- 生命周期：首次启用触发 `lifecycle.install`，版本变化触发 `lifecycle.upgrade`（记录 `plugin.<id>.version`）；后台删除插件走 `uninstall_plugin`（`lifecycle.uninstall` → 删目录 → 清理任务与 `plugin.<id>.*` 选项）；扩展页表单处理后可返回 `{"redirect": "/admin/…"}` 让宿主跳转。
+- `filter.admin_post_save`：后台保存内容时调用已启用插件，输入 `{post_id, type, status, fields}`，输出的 `fields` 合并进自定义字段。
+- HTTPS：`http` 能力与宿主下载改用系统 `curl` 支持 `https://`（不再限于明文 http；服务器需安装 `curl`）。
+
+### 扩展市场（简易）
+- 后台「外观 → 扩展市场」（`/admin/market`）：读取 `[market] index_url`（默认仓库 `catalog/index.json`），列出主题 / 插件条目与最新版本、显示当前是否有更新；支持按地址安装 zip（≤64MB）——有 `sha256` 必须一致，配置 `[market] public_key`（PEM 公钥路径）时要求 `signature_url` 并用系统 `openssl dgst -sha256 -verify` 验签，既无公钥又无 sha256 时拒绝；安装沿用主题 / 插件校验流程并记审计 `market.install`。
+- 仓库新增 `catalog/index.json`（索引格式 `{"pagella":{"latest":"0.8.0"},"themes":[…],"plugins":[…]}`，条目字段 `id/name/version/description/url/sha256/signature_url`）。
+
+### 取舍与限制
+- 保持无 PHP 与受控接口：模板与插件不能直接操作数据库或执行 SQL，只能调用白名单数据函数 / 回调；查询只暴露公开 `publish` 内容，列表不返回正文大字段；缓存与静态页失效规则不变。
+- 不做多站点 / 多租户与商业插件市场；国际化（i18n）列入下一版本待办，待明确要求后再实施。
+- SMTP、HTTPS 请求与市场验签依赖系统 `curl` / `openssl`；Docker 运行时镜像已加入这两个命令，裸机 Debian / Ubuntu 一般自带。
+
 ## [0.7.6] - 2026-12-19
 
 安装包压缩升级：默认改用 **xz**，二进制发布包从约 7.3MB 降到约 5.3MB（**-28%**），功能、性能与二进制本体均无变化；无数据库/目录/配置/钩子接口变更。

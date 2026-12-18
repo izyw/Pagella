@@ -1645,6 +1645,7 @@ pub async fn run_import(
             template: c.template.clone(),
             sort_order: c.sort_order,
             cover_media_id: None,
+            sticky: false,
             url_path: pagella_core::permalink::validate_custom_url_path(&c.url_path).unwrap_or_default(),
             categories: c.categories.clone(),
             tags: c.tags.clone(),

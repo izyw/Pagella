@@ -230,6 +230,18 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
 .maint p { color: var(--ink-2); font-size: var(--t-sm); }
 .maint .muted { color: var(--ink-3); }
 
+/* ---------- 小工具区（widget_area） ---------- */
+.widgets-area { display: grid; gap: var(--s-4); margin-block: var(--s-6); }
+.widgets-side { grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); }
+.widget { border: 1px solid var(--rule); border-radius: var(--r-2); padding: var(--s-4); background: var(--surface); }
+.widget-title { font-family: var(--font-serif); font-size: var(--t-lg); margin-bottom: var(--s-2); }
+.widget-list { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s-1); }
+.widget-list li.child { padding-left: var(--s-3); font-size: var(--t-sm); }
+.widget-list .n { color: var(--ink-3); font-size: var(--t-xs); margin-left: var(--s-1); }
+.widget-search-form { display: flex; gap: var(--s-2); }
+.widget-search-form input[type="search"] { flex: 1; min-width: 0; padding: var(--s-1) var(--s-2); border: 1px solid var(--rule); border-radius: var(--r-1); background: var(--paper); color: var(--ink); }
+.tag-cloud { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+
 /* ---------- 窄屏 ---------- */
 @media (max-width: 639px) {
   .mast-top { padding-block: var(--s-6) var(--s-3); }

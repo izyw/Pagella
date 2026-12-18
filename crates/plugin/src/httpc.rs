@@ -210,6 +210,23 @@ async fn request_inner(method: &str, url: &str, body: Option<&str>) -> Result<St
 
 /// 发起一次 HTTP 请求（`GET` / `POST`），返回 2xx 响应体文本。
 pub async fn request(method: &str, url: &str, body: Option<&str>) -> Result<String, String> {
+    let u = url.trim();
+    if u.to_ascii_lowercase().starts_with("https://") {
+        // 0.8.0：HTTPS 交给系统 curl（core::net），不再直接拒绝；仍不跟随 3xx。
+        let (status, body) = pagella_core::net::request(method, u, &[], body.as_deref().map(str::as_bytes), (HTTP_TIMEOUT.as_secs()).max(1))
+            .await?;
+        if (300..400).contains(&status) {
+            return Err(format!("capability http: 不跟随重定向（HTTP {status}）；请在插件内自行处理或改用最终地址"));
+        }
+        if status >= 400 {
+            return Err(format!("capability http: 远端返回 HTTP {status}"));
+        }
+        if body.len() > MAX_HTTP_BODY {
+            return Err(format!("capability http: 响应体超过上限 {MAX_HTTP_BODY} 字节"));
+        }
+        return Ok(String::from_utf8_lossy(&body).to_string());
+    }
+
     match tokio::time::timeout(HTTP_TIMEOUT, request_inner(method, url, body)).await {
         Ok(r) => r,
         Err(_) => Err(format!("capability http: 请求超时（{}ms）", HTTP_TIMEOUT.as_millis())),
