@@ -2,6 +2,21 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.7.6] - 2026-12-19
+
+安装包压缩升级：默认改用 **xz**，二进制发布包从约 7.3MB 降到约 5.3MB（**-28%**），功能、性能与二进制本体均无变化；无数据库/目录/配置/钩子接口变更。
+
+### 变更
+- **发布包默认 `.tar.xz`**：`pagella-<ver>-linux-x86_64.tar.xz`（约 5.3MB）为默认下载，同时保留同内容的 `pagella-<ver>-linux-x86_64.tar.gz`（约 7.3MB，给没有 `xz` 的旧系统）；源码包同样同时提供 `.tar.xz` 与 `.tar.gz`。
+- `scripts/pack.sh`：新增 `write_pkg_archives`，用 `xz -6` 与 `gzip` 各压一份，两条 SHA256 都追加进 `dist/SHA256SUMS`；需要 `xz` 命令（`xz-utils`）。`scripts/release.sh` 的产物校验同步改 `.tar.xz`（`tar -tJf`）。
+- `deploy/get-native.sh`、`deploy/get.sh`：优先下载 `.tar.xz`，按格式用 `tar -xJf` / `-xzf` 解压；本机没有 `xz` 命令，或目标版本只提供 `.tar.gz`（0.7.5 及更早）时自动回退 `.tar.gz`，不用手动改参数。
+- `README.md`：下载解压示例改 `curl … .tar.xz` + `tar xJf`，说明两种格式的体积与自动回退；版本号同步到 `0.7.6`（Cargo、Dockerfile、Compose、部署脚本、示例配置、文档、`pagella --version`）。
+
+### 说明
+- 体积收益来自压缩算法而非裁剪程序：17.5MB 的 release 二进制里 `.text` 约 11MB、`.rodata` 2.4MB、`.data.rel.ro` 1.7MB、动态重定位表 1.6MB；`gzip -9` 只能压到约 7.11MB，`xz -6` 约 5.16MB，整体包 5.26MB（解压约 0.26s，gzip 约 0.10s，安装一次可忽略）。
+- 二进制侧已启用无损优化（`opt-level=3`、fat LTO、`codegen-units=1`、`panic=abort`、`strip="symbols"`）；继续压 17.5MB 本体需要裁功能依赖（图片解码、语法高亮、时区库、SQLite 等）或改用非 PIE / UPX 等牺牲安全或性能的方案，不做。
+- 兼容性：`.tar.xz`（xz 工具，2009 年起所有主流 Linux 自带 `xz-utils`）；极老/精简系统可用 `.tar.gz` 包或一键脚本的自动回退。
+
 ## [0.7.5] - 2026-12-18
 
 ### 新增

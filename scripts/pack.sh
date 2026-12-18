@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Pagella 发布打包脚本（0.7.5，规格见设计方案 v11 第 23.1 节）
+# Pagella 发布打包脚本（0.7.6，规格见设计方案 v11 第 23.1 节）
 #
 # 用法：
-#   bash scripts/pack.sh              组装二进制发布包 pagella-<ver>-linux-x86_64.tar.gz，
+#   bash scripts/pack.sh              组装二进制发布包 pagella-<ver>-linux-x86_64.tar.xz（同时出 .tar.gz 兼容包），
 #                                     并重建单镜像 pagella:<ver>（应用 + Nginx 反代合一），
 #                                     再打 tag 推送到 Docker Hub izyw/pagella:<ver>
 #                                     （scripts/docker-build.sh；owner 可用 PAGELLA_DOCKER_OWNER 覆盖）
 #   bash scripts/pack.sh --no-docker  只打二进制包，跳过镜像重建与推送（无 Docker 环境）
 #   bash scripts/pack.sh --no-push    重建镜像但不推送（只更新本地镜像）
-#   bash scripts/pack.sh --source     组装源码发布包   pagella-<ver>-src.tar.gz（不含 target/ 与 dist/）
+#   bash scripts/pack.sh --source     组装源码发布包   pagella-<ver>-src.tar.xz / .tar.gz（不含 target/ 与 dist/）
+#
+# 压缩格式：默认 xz（-6，单线程；二进制包约小 28%），同时保留 gzip 包给没有 xz 的极老系统。
+# 两者内容（解压后的目录）完全一致；SHA256SUMS 两条都追加。
 #
 # 说明：
 #   - 出包默认包含镜像重建与推送（避免「出了包、镜像还是旧版 / 远端没更新」）；镜像构建、断言或推送失败
@@ -55,6 +58,27 @@ mkdir -p "$DIST"
 
 log() { printf '[pack] %s\n' "$*"; }
 
+# 同一目录同时产出 .tar.xz（默认，体积约小 28%）与 .tar.gz（无 xz 的极老系统兼容），两条都写入 SHA256SUMS
+write_pkg_archives() { # write_pkg_archives <stage_dir> <name>
+    local stage="$1" name="$2" out_xz out_gz hx hg
+    if ! command -v xz >/dev/null 2>&1; then
+        echo "[pack] 错误：打包需要 xz 命令（xz-utils），请先安装：apt-get install -y xz-utils" >&2
+        exit 1
+    fi
+    out_xz="$DIST/${name}.tar.xz"
+    out_gz="$DIST/${name}.tar.gz"
+    tar -c -C "$stage" "$name" | xz -6 -T1 -c > "$out_xz" || { echo "[pack] 错误：xz 压缩失败" >&2; exit 1; }
+    tar -czf "$out_gz" -C "$stage" "$name" || { echo "[pack] 错误：gzip 压缩失败" >&2; exit 1; }
+    hx="$(sha256sum "$out_xz" | awk '{print $1}')"
+    hg="$(sha256sum "$out_gz" | awk '{print $1}')"
+    printf '%s  %s\n' "$hx" "$(basename "$out_xz")" >> "$DIST/SHA256SUMS"
+    printf '%s  %s\n' "$hg" "$(basename "$out_gz")" >> "$DIST/SHA256SUMS"
+    sort -k2 -o "$DIST/SHA256SUMS" "$DIST/SHA256SUMS"
+    log "xz 包：$out_xz（$(du -h "$out_xz" | awk '{print $1}')）sha256=$hx"
+    log "gz 包：$out_gz（$(du -h "$out_gz" | awk '{print $1}')）sha256=$hg"
+    log "校验：cd dist && sha256sum -c SHA256SUMS"
+}
+
 # ---------------------------------------------------------------------------
 # 源码包
 # ---------------------------------------------------------------------------
@@ -73,14 +97,9 @@ if [ "$MODE" = "source" ]; then
     find "$OUT" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
     # 不用 xargs（部分环境如 Git Bash 会因环境变量过大而 exec 失败），逐文件计算更稳
     ( cd "$OUT" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS )
-    TARBALL="$DIST/${NAME}.tar.gz"
-    tar -czf "$TARBALL" -C "$STAGE" "$NAME"
+    write_pkg_archives "$STAGE" "$NAME"
     rm -rf "$STAGE"
-    HASH="$(sha256sum "$TARBALL" | awk '{print $1}')"
-    printf '%s  %s\n' "$HASH" "$(basename "$TARBALL")" >> "$DIST/SHA256SUMS"
-    sort -k2 -o "$DIST/SHA256SUMS" "$DIST/SHA256SUMS"
-    log "源码包：$TARBALL（$(du -h "$TARBALL" | awk '{print $1}')）"
-    log "校验和已追加：$DIST/SHA256SUMS"
+    log "源码包完成：$NAME.tar.xz / $NAME.tar.gz（校验和已写入 $DIST/SHA256SUMS）"
     exit 0
 fi
 
@@ -150,14 +169,7 @@ find "$PKG" \( -name '*.log' -o -name '.tmp*' -o -name '.env' -o -name '.env.bak
 # 包内校验和
 ( cd "$PKG" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS )
 
-TARBALL="$DIST/${NAME}.tar.gz"
-tar -czf "$TARBALL" -C "$STAGE" "$NAME"
+write_pkg_archives "$STAGE" "$NAME"
 rm -rf "$STAGE"
 
-HASH="$(sha256sum "$TARBALL" | awk '{print $1}')"
-printf '%s  %s\n' "$HASH" "$(basename "$TARBALL")" >> "$DIST/SHA256SUMS"
-sort -k2 -o "$DIST/SHA256SUMS" "$DIST/SHA256SUMS"
-
-log "完成：$TARBALL（$(du -h "$TARBALL" | awk '{print $1}')）"
-log "sha256：$HASH"
-log "校验：cd dist && sha256sum -c SHA256SUMS"
+log "完成：$DIST/${NAME}.tar.xz（默认）与 $DIST/${NAME}.tar.gz（兼容）"

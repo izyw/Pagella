@@ -122,12 +122,12 @@ else
   # 交叉环境无法直接执行 ELF：断言文件名、SHA256SUMS 与 tar 内容
   echo "  当前主机无法执行 Linux ELF，改为核对打包产物与校验和"
 fi
-(cd dist && sha256sum -c SHA256SUMS 2>/dev/null | grep "pagella-$NEW-linux-x86_64.tar.gz" || true)
-tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz" >/dev/null && echo "  tar 完整性通过"
-grep -q "bin/pagella" <(tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz") && echo "  包内含 bin/pagella"
-grep -q "etc/config.example.toml" <(tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz") && echo "  包内含示例配置"
+(cd dist && sha256sum -c SHA256SUMS 2>/dev/null | grep "pagella-$NEW-linux-x86_64.tar.xz" || true)
+tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz" >/dev/null && echo "  tar.xz 完整性通过"
+grep -q "bin/pagella" <(tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz") && echo "  包内含 bin/pagella"
+grep -q "etc/config.example.toml" <(tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz") && echo "  包内含示例配置"
 echo "  包校验和："
-grep "pagella-$NEW-linux-x86_64.tar.gz" dist/SHA256SUMS || true
+grep "pagella-$NEW-linux-x86_64.tar" dist/SHA256SUMS || true
 
 if [ "$WITH_DOCKER" = "1" ]; then
   echo "[docker] 构建镜像、断言版本并推送到 Docker Hub（scripts/docker-build.sh）"
@@ -135,5 +135,5 @@ if [ "$WITH_DOCKER" = "1" ]; then
 fi
 
 echo "== 完成：v$NEW =="
-echo "产物：dist/pagella-$NEW-linux-x86_64.tar.gz 与 dist/SHA256SUMS"
+echo "产物：dist/pagella-$NEW-linux-x86_64.tar.xz（默认）/ .tar.gz（兼容）与 dist/SHA256SUMS"
 echo "下一步：git push --follow-tags（如已打 tag），并上传 dist/ 产物。"

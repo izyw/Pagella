@@ -30,6 +30,14 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.7.5 → 0.7.6：安装包压缩改为 xz（无数据库迁移 / 无目录变化）
+
+数据库 schema 仍为 5、插件接口仍为 1、目录结构、配置文件与钩子完全不变；`pagella --version` 为 `0.7.6`。
+
+- **只是发布包变小**：发布页同时提供 `pagella-0.7.6-linux-x86_64.tar.xz`（约 5.3MB，默认）与 `.tar.gz`（约 7.3MB，兼容），内容一致。手动解压：`.tar.xz` 用 `tar xJf`，`.tar.gz` 用 `tar xzf`。
+- **一键脚本自动处理**：`deploy/get-native.sh` 与 `deploy/get.sh` 已改为优先下载 `.tar.xz`，没有 `xz` 命令或旧版本只有 `.tar.gz` 时自动回退；命令与之前完全一样。
+- **升级已有站点**：与普通 PATCH 相同——裸机 `sudo bash install.sh --yes`（或替换 `/opt/pagella/bin/pagella` 后 `sudo systemctl restart pagella`）；Docker 换镜像 `izyw/pagella:0.7.6` 后 `docker compose up -d`。数据与配置不动。
+
 ## 0.7.4 → 0.7.5：裸机一键安装脚本（无数据库迁移 / 无目录变化）
 
 数据库 schema 仍为 5、插件接口仍为 1、目录结构不变；**已运行的站点不需要搬任何文件或改配置**。

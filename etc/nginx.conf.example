@@ -1,4 +1,4 @@
-# Pagella 裸机 Nginx 站点配置示例（0.7.5，规格见设计方案 v11 第 15.4 / 23.3 节）
+# Pagella 裸机 Nginx 站点配置示例（0.7.6，规格见设计方案 v11 第 15.4 / 23.3 节）
 # 说明：install.sh 会按站点域名自动渲染 deploy/nginx-native.conf.tmpl（HTTP）与
 #       deploy/nginx-native-https.conf.tmpl（HTTPS）到 /etc/nginx/conf.d/pagella.conf；
 #       本文件是手动配置时的静态参考示例（把 server_name 换成自己的域名）。

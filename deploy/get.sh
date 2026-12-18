@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 #
 # 说明：
-#   - 自动完成：下载发布包 → 校验 SHA256 → 解压到安装目录 → 执行 deploy/setup.sh。
+#   - 自动完成：下载发布包（优先体积更小的 .tar.xz，无 xz 或旧版本回退 .tar.gz）→ 校验 SHA256 → 解压到安装目录 → 执行 deploy/setup.sh。
 #   - 未提供的项由 deploy/setup.sh 在终端逐项询问（站点域名、证书邮箱、站点名、管理员用户名与密码、时区），
 #     直接回车使用方括号内的默认值；无需手动编辑脚本或修改命令。
 #   - 需要预填或无人值守时，可在命令末尾追加 -- 后跟 setup.sh 选项（--domain / --email / --yes /
@@ -15,7 +15,7 @@
 #     无需手动下载、解压或上传任何文件。
 #
 # 环境变量（可选）：
-#   PAGELLA_VERSION=0.7.5          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
+#   PAGELLA_VERSION=0.7.6          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
 #   PAGELLA_INSTALL_DIR=/opt/pagella-docker   安装目录（存放 docker-compose.yml 与 .env，需长期保留）
 #   PAGELLA_DRY_RUN=1              只下载、校验、解压并打印结果，不移动目录、不执行 setup.sh
 #   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>；测试用）
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO="izyw/pagella"
-DEFAULT_VERSION="0.7.5"
+DEFAULT_VERSION="0.7.6"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
 DEFAULT_INSTALL_DIR="/opt/pagella-docker"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
@@ -67,6 +67,9 @@ Pagella Docker 一键安装脚本（自动安装 Docker）
   PAGELLA_VERSION        指定要安装的版本（默认取最新 Release，其次内置默认值）
   PAGELLA_INSTALL_DIR    安装目录（默认 /opt/pagella-docker）
   PAGELLA_DRY_RUN=1      只下载、校验、解压，不执行安装
+
+发布包：优先下载 pagella-<版本>-linux-x86_64.tar.xz（体积约小 28%，需 xz）；本机没有 xz 或
+旧版本只有 .tar.gz 时自动改用 .tar.gz。
 EOF
 }
 
@@ -153,7 +156,16 @@ if [ "$INTERACTIVE" = "1" ]; then
 fi
 
 BASE_URL="${PAGELLA_BASE_URL:-https://github.com/${REPO}/releases/download/v${VERSION}}"
-TARBALL="pagella-${VERSION}-linux-${ARCH}.tar.gz"
+# 优先 .tar.xz（约小 28%）；没有 xz 命令时直接用 .tar.gz；xz 下载失败（如旧版本只发了 gz）也回退 gz
+if command -v xz >/dev/null 2>&1; then
+    TARBALL="pagella-${VERSION}-linux-${ARCH}.tar.xz"
+    TAR_EXTRACT="-xJf"
+    TARBALL_FALLBACK="pagella-${VERSION}-linux-${ARCH}.tar.gz"
+else
+    TARBALL="pagella-${VERSION}-linux-${ARCH}.tar.gz"
+    TAR_EXTRACT="-xzf"
+    TARBALL_FALLBACK=""
+fi
 INSTALL_DIR="${PAGELLA_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 
 # ---------------------------------------------------------------------------
@@ -164,8 +176,19 @@ cleanup() { rm -rf "$TMP"; }
 trap cleanup EXIT
 
 log "下载：${BASE_URL}/${TARBALL}"
-fetch "${BASE_URL}/${TARBALL}" "$TMP/$TARBALL" || die "下载失败：${BASE_URL}/${TARBALL}
+if ! fetch "${BASE_URL}/${TARBALL}" "$TMP/$TARBALL" 2>/dev/null; then
+    if [ -n "$TARBALL_FALLBACK" ]; then
+        warn "${TARBALL} 下载失败（旧版本可能只提供 .tar.gz），改试 ${TARBALL_FALLBACK}"
+        TARBALL="$TARBALL_FALLBACK"
+        TAR_EXTRACT="-xzf"
+        log "下载：${BASE_URL}/${TARBALL}"
+        fetch "${BASE_URL}/${TARBALL}" "$TMP/$TARBALL" || die "下载失败：${BASE_URL}/${TARBALL}
   请确认版本 $VERSION 存在（https://github.com/${REPO}/releases），或检查网络（可用 PAGELLA_VERSION 指定版本）"
+    else
+        die "下载失败：${BASE_URL}/${TARBALL}
+  请确认版本 $VERSION 存在（https://github.com/${REPO}/releases），或检查网络（可用 PAGELLA_VERSION 指定版本）"
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # 3) 校验 SHA256（防传输损坏 / 篡改）
@@ -200,8 +223,8 @@ fi
 # ---------------------------------------------------------------------------
 # 4) 解压并核对包结构
 # ---------------------------------------------------------------------------
-log "解压发布包"
-tar -xzf "$TMP/$TARBALL" -C "$TMP" || die "解压失败：$TARBALL"
+log "解压发布包（$TARBALL）"
+tar "$TAR_EXTRACT" "$TMP/$TARBALL" -C "$TMP" || die "解压失败：$TARBALL（.tar.xz 需要 xz 命令 / xz-utils）"
 PKG_DIR="$TMP/pagella-${VERSION}-linux-${ARCH}"
 [ -d "$PKG_DIR" ] || die "发布包目录不符：期望 pagella-${VERSION}-linux-${ARCH}/"
 [ -f "$PKG_DIR/deploy/setup.sh" ] || die "发布包内缺少 deploy/setup.sh"

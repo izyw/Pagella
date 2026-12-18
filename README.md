@@ -7,8 +7,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.7.5`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.7.5`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.7.6`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.7.6`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -53,7 +53,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
 ```
 
-脚本依次完成：查最新 Release → 下载发布包并校验 SHA256 → 询问站点域名、ACME 证书邮箱、站点名、管理员用户名与密码、时区 → 安装系统组件（Nginx、Certbot、cron）→ 创建 `pagella` 用户、把程序安装到 `/opt/pagella`、初始化配置/数据库/管理员 → 启动 systemd 服务 `pagella`（只监听 `127.0.0.1:8787`）→ 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf` 并先以 HTTP 80 验证 → 用 certbot webroot 自动申请 Let's Encrypt 证书 → 切到 443 HTTPS（80 自动跳转 443）→ 配置每日备份、证书自动续期、ufw（已激活时）与内核网络调优 → 自检并打印访问地址、后台地址、管理员账号与初始密码。全程不需要 Docker，也不需要手工装 Nginx 或改配置。
+脚本依次完成：查最新 Release → 下载发布包（优先体积更小的 `.tar.xz`，本机没有 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 询问站点域名、ACME 证书邮箱、站点名、管理员用户名与密码、时区 → 安装系统组件（Nginx、Certbot、cron）→ 创建 `pagella` 用户、把程序安装到 `/opt/pagella`、初始化配置/数据库/管理员 → 启动 systemd 服务 `pagella`（只监听 `127.0.0.1:8787`）→ 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf` 并先以 HTTP 80 验证 → 用 certbot webroot 自动申请 Let's Encrypt 证书 → 切到 443 HTTPS（80 自动跳转 443）→ 配置每日备份、证书自动续期、ufw（已激活时）与内核网络调优 → 自检并打印访问地址、后台地址、管理员账号与初始密码。全程不需要 Docker，也不需要手工装 Nginx 或改配置。
 
 想提前填好或无人值守，在 `--` 后面加选项：
 
@@ -75,7 +75,7 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native
 
 环境变量写在 `sudo` 后面：`PAGELLA_VERSION` 指定版本；`PAGELLA_DRY_RUN=1` 只下载、校验、解压并打印，不真正安装。退出码：`0` 成功；`1` 预检/安装/应用未就绪；`2` 站点 HTTP 已可用但证书或 HTTPS 验证失败（这时 `http://域名/` 仍可访问，确认 DNS 与 80 端口后重跑即可，数据不会丢）。重复执行是幂等的：保留已有 `/opt/pagella/{config,usr,var}` 数据与管理员账号。
 
-也可以把发布包下载解压后，在包根目录执行 `sudo bash install.sh`，效果完全一样。
+也可以把发布包下载解压后，在包根目录执行 `sudo bash install.sh`，效果完全一样。发布页同时提供 `pagella-<版本>-linux-x86_64.tar.xz`（约 5.3MB，推荐）与 `.tar.gz`（约 7.3MB，给没有 `xz` 的极老系统），解压命令分别是 `tar xJf` 与 `tar xzf`。
 
 **方式二：Docker 一键安装（脚本会自动装 Docker）**
 
@@ -85,7 +85,7 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native
 curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 ```
 
-脚本会依次：查最新的 Release → 下载并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 问站点域名、ACME 证书邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS → 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。中途某一步失败了可以重跑，已经生成的东西不会丢。
+脚本会依次：查最新的 Release → 下载发布包（优先 `.tar.xz`，无 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 问站点域名、ACME 证书邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS → 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。中途某一步失败了可以重跑，已经生成的东西不会丢。
 
 想提前填好，或者完全无人值守，就在 `--` 后面加上选项：
 
@@ -116,7 +116,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.7.5
+  izyw/pagella:0.7.6
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -124,8 +124,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.5/pagella-0.7.5-linux-x86_64.tar.gz
-tar xzf pagella-0.7.5-linux-x86_64.tar.gz && cd pagella-0.7.5-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.6/pagella-0.7.6-linux-x86_64.tar.xz
+tar xJf pagella-0.7.6-linux-x86_64.tar.xz && cd pagella-0.7.6-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
