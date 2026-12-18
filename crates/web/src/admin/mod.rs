@@ -85,7 +85,7 @@ impl Actx {
     }
 
     pub fn tz(&self) -> String {
-        self.st.site_opts().tz_name()
+        self.st.site_opts().tz_name().to_string()
     }
 
     /// 消息码 → 中文提示。

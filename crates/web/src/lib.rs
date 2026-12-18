@@ -40,16 +40,50 @@ use crate::cache::PageCache;
 use crate::http_util::{CacheStatus, security_headers, SID_COOKIE};
 
 /// 站点配置项内存快照（options 表）。写路径变更后必须调用 `refresh_site`。
-#[derive(Clone, Default)]
+/// `map` 是唯一真源；`epoch / theme / tz_name` 是加载时预解析的热字段（只读），
+/// 免去每请求 HashMap 查找、String 克隆与整数解析。
+#[derive(Clone)]
 pub struct SiteOptions {
     pub map: HashMap<String, String>,
+    epoch: i64,
+    theme: Arc<str>,
+    tz_name: Arc<str>,
+}
+
+impl Default for SiteOptions {
+    fn default() -> Self {
+        SiteOptions {
+            map: HashMap::new(),
+            epoch: 1,
+            theme: Arc::from("default"),
+            tz_name: Arc::from("Asia/Shanghai"),
+        }
+    }
 }
 
 impl SiteOptions {
     pub async fn load(db: &Db) -> Result<Self> {
-        Ok(SiteOptions {
-            map: repo::opt_all(db).await?,
-        })
+        Ok(Self::from_map(repo::opt_all(db).await?))
+    }
+
+    fn from_map(map: HashMap<String, String>) -> Self {
+        let epoch = map
+            .get("content_epoch")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(1);
+        let theme: Arc<str> = Arc::from(
+            map.get("theme")
+                .filter(|v| !v.is_empty())
+                .map(String::as_str)
+                .unwrap_or("default"),
+        );
+        let tz_name: Arc<str> = Arc::from(
+            map.get("site_timezone")
+                .filter(|v| !v.is_empty())
+                .map(String::as_str)
+                .unwrap_or("Asia/Shanghai"),
+        );
+        SiteOptions { map, epoch, theme, tz_name }
     }
 
     pub fn get(&self, k: &str) -> String {
@@ -80,15 +114,15 @@ impl SiteOptions {
     }
 
     pub fn epoch(&self) -> i64 {
-        self.int("content_epoch", 1)
+        self.epoch
     }
 
-    pub fn theme(&self) -> String {
-        self.get_or("theme", "default")
+    pub fn theme(&self) -> Arc<str> {
+        self.theme.clone()
     }
 
-    pub fn tz_name(&self) -> String {
-        self.get_or("site_timezone", "Asia/Shanghai")
+    pub fn tz_name(&self) -> Arc<str> {
+        self.tz_name.clone()
     }
 }
 
@@ -233,10 +267,12 @@ pub struct AppState {
     /// 启动时确定的 schema 版本（迁移后不再变化，`/healthz` 直接读快照，省一次 `PRAGMA user_version`）。
     pub schema_version: u32,
     /// 公开页按天派生的 (day, nonce, csrf_token) 缓存：同一天内所有匿名请求复用，
-    /// 避免每请求两次 HMAC-SHA256 + hex 分配。
-    pub day_tokens: RwLock<(i64, String, String)>,
+    /// 避免每请求两次 HMAC-SHA256 + hex 分配；`Arc<str>` 使每请求只做引用计数克隆。
+    pub day_tokens: RwLock<(i64, Arc<str>, Arc<str>)>,
     /// 侧栏小工具数据快照：(content_epoch, 构建时间, widgets JSON)。
     pub widgets_cache: RwLock<Option<(i64, i64, serde_json::Value)>>,
+    /// 文章目录（TOC）缓存：`(content_id, modified_at)` → 解析结果；内容不变时免去每次渲染扫描整篇 HTML。
+    pub toc_cache: RwLock<HashMap<(i64, i64), Arc<Vec<serde_json::Value>>>>,
     /// 文章浏览计数内存缓冲：内容 id → 尚未落盘的增量（由维护任务周期批量写库，渲染路径不再拿写锁）。
     pub views_pending: Mutex<HashMap<i64, i64>>,
     /// 有效访问路径 → 内容 id 的内存索引（按 content_epoch 缓存；写路径变更后下次访问自动重建）。
@@ -327,8 +363,9 @@ impl AppState {
             backups_dir,
             site: RwLock::new(Arc::new(site)),
             schema_version: schema,
-            day_tokens: RwLock::new((0, String::new(), String::new())),
+            day_tokens: RwLock::new((0, Arc::from(""), Arc::from(""))),
             widgets_cache: RwLock::new(None),
+            toc_cache: RwLock::new(HashMap::new()),
             views_pending: Mutex::new(HashMap::new()),
             permalink_index: RwLock::new(None),
             comment_vers: RwLock::new(CommentVers::default()),
@@ -346,17 +383,19 @@ impl AppState {
         self.site.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// 公开页按天派生的 nonce 与 CSRF 令牌（同一天内缓存于内存，每请求零 HMAC 计算）。
-    pub fn public_day_tokens(&self) -> (String, String) {
-        let day = now() - now().rem_euclid(86400);
+    /// 公开页按天派生的 nonce 与 CSRF 令牌（同一天内缓存于内存，每请求零 HMAC 计算，
+    /// 返回 `Arc<str>`：热路径只做引用计数克隆）。
+    pub fn public_day_tokens(&self) -> (Arc<str>, Arc<str>) {
+        let t = now();
+        let day = t - t.rem_euclid(86400);
         {
             let g = self.day_tokens.read().unwrap_or_else(|e| e.into_inner());
             if g.0 == day {
                 return (g.1.clone(), g.2.clone());
             }
         }
-        let nonce = crate::http_util::page_nonce_day(&self.cfg.security.secret_key, day);
-        let csrf = crate::http_util::make_csrf_stateless_day(&self.cfg.security.secret_key, day);
+        let nonce: Arc<str> = Arc::from(crate::http_util::page_nonce_day(&self.cfg.security.secret_key, day));
+        let csrf: Arc<str> = Arc::from(crate::http_util::make_csrf_stateless_day(&self.cfg.security.secret_key, day));
         *self.day_tokens.write().unwrap_or_else(|e| e.into_inner()) = (day, nonce.clone(), csrf.clone());
         (nonce, csrf)
     }
@@ -429,16 +468,22 @@ impl AppState {
         built
     }
 
-    /// 重新读取 options 并刷新主题运行时（站点 URL/时区可能变化）。
+    /// 重新读取 options；仅当主题或其覆盖项变化时才重建主题运行时。
     pub async fn refresh_site(&self) -> Result<SiteOptions> {
-        let old_epoch = self.site_opts().epoch();
+        let old = self.site_opts();
         let s = SiteOptions::load(&self.db).await?;
         // epoch 变化后旧缓存键（含 epoch）已不可达：直接清空两层缓存，避免旧条目继续占内存直到容量淘汰
-        if s.epoch() != old_epoch {
+        if s.epoch() != old.epoch() {
             self.cache.clear();
         }
+        let old_slug = old.theme();
+        let new_slug = s.theme();
+        let need_theme = old_slug != new_slug
+            || collect_theme_overrides(&old, &old_slug) != collect_theme_overrides(&s, &new_slug);
         *self.site.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(s.clone());
-        let _ = self.reload_theme();
+        if need_theme {
+            let _ = self.reload_theme();
+        }
         Ok(s)
     }
 
@@ -535,15 +580,20 @@ impl AppState {
         (g.events.len(), g.login_fails.len(), g.pending_2fa.len())
     }
 
-    /// 缓存与内存状态维护：推进 moka 异步淘汰/TTL 回收 + 清理限频表。由 `serve` 后台周期调用。
-    pub async fn maintenance(&self) {
+    /// 缓存与内存状态维护：推进 moka 异步淘汰/TTL 回收 + 清理限频表。由 `serve` 后台每 5 秒调用一次。
+    /// `tick` 为从 0 开始的维护序号：堆回收（Barrier 聚齐全部工作线程 + 每线程 `mi_collect`）较贵，
+    /// 从每 5 秒一次降为每 60 秒一次（`tick % 12 == 0`），其余轻量维护仍每 5 秒执行。
+    pub async fn maintenance(&self, tick: u64) {
         self.flush_views().await;
         self.cache.run_pending_tasks().await;
         public::maintain_share_cache().await;
+        public::maintain_media_cache().await;
         self.prune_mem_state();
-        // 高压后主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
-        // 需要在各 tokio 工作线程上分别 collect 才能 decommit 归还给系统。
-        collect_worker_heaps().await;
+        if tick % 12 == 0 {
+            // 高压后主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
+            // 需要在各 tokio 工作线程上分别 collect 才能 decommit 归还给系统。
+            collect_worker_heaps().await;
+        }
     }
 
     /// 入队后台静态重建任务：`full` 为全量，否则增量路径集合；`delay` 为防抖窗口。
@@ -598,7 +648,11 @@ impl AppState {
     pub fn rate_limit(&self, key: &str, max: usize, window_sec: i64) -> bool {
         let t = now();
         let mut g = self.mem.lock().unwrap_or_else(|e| e.into_inner());
-        let v = g.events.entry(key.to_string()).or_default();
+        // 命中路径按 `&str` 查找，免去每次请求的 key.to_string() 分配；仅首次建键时分配。
+        let v = match g.events.get_mut(key) {
+            Some(v) => v,
+            None => g.events.entry(key.to_string()).or_default(),
+        };
         v.retain(|ts| t - *ts < window_sec);
         if v.len() >= max {
             return false;
@@ -690,10 +744,14 @@ pub fn client_ip_prefix(st: &AppState, headers: &axum::http::HeaderMap) -> Strin
 /// 可观测性中间件：req_id → 日志/安全头。
 async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let start = Instant::now();
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
     let n = st.req_counter.fetch_add(1, Ordering::Relaxed);
     let req_id = format!("{:x}{:08x}", now() as u64, n as u32);
+    let log_access = st.cfg.log.access;
+    let (method, path) = if log_access {
+        (req.method().clone(), req.uri().path().to_string())
+    } else {
+        (axum::http::Method::GET, String::new())
+    };
     let mut resp = next.run(req).await;
     let dur_ms = start.elapsed().as_millis() as u64;
     let status = resp.status();
@@ -718,7 +776,7 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     if let Ok(v) = HeaderValue::from_str(&req_id) {
         h.insert(header::HeaderName::from_static("x-request-id"), v);
     }
-    if st.cfg.log.access {
+    if log_access {
         tracing::info!(
             target: "pagella::http",
             req_id = %req_id,
@@ -798,13 +856,15 @@ async fn collect_worker_heaps() {
     }
 }
 
-/// 周期维护：每 5 秒推进 moka 淘汰/TTL 回收、清理内存限频表并让各工作线程归还空闲页，
-/// 避免高压期间各线程堆缓存空闲页导致 RSS 随并发上涨。
+/// 周期维护：每 5 秒推进 moka 淘汰/TTL 回收并清理内存限频表；工作线程堆回收由
+/// `maintenance(tick)` 按每 12 个周期（60 秒）执行一次，避免空闲时也每 5 秒全体停顿一次。
 fn spawn_maintenance(state: Arc<AppState>) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut tick: u64 = 0;
         loop {
-            state.maintenance().await;
+            state.maintenance(tick).await;
+            tick = tick.wrapping_add(1);
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     });
@@ -904,6 +964,35 @@ pub async fn current_admin_user(st: &AppState, headers: &axum::http::HeaderMap) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_options_default_and_parsed_fields() {
+        let d = SiteOptions::default();
+        assert!(d.map.is_empty());
+        assert_eq!(d.epoch(), 1);
+        assert_eq!(&*d.theme(), "default");
+        assert_eq!(&*d.tz_name(), "Asia/Shanghai");
+
+        let mut m = HashMap::new();
+        m.insert("content_epoch".to_string(), " 42 ".to_string());
+        m.insert("theme".to_string(), "paper".to_string());
+        m.insert("site_timezone".to_string(), "UTC".to_string());
+        m.insert("site_title".to_string(), "X".to_string());
+        let s = SiteOptions::from_map(m);
+        assert_eq!(s.epoch(), 42, "epoch 应去除首尾空白后解析");
+        assert_eq!(&*s.theme(), "paper");
+        assert_eq!(&*s.tz_name(), "UTC");
+        assert_eq!(s.get("site_title"), "X", "map 原样保留供 get/int/bool 使用");
+
+        let mut bad = HashMap::new();
+        bad.insert("content_epoch".to_string(), "abc".to_string());
+        bad.insert("theme".to_string(), String::new());
+        bad.insert("site_timezone".to_string(), String::new());
+        let b = SiteOptions::from_map(bad);
+        assert_eq!(b.epoch(), 1, "非法 epoch 回落 1");
+        assert_eq!(&*b.theme(), "default", "空主题回落 default");
+        assert_eq!(&*b.tz_name(), "Asia/Shanghai", "空时区回落 Asia/Shanghai");
+    }
 
     #[test]
     fn comment_vers_debounce_merges_bursts_and_applies_lazily() {

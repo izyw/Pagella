@@ -204,11 +204,11 @@ fn page_url(base: &str, page: u32) -> String {
     }
 }
 
-/// 渲染上下文（非缓存部分）。
+/// 渲染上下文（非缓存部分）。令牌与主题时区用 `Arc<str>`：热路径按引用计数克隆，不做字符串分配。
 pub struct RenderCtx {
-    pub nonce: String,
-    pub csrf_token: String,
-    pub tz: String,
+    pub nonce: Arc<str>,
+    pub csrf_token: Arc<str>,
+    pub tz: Arc<str>,
     pub user: Option<User>,
     pub count_view: bool,
     /// 是否需要生成响应用的 br 压缩体：动态请求页需要；静态重建只用 `body_raw` 写盘
@@ -220,14 +220,14 @@ pub struct RenderCtx {
 }
 
 impl RenderCtx {
-    pub fn anonymous(nonce: &str, csrf_token: &str, tz: &str) -> Self {
+    pub fn anonymous(nonce: Arc<str>, csrf_token: Arc<str>, tz: Arc<str>) -> Self {
         // 与静态页同口径：按天取整再回退 60 秒（满足 `t - now_ts >= 3` 且在 7 天有效期内），
         // 使匿名页同一天内重复渲染字节一致、ETag 稳定，跨 5 秒缓存桶也不抖动。
         let t = now();
         RenderCtx {
-            nonce: nonce.to_string(),
-            csrf_token: csrf_token.to_string(),
-            tz: tz.to_string(),
+            nonce,
+            csrf_token,
+            tz,
             user: None,
             count_view: true,
             br: true,
@@ -241,9 +241,9 @@ impl RenderCtx {
         // 且同一天内多次重建值不变（写盘比对可跳过未变页、ETag 不随重建抖动）。
         let now_ts = t - t.rem_euclid(86400) - 60;
         RenderCtx {
-            nonce: nonce.to_string(),
-            csrf_token: csrf_token.to_string(),
-            tz: tz.to_string(),
+            nonce: Arc::from(nonce),
+            csrf_token: Arc::from(csrf_token),
+            tz: Arc::from(tz),
             user: None,
             count_view: false,
             br: false,
@@ -537,13 +537,14 @@ fn note_cache_stat(st: &AppState, outcome: CacheOutcome) -> &'static str {
     }
 }
 
-/// 渲染一个公开路由（命中缓存则直接返回）。搜索走独立短期结果缓存（30s TTL + br）。
+/// 渲染一个公开路由（命中缓存则直接返回 `Arc<CachedResponse>`，零深拷贝）。
+/// 搜索走独立短期结果缓存（30s TTL + br）。
 pub async fn render_route(
     st: &Arc<AppState>,
     route: &Route,
     rc: &RenderCtx,
     allow_cache: bool,
-) -> Result<(CachedResponse, &'static str)> {
+) -> Result<(Arc<CachedResponse>, &'static str)> {
     let site = st.site_opts();
     if allow_cache && st.cfg.cache.html_cache {
         let theme = site.theme();
@@ -580,7 +581,7 @@ pub async fn render_route(
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
             let status = note_cache_stat(st, outcome);
-            return Ok(((*res).clone(), status));
+            return Ok((res, status));
         }
         if route.is_cacheable() {
             let key = format!(
@@ -604,11 +605,11 @@ pub async fn render_route(
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
             let status = note_cache_stat(st, outcome);
-            return Ok(((*res).clone(), status));
+            return Ok((res, status));
         }
     }
     let c = render_uncached(st, route, rc, allow_cache).await?;
-    Ok((c, "bypass"))
+    Ok((Arc::new(c), "bypass"))
 }
 
 /// 缓存未命中统一入口：匿名静态候选页若落盘文件缺失，交给独立静态重建线程补建，
@@ -634,13 +635,16 @@ async fn render_uncached(
         None
     };
     let c = render_uncached_core(st, route, rc).await?;
+    let probe = route.canonical_path();
     if rc.count_view
         && c.status == 200
         && route.is_static_eligible()
         && st.cfg.cache.static_pages
-        && !crate::static_pages::file_for(&st.static_dir, &route.canonical_path()).exists()
+        && !tokio::fs::try_exists(crate::static_pages::file_for(&st.static_dir, &probe))
+            .await
+            .unwrap_or(false)
     {
-        st.schedule_static_paths([route.canonical_path()]);
+        st.schedule_static_paths([probe]);
     }
     Ok(c)
 }
@@ -729,9 +733,9 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         let mut m = serde_json::Map::new();
         m.insert("site".into(), site_json(&site));
         m.insert("page".into(), enrich_page(page, &site_url_trim, &site_desc));
-        m.insert("timezone".into(), json!(tz_name));
-        m.insert("csp_nonce".into(), json!(rc.nonce));
-        m.insert("csrf_token".into(), json!(rc.csrf_token));
+        m.insert("timezone".into(), json!(tz_name.as_ref()));
+        m.insert("csp_nonce".into(), json!(rc.nonce.as_ref()));
+        m.insert("csrf_token".into(), json!(rc.csrf_token.as_ref()));
         m.insert("theme_settings".into(), json!(rt.settings));
         m.insert("current_year".into(), json!(pagella_core::util::fmt_local(now(), tz, "%Y")));
         m.insert("now_ts".into(), json!(rc.now_ts));
@@ -740,9 +744,10 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         m.insert("user".into(), user_ctx.clone());
         m.insert("plugin_head".into(), json!(plugin_head));
         m.insert("plugin_footer".into(), json!(plugin_footer));
-        if let Some(obj) = extra.as_object() {
+        // 移动而非逐个 clone：extra 常含文章正文（post / page_content），逐个克隆会整串复制多份。
+        if let Value::Object(obj) = extra {
             for (k, v) in obj {
-                m.insert(k.clone(), v.clone());
+                m.insert(k, v);
             }
         }
         Value::Object(m)
@@ -1106,8 +1111,6 @@ async fn render_listing(
     Ok(c)
 }
 
-/// 渲染文章或独立页面。
-#[allow(clippy::too_many_arguments)]
 async fn render_content(
     st: &Arc<AppState>,
     c: &Content,
@@ -1119,8 +1122,13 @@ async fn render_content(
     csp: &str,
     base_ctx: &(dyn Fn(Value, Value) -> Value + Send + Sync),
 ) -> Result<CachedResponse> {
+    let trace = trace_render_enabled();
+    let t_all = std::time::Instant::now();
     // 密码保护内容：仅支持纯密码 query `?pwd=` 的占位提示（当前实现简化）
+    let t_rels = std::time::Instant::now();
     let metas = repo::rels_for_content(&st.db, c.id).await?;
+    let d_rels = t_rels.elapsed();
+    let t_author = std::time::Instant::now();
     let author_name = sqlx::query_scalar::<_, String>("SELECT COALESCE(NULLIF(screen_name, ''), name) FROM users WHERE id = ?")
         .bind(c.author_id)
         .fetch_optional(&st.db.pool)
@@ -1128,12 +1136,13 @@ async fn render_content(
         .ok()
         .flatten()
         .unwrap_or_else(|| "站长".to_string());
+    let d_author = t_author.elapsed();
     let url = permalink(c, site, first_category_slug(&metas));
-    let mut toc: Vec<Value> = Vec::new();
-    // toc 从已入库 html 的锚点重建（避免重复渲染）
-    for item in extract_toc(&c.html) {
-        toc.push(item);
-    }
+    let t_toc = std::time::Instant::now();
+    // toc 从已入库 html 的锚点重建（按 (id, modified_at) 缓存，内容未变时不重复扫描整篇 HTML）
+    let toc = toc_cached(st, c);
+    let d_toc = t_toc.elapsed();
+    let t_prevnext = std::time::Instant::now();
     let is_post = c.r#type == "post";
     let (prev, next) = if is_post {
         repo::prev_next(&st.db, c.created_at, c.id).await?
@@ -1141,18 +1150,26 @@ async fn render_content(
         (None, None)
     };
     let pn_ids: Vec<i64> = prev.iter().chain(next.iter()).map(|p| p.id).collect();
-    let pn_cats = repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default();
+    let pn_cats = if pn_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default()
+    };
     let pn_url = |p: &Content| {
         permalink(p, site, pn_cats.get(&p.id).map(String::as_str).unwrap_or(""))
     };
+    let d_prevnext = t_prevnext.elapsed();
+    let t_comments = std::time::Instant::now();
     let comments_limit = 200i64;
     let comments_raw = repo::comments_approved(&st.db, c.id, comments_limit, 0).await?;
     let comments = flatten_comments(comments_raw, c.author_id);
+    let d_comments = t_comments.elapsed();
     let allow_comment = c.allow_comment != 0;
     let comment_open = allow_comment && c.password.is_empty();
     let cat_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "category").map(|m| m.name.as_str()).collect();
     let tag_names: Vec<&str> = metas.iter().filter(|m| m.r#type == "tag").map(|m| m.name.as_str()).collect();
     // 自定义字段：单篇/页面模板里通过 `post.fields.<name>`（或 `fields.<name>` / `fields["带-连字符"]`）读取。
+    let t_fields = std::time::Instant::now();
     let fields_val = {
         let mut m = serde_json::Map::new();
         for f in repo::fields_for_content(&st.db, c.id).await.unwrap_or_default() {
@@ -1160,66 +1177,109 @@ async fn render_content(
         }
         Value::Object(m)
     };
-    let post_json = json!({
-        "id": c.id,
-        "ID": c.id,
-        "cid": c.id,
-        "type": c.r#type,
-        "title": c.title,
-        "post_title": c.title,
-        "slug": c.slug,
-        "post_name": c.slug,
-        "url": url,
-        "permalink": url,
-        "created_at": c.created_at,
-        "post_date": c.created_at,
-        "modified_at": c.modified_at,
-        "html": c.html,
-        "content": c.html,
-        "excerpt": c.excerpt,
-        "post_excerpt": c.excerpt,
-        "comments_num": c.comments_num,
-        "comment_count": c.comments_num,
-        "commentsNum": c.comments_num,
-        // DB 值 + 尚未落盘的内存增量：批量落盘前页面显示也不会回退。
-        "views": c.views + st.pending_views(c.id),
-        "allow_comment": allow_comment,
-        "has_password": !c.password.is_empty(),
-        "author": {"name": author_name, "initial": initial_of(&author_name, "作"), "url": ""},
-        "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
-        "categories": metas.iter().filter(|m| m.r#type == "category").map(meta_json).collect::<Vec<_>>(),
-        "tags": metas.iter().filter(|m| m.r#type == "tag").map(meta_json).collect::<Vec<_>>(),
-        "fields": fields_val.clone(),
-        "toc": toc,
-    });
-    let ctx = base_ctx(
-        json!({
-            "kind": if is_post { "post" } else { "page" },
-            "title": c.title,
-            "page_no": 1,
-            "base_url": url,
-        }),
-        json!({
-            "post": post_json,
-            "page_content": post_json,
-            "fields": fields_val,
-            "prev": prev.as_ref().map(|p| json!({"title": p.title, "url": pn_url(p)})),
-            "next": next.as_ref().map(|p| json!({"title": p.title, "url": pn_url(p)})),
-            "comments": comments,
-            "comment_open": comment_open,
-            "comment_cid": c.id,
-            "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
-            "posts": [],
-            "pagination": json!({"page":1,"total_pages":1,"total":0,"items":[]}),
-            "query": "",
-        }),
+    let d_fields = t_fields.elapsed();
+    // 模板上下文直接用 serde_json::Map 组装（不用 json! 包大对象）：
+    // json! 对每个表达式执行 to_value(&expr)，会把已构造好的 String / Value 再整棵深拷贝一次。
+    let t_render = std::time::Instant::now();
+    let mut pm = serde_json::Map::with_capacity(32);
+    pm.insert("id".into(), json!(c.id));
+    pm.insert("ID".into(), json!(c.id));
+    pm.insert("cid".into(), json!(c.id));
+    pm.insert("type".into(), Value::String(c.r#type.clone()));
+    pm.insert("title".into(), Value::String(c.title.clone()));
+    pm.insert("post_title".into(), Value::String(c.title.clone()));
+    pm.insert("slug".into(), Value::String(c.slug.clone()));
+    pm.insert("post_name".into(), Value::String(c.slug.clone()));
+    pm.insert("url".into(), Value::String(url.clone()));
+    pm.insert("permalink".into(), Value::String(url.clone()));
+    pm.insert("created_at".into(), json!(c.created_at));
+    pm.insert("post_date".into(), json!(c.created_at));
+    pm.insert("modified_at".into(), json!(c.modified_at));
+    // 正文只保留模板兼容的两个别名（html / content）：c.html 克隆一次，再克隆一份给别名
+    let html_val = Value::String(c.html.clone());
+    pm.insert("html".into(), html_val.clone());
+    pm.insert("content".into(), html_val);
+    pm.insert("excerpt".into(), Value::String(c.excerpt.clone()));
+    pm.insert("post_excerpt".into(), Value::String(c.excerpt.clone()));
+    pm.insert("comments_num".into(), json!(c.comments_num));
+    pm.insert("comment_count".into(), json!(c.comments_num));
+    pm.insert("commentsNum".into(), json!(c.comments_num));
+    // DB 值 + 尚未落盘的内存增量：批量落盘前页面显示也不会回退。
+    pm.insert("views".into(), json!(c.views + st.pending_views(c.id)));
+    pm.insert("allow_comment".into(), json!(allow_comment));
+    pm.insert("has_password".into(), json!(!c.password.is_empty()));
+    pm.insert(
+        "author".into(),
+        json!({"name": author_name, "initial": initial_of(&author_name, "作"), "url": ""}),
     );
+    pm.insert("metas".into(), Value::Array(metas.iter().map(meta_json).collect()));
+    pm.insert(
+        "categories".into(),
+        Value::Array(metas.iter().filter(|m| m.r#type == "category").map(meta_json).collect()),
+    );
+    pm.insert(
+        "tags".into(),
+        Value::Array(metas.iter().filter(|m| m.r#type == "tag").map(meta_json).collect()),
+    );
+    pm.insert("fields".into(), fields_val.clone());
+    pm.insert("toc".into(), Value::Array(toc));
+    let post_json = Value::Object(pm);
+    let page_val = json!({
+        "kind": if is_post { "post" } else { "page" },
+        "title": c.title,
+        "page_no": 1,
+        "base_url": url,
+    });
+    let mut em = serde_json::Map::with_capacity(17);
+    // post 与 page_content 两个模板变量保存同一份内容：整棵 Value 树只在此处深拷贝一次，其余全部移动
+    em.insert("post".into(), post_json.clone());
+    em.insert("page_content".into(), post_json);
+    em.insert("fields".into(), fields_val);
+    em.insert(
+        "prev".into(),
+        match prev.as_ref() {
+            Some(p) => json!({"title": p.title, "url": pn_url(p)}),
+            None => Value::Null,
+        },
+    );
+    em.insert(
+        "next".into(),
+        match next.as_ref() {
+            Some(p) => json!({"title": p.title, "url": pn_url(p)}),
+            None => Value::Null,
+        },
+    );
+    em.insert("comments".into(), Value::Array(comments));
+    em.insert("comment_open".into(), json!(comment_open));
+    em.insert("comment_cid".into(), json!(c.id));
+    em.insert("metas".into(), Value::Array(metas.iter().map(meta_json).collect()));
+    em.insert("posts".into(), Value::Array(Vec::new()));
+    em.insert("pagination".into(), json!({"page":1,"total_pages":1,"total":0,"items":[]}));
+    em.insert("query".into(), Value::String(String::new()));
+    let ctx = base_ctx(page_val, Value::Object(em));
     let template = if is_post {
         if c.template.trim().is_empty() { "post.html" } else { c.template.trim() }
     } else {
         "page.html"
     };
     let html = rt.render(template, &ctx)?;
+    let d_render = t_render.elapsed();
+    if trace {
+        tracing::info!(
+            target: "pagella::trace_render",
+            kind = "content",
+            id = c.id,
+            rels_us = d_rels.as_micros() as u64,
+            author_us = d_author.as_micros() as u64,
+            toc_us = d_toc.as_micros() as u64,
+            prevnext_us = d_prevnext.as_micros() as u64,
+            comments_us = d_comments.as_micros() as u64,
+            fields_us = d_fields.as_micros() as u64,
+            render_us = d_render.as_micros() as u64,
+            total_us = t_all.elapsed().as_micros() as u64,
+            "trace_render"
+        );
+    }
 
     // 命中未缓存时：正文浏览计数（仅内存累加，由维护任务周期批量落盘，渲染路径不再拿数据库写锁）
     // + action.post.view（input 为 post-info JSON；无插件挂载该钩子时跳过构造与调度）。
@@ -1243,6 +1303,33 @@ async fn render_content(
     let _ = tz;
     Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
 }
+
+/// 环境变量 `PAGELLA_TRACE_RENDER=1` 时在日志输出每次渲染的分段耗时（排查用，默认关闭、无其他副作用）。
+pub fn trace_render_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PAGELLA_TRACE_RENDER").map(|v| v != "0").unwrap_or(false))
+}
+
+/// 取内容的目录（h2/h3）：按 `(id, modified_at)` 缓存，内容修改即换 key 重算；条目超上限整体清空。
+fn toc_cached(st: &AppState, c: &Content) -> Vec<Value> {
+    let key = (c.id, c.modified_at);
+    {
+        let g = st.toc_cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = g.get(&key) {
+            return (**v).clone();
+        }
+    }
+    let items = extract_toc(&c.html);
+    {
+        let mut g = st.toc_cache.write().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 1024 {
+            g.clear();
+        }
+        g.insert(key, Arc::new(items.clone()));
+    }
+    items
+}
+
 
 /// 从入库 HTML 重建 TOC（h2/h3 的 id 与文本）。
 fn extract_toc(html: &str) -> Vec<Value> {

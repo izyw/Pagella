@@ -958,9 +958,8 @@ pub async fn comment_insert_with_count(db: &Db, c: &CommentInput) -> Result<(i64
     let new_id = res.last_insert_rowid();
     let cnt: i64 = if c.status == "approved" {
         sqlx::query_scalar(
-            "UPDATE contents SET comments_num = (SELECT COUNT(*) FROM comments WHERE cid = ? AND status = 'approved') WHERE id = ? RETURNING comments_num",
+            "UPDATE contents SET comments_num = comments_num + 1 WHERE id = ? RETURNING comments_num",
         )
-        .bind(c.cid)
         .bind(c.cid)
         .fetch_one(&mut *tx)
         .await?
@@ -975,50 +974,62 @@ pub async fn comment_insert_with_count(db: &Db, c: &CommentInput) -> Result<(i64
     Ok((new_id, cnt))
 }
 
-/// 批量写评论（组提交）：一个写锁 + 一个事务 + 一次提交。逐条 INSERT，
-/// 事务末尾对批内出现过的内容 id 各刷新一次 `comments_num`（同批同文章只刷新一次）。
+/// 批量写评论（组提交）：一个写锁 + 一个事务 + 一次提交。多值 INSERT（每块最多 64 行），
+/// 事务末尾按批内各内容 id 的已通过条数做增量 `comments_num = comments_num + ?`（同批同文章只 UPDATE 一次）。
+/// 依赖 `comments_num` 与 `comments(status='approved')` 计数一致（与原先 `SELECT COUNT(*)` 重算同口径）。
 /// 返回与 `items` 同序的新评论 id；任一条失败整批回滚并返回错误。
 pub async fn comments_insert_batch(db: &Db, items: &[CommentInput]) -> Result<Vec<i64>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
+    // 每行 11 个绑定参数；64 行 = 704 个参数，远低于 SQLite 变量上限。
+    const CHUNK: usize = 64;
     let _g = db.write().await;
     let mut tx = db.pool.begin().await?;
     let ts = now();
     let mut ids = Vec::with_capacity(items.len());
-    let mut approved_cids: Vec<i64> = Vec::new();
-    for c in items {
-        let res = sqlx::query(
-            "INSERT INTO comments(cid, parent_id, author_id, author, mail, url, ip_prefix, agent, text, status, created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        )
-        .bind(c.cid)
-        .bind(c.parent_id)
-        .bind(c.author_id)
-        .bind(&c.author)
-        .bind(&c.mail)
-        .bind(&c.url)
-        .bind(&c.ip_prefix)
-        .bind(&c.agent)
-        .bind(&c.text)
-        .bind(&c.status)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
-        ids.push(res.last_insert_rowid());
-        if c.status == "approved" {
-            approved_cids.push(c.cid);
+    let mut approved_delta: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+    for chunk in items.chunks(CHUNK) {
+        let mut sql = String::with_capacity(160 + chunk.len() * 22);
+        sql.push_str("INSERT INTO comments(cid, parent_id, author_id, author, mail, url, ip_prefix, agent, text, status, created_at) VALUES ");
+        for i in 0..chunk.len() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push_str("(?,?,?,?,?,?,?,?,?,?,?)");
         }
+        sql.push_str(" RETURNING id");
+        let mut q = sqlx::query_scalar::<_, i64>(&sql);
+        for c in chunk {
+            q = q
+                .bind(c.cid)
+                .bind(c.parent_id)
+                .bind(c.author_id)
+                .bind(&c.author)
+                .bind(&c.mail)
+                .bind(&c.url)
+                .bind(&c.ip_prefix)
+                .bind(&c.agent)
+                .bind(&c.text)
+                .bind(&c.status)
+                .bind(ts);
+            if c.status == "approved" {
+                *approved_delta.entry(c.cid).or_insert(0) += 1;
+            }
+        }
+        // SQLite 多值 INSERT ... RETURNING 按 VALUES 顺序返回新 id
+        let chunk_ids = q.fetch_all(&mut *tx).await?;
+        ids.extend(chunk_ids);
     }
-    approved_cids.sort_unstable();
-    approved_cids.dedup();
-    for cid in approved_cids {
-        sqlx::query(
-            "UPDATE contents SET comments_num = (SELECT COUNT(*) FROM comments WHERE cid = ? AND status = 'approved') WHERE id = ?",
-        )
-        .bind(cid)
-        .bind(cid)
-        .execute(&mut *tx)
-        .await?;
+    let mut cids: Vec<i64> = approved_delta.keys().copied().collect();
+    cids.sort_unstable();
+    for cid in cids {
+        let delta = approved_delta[&cid];
+        sqlx::query("UPDATE contents SET comments_num = comments_num + ? WHERE id = ?")
+            .bind(delta)
+            .bind(cid)
+            .execute(&mut *tx)
+            .await?;
     }
     tx.commit().await?;
     Ok(ids)
@@ -1370,28 +1381,33 @@ pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<Se
     let char_len = q.chars().count();
     if char_len >= 3 {
         let match_expr = format!("\"{}\"", q.replace('"', "\"\""));
-        let total: i64 = sqlx::query(
-            "SELECT COUNT(*) AS c FROM post_fts JOIN contents c ON c.id = post_fts.rowid WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'",
-        )
-        .bind(&match_expr)
-        .fetch_one(&db.pool)
-        .await
-        .map(|r| r.try_get::<i64, _>("c").unwrap_or(0))
-        .unwrap_or(0);
+        // 总数与取行合并为一条语句：CTE 里用 COUNT(*) OVER () 在 LIMIT/OFFSET 之前算出全部命中数；
+        // 外层再按 rowid 回表调用 snippet()（FTS5 的 snippet 不能与窗口函数出现在同一层查询，
+        // 拆成「内层窗口计数 + 外层取片段」才能一条 SQL 同时拿到分页行与总数）。
         let rows = sqlx::query(
-            "SELECT c.id AS id, c.title AS title, c.slug AS slug, c.created_at AS created_at, c.excerpt AS excerpt, c.comments_num AS comments_num, \
-             snippet(post_fts, 1, '<mark>', '</mark>', '…', 16) AS snip \
-             FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
-             WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post' \
-             ORDER BY rank LIMIT ? OFFSET ?",
+            "WITH m AS ( \
+               SELECT c.id AS id, c.title AS title, c.slug AS slug, c.created_at AS created_at, c.excerpt AS excerpt, c.comments_num AS comments_num, \
+                      post_fts.rowid AS rid, rank, COUNT(*) OVER () AS total \
+               FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
+               WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post' \
+             ) \
+             SELECT m.id AS id, m.title AS title, m.slug AS slug, m.created_at AS created_at, m.excerpt AS excerpt, m.comments_num AS comments_num, \
+                    m.total AS total, snippet(post_fts, 1, '<mark>', '</mark>', '…', 16) AS snip \
+             FROM m JOIN post_fts ON post_fts.rowid = m.rid \
+             ORDER BY m.rank LIMIT ? OFFSET ?",
         )
         .bind(&match_expr)
         .bind(limit)
         .bind(offset)
         .fetch_all(&db.pool)
         .await?;
+        // 取到行时 total 随行带回；只有取到空页且 offset > 0（越过末页）时没有行可带回总数，才补跑一次 COUNT。
+        let mut total: Option<i64> = None;
         let mut hits = Vec::with_capacity(rows.len());
         for r in rows {
+            if total.is_none() {
+                total = Some(r.try_get::<i64, _>("total").unwrap_or(0));
+            }
             hits.push(SearchHit {
                 id: r.try_get("id")?,
                 title: r.try_get("title")?,
@@ -1402,6 +1418,17 @@ pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<Se
                 snippet: r.try_get("snip").unwrap_or_default(),
             });
         }
+        let total = match total {
+            Some(t) => t,
+            None if offset > 0 => sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM post_fts JOIN contents c ON c.id = post_fts.rowid WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'",
+            )
+            .bind(&match_expr)
+            .fetch_one(&db.pool)
+            .await
+            .unwrap_or(0),
+            None => 0,
+        };
         Ok((hits, total))
     } else {
         let pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
@@ -2049,6 +2076,121 @@ mod tests {
             .await
             .expect("统计待审");
         assert_eq!(waiting, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn comments_insert_batch_multichunk_and_order() {
+        let (dir, db) = seed_db("speed069c").await;
+        for (id, slug) in [(1, "p1"), (2, "p2")] {
+            sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(?,'t',?,'post','publish',1,1,1,'x','<p>x</p>','h','e')")
+                .bind(id)
+                .bind(slug)
+                .execute(&db.pool)
+                .await
+                .expect("插入内容");
+        }
+        let mk = |cid: i64, status: &str, text: &str| CommentInput {
+            cid,
+            parent_id: 0,
+            author_id: 0,
+            author: "a".into(),
+            mail: "a@b.c".into(),
+            url: String::new(),
+            ip_prefix: "1.2.3".into(),
+            agent: "ua".into(),
+            text: text.into(),
+            status: status.into(),
+        };
+        // 跨越 64 行分块边界：130 条，其中偶数下标 approved；内容 1 与 2 交替
+        let mut batch = Vec::with_capacity(130);
+        for i in 0..130usize {
+            let cid = if i % 2 == 0 { 1 } else { 2 };
+            let status = if i % 3 != 0 { "approved" } else { "waiting" };
+            batch.push(mk(cid, status, &format!("m{i}")));
+        }
+        let exp1 = batch.iter().filter(|c| c.cid == 1 && c.status == "approved").count() as i64;
+        let exp2 = batch.iter().filter(|c| c.cid == 2 && c.status == "approved").count() as i64;
+        let ids = comments_insert_batch(&db, &batch).await.expect("批量写入");
+        assert_eq!(ids.len(), 130);
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "多块插入返回 id 仍应递增: {:?}", &ids[60..70]);
+        let c1 = content_by_id(&db, 1).await.expect("读取1").expect("内容1");
+        let c2 = content_by_id(&db, 2).await.expect("读取2").expect("内容2");
+        assert_eq!(c1.comments_num, exp1, "内容1 通过条数");
+        assert_eq!(c2.comments_num, exp2, "内容2 通过条数");
+        // 评论内容与 id 一一对应（第 64 行跨块后不错位）
+        for (i, id) in ids.iter().enumerate() {
+            let text: String = sqlx::query_scalar("SELECT text FROM comments WHERE id = ?")
+                .bind(id)
+                .fetch_one(&db.pool)
+                .await
+                .expect("读回评论");
+            assert_eq!(text, format!("m{i}"), "第 {i} 条评论内容应与提交顺序一致");
+        }
+        // 再写一批（跨事务累加）：只增不减
+        let more = vec![mk(1, "approved", "again"), mk(1, "waiting", "w2")];
+        comments_insert_batch(&db, &more).await.expect("第二批");
+        let c1 = content_by_id(&db, 1).await.expect("读取1").expect("内容1");
+        assert_eq!(c1.comments_num, exp1 + 1);
+        // 计数与重算口径一致（无漂移）
+        let drift: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM contents c WHERE c.comments_num <> (SELECT COUNT(*) FROM comments m WHERE m.cid = c.id AND m.status = 'approved')",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .expect("一致性校验");
+        assert_eq!(drift, 0, "comments_num 应与 approved 计数一致");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn search_fts_total_across_pages() {
+        let (dir, db) = seed_db("search070").await;
+        let mut id = 0i64;
+        for i in 0..5 {
+            id += 1;
+            sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(?, ?, ?, 'post', 'publish', 1, 100, 100, ?, '<p>x</p>', 'h', 'e')")
+                .bind(id)
+                .bind(format!("性能优化第{i}篇"))
+                .bind(format!("p{i}"))
+                .bind(format!("关于性能优化的正文 {i}"))
+                .execute(&db.pool)
+                .await
+                .expect("插入文章");
+        }
+        // 草稿与独立页面不计入检索
+        sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(90,'性能优化草稿','draft1','post','draft',1,100,100,'性能优化','<p>x</p>','h','e')")
+            .execute(&db.pool)
+            .await
+            .expect("插入草稿");
+        sqlx::query("INSERT INTO contents(id, title, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt) VALUES(91,'性能优化页面','page1','page','publish',1,100,100,'性能优化','<p>x</p>','h','e')")
+            .execute(&db.pool)
+            .await
+            .expect("插入页面");
+
+        let q = "性能优化";
+        let (h0, t0) = search(&db, q, 2, 0).await.expect("首页");
+        assert_eq!(h0.len(), 2);
+        assert_eq!(t0, 5, "总数应为全部命中 5 条，与分页 limit 无关");
+        let (h1, t1) = search(&db, q, 2, 2).await.expect("第二页");
+        assert_eq!(h1.len(), 2);
+        assert_eq!(t1, 5);
+        // offset 恰等于总数：空页但总数仍为 5
+        let (h2, t2) = search(&db, q, 2, 5).await.expect("末页后一页");
+        assert!(h2.is_empty());
+        assert_eq!(t2, 5, "越过末页仍需返回精确总数");
+        // offset 大于总数
+        let (h3, t3) = search(&db, q, 2, 99).await.expect("越界页");
+        assert!(h3.is_empty());
+        assert_eq!(t3, 5);
+        // 无匹配
+        let (h4, t4) = search(&db, "完全不存在的检索词", 10, 0).await.expect("无匹配");
+        assert!(h4.is_empty());
+        assert_eq!(t4, 0);
+        // 空查询
+        let (h5, t5) = search(&db, "   ", 10, 0).await.expect("空查询");
+        assert!(h5.is_empty());
+        assert_eq!(t5, 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 

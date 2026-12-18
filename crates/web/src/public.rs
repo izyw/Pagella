@@ -16,21 +16,25 @@ use crate::http_util::*;
 use crate::render_public::{self, RenderCtx, Route};
 use crate::{client_ip_prefix, AppState};
 
+/// 搜索限频：每个客户端 IP 在窗口内最多允许的搜索请求数。
+/// 2 字及以下查询走 `LIKE %q%` 全表扫，且不同查询词不会被结果缓存命中，高频刷会打满 CPU。
+const SEARCH_RATE_MAX: usize = 60;
+const SEARCH_RATE_WINDOW_SECS: i64 = 60;
+
 /// 为一次 HTML 渲染准备 (nonce, csrf_token, 需要新下发的 csrf Set-Cookie)。
 pub fn request_tokens(
     st: &AppState,
     headers: &HeaderMap,
     is_admin: bool,
-) -> (String, String, Option<String>) {
-    let nonce = random_hex(16);
+) -> (Arc<str>, Arc<str>, Option<String>) {
     if is_admin {
-        return (nonce, String::new(), None);
+        return (Arc::from(random_hex(16)), Arc::from(""), None);
     }
     let _ = headers;
     // 公开页使用无状态令牌（不绑 Cookie），使页面可安全进入 moka / Tier 0 静态页；
     // 时间戳按天取整：同一天内重复渲染字节一致，ETag 不随 5 秒缓存桶/重建抖动（跨天由 365 天 TTL 兼容）。
     // CSP nonce 同样按天由密钥派生（与静态落盘共用），避免内联脚本的 nonce 逐次渲染变化导致 ETag 抖动。
-    // 派生结果按天缓存在 AppState（见 public_day_tokens），热路径只做一次读锁 + 字符串克隆。
+    // 派生结果按天缓存在 AppState（见 public_day_tokens），热路径只做读锁 + 两次引用计数克隆。
     let (nonce, csrf) = st.public_day_tokens();
     (nonce, csrf, None)
 }
@@ -114,9 +118,14 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         }
     }
 
-    // 6) 路由解析
-    let qmap = parse_pairs(&raw_query);
+    // 6) 路由解析（仅 /search 需要查询串；其余 GET 不再无条件解析 query 分配 HashMap）
     let route = if path == "/search" || path == "/search/" {
+        // 搜索限频（按客户端 IP 每 60 秒最多 SEARCH_RATE_MAX 次）：2 字查询走 LIKE 全表扫，不同查询词不会命中结果缓存。
+        let ip = client_ip_prefix(&st, req.headers());
+        if !st.rate_limit(&format!("search:{ip}"), SEARCH_RATE_MAX, SEARCH_RATE_WINDOW_SECS) {
+            return text_response(StatusCode::TOO_MANY_REQUESTS, "搜索太频繁，请稍后再试");
+        }
+        let qmap = parse_pairs(&raw_query);
         let q = qmap.get("q").cloned().unwrap_or_default();
         // 超长搜索词快速失败：既不进搜索缓存/渲染闸门，也不做 FTS/LIKE 查询（攻击性超长 q 的唯一开销就是这一次长度检查）
         if q.trim().chars().count() > render_public::SEARCH_Q_MAX_CHARS {
@@ -137,11 +146,6 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     if let Route::Home { page: 1 } = route {
         if path == "/page/1/" || path == "/page/1" {
             return redirect_301("/");
-        }
-    }
-    if let Route::Home { page } = route {
-        if page > 1 {
-            // 首页第 n 页也支持 ?page= 风格？不支持，保持路径式
         }
     }
     // 链接解析：任意路径按 url_path/模板生成的索引反查；单段 slug 路径兼容旧链接并 301 到规范链接
@@ -184,7 +188,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     };
 
     let (nonce, csrf_token, set_cookie) = request_tokens(&st, req.headers(), false);
-    let rc = RenderCtx::anonymous(&nonce, &csrf_token, &site.tz_name());
+    let rc = RenderCtx::anonymous(nonce, csrf_token, site.tz_name());
     let (cached, status) = match render_public::render_route(&st, &route, &rc, true).await {
         Ok(v) => v,
         Err(e) => {
@@ -227,7 +231,7 @@ async fn serve_feed(st: &Arc<AppState>, atom: bool, headers: &HeaderMap) -> Resp
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string());
-    let nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let (nonce, _csrf) = st.public_day_tokens();
     let site = st.site_opts();
     let key = format!(
         "f:{}:{}:{}:{}",
@@ -264,7 +268,7 @@ async fn serve_sitemap(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string());
-    let nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let (nonce, _csrf) = st.public_day_tokens();
     let site = st.site_opts();
     let key = format!(
         "f:sitemap:{}:{}:{}",
@@ -300,7 +304,7 @@ async fn serve_robots(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.to_string());
-    let nonce = page_nonce_day(&st.cfg.security.secret_key, now());
+    let (nonce, _csrf) = st.public_day_tokens();
     let site = st.site_opts();
     let key = format!(
         "f:robots:{}:{}:{}",
@@ -532,6 +536,12 @@ fn media_cache() -> &'static moka::future::Cache<String, Arc<MediaAsset>> {
             .max_capacity(64 * 1024 * 1024)
             .build()
     })
+}
+
+/// 推进媒体资源缓存的异步维护（容量淘汰 / 过期回收），由全局维护任务周期调用。
+/// 旧实现漏了这一句，媒体缓存的淘汰任务长期不跑，64MB 预算只进不出。
+pub async fn maintain_media_cache() {
+    media_cache().run_pending_tasks().await;
 }
 
 const MEDIA_CACHE_CTL: &str = "public, max-age=2592000, immutable";

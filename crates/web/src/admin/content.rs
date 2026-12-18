@@ -1334,7 +1334,7 @@ pub(super) async fn theme_files_save(a: &mut Actx, slug: &str) -> Response {
         return a.message_page("保存失败", &format!("{e:#}"));
     }
     let active = a.st.site_opts().theme();
-    if slug == active {
+    if slug == &*active {
         let _ = a.st.reload_theme();
         let _ = a.st.bump_epoch().await;
         let _ = crate::static_pages::rotate_to_old(&a.st);
@@ -1422,7 +1422,7 @@ pub(super) async fn theme_settings_save(a: &mut Actx, slug: &str) -> Response {
         return a.message_page("保存失败", &format!("{e:#}"));
     }
     let _ = a.st.bump_epoch().await;
-    if slug == a.st.site_opts().theme() {
+    if slug == &*a.st.site_opts().theme() {
         let _ = a.st.reload_theme();
     }
     a.audit("theme.file.save", slug, "保存主题设置").await;

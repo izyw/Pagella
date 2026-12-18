@@ -489,6 +489,8 @@ pub struct PluginInfo {
 
 struct PluginSet {
     entries: Vec<Arc<PluginEntry>>,
+    /// 已启用且可执行插件声明的全部钩子（reload 时预计算，`has_hook` 热路径 O(1) 查询）。
+    hooks: HashSet<String>,
 }
 
 pub struct PluginEngine {
@@ -504,7 +506,7 @@ impl PluginEngine {
             builtin_dir,
             user_dir,
             data_dir,
-            state: RwLock::new(Arc::new(PluginSet { entries: Vec::new() })),
+            state: RwLock::new(Arc::new(PluginSet { entries: Vec::new(), hooks: HashSet::new() })),
         }
     }
 
@@ -580,7 +582,11 @@ impl PluginEngine {
             .iter()
             .filter(|e| e.enabled && e.handler.is_some())
             .count();
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PluginSet { entries });
+        let mut hooks: HashSet<String> = HashSet::new();
+        for e in entries.iter().filter(|e| e.enabled && e.handler.is_some()) {
+            hooks.extend(e.manifest.hooks.iter().cloned());
+        }
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PluginSet { entries, hooks });
         Ok(n)
     }
 
@@ -613,9 +619,7 @@ impl PluginEngine {
     /// `run_filter` / `run_action` 的调度开销（读锁 + Arc 克隆 + 遍历）。
     pub fn has_hook(&self, hook: &str) -> bool {
         let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
-        set.entries
-            .iter()
-            .any(|e| e.enabled && e.handler.is_some() && e.manifest.hooks.iter().any(|h| h == hook))
+        set.hooks.contains(hook)
     }
 
     pub fn is_enabled(&self, id: &str) -> bool {
