@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 一键部署脚本（版本 0.7.3，规格见设计方案 v11 第 23.7 / 23.8 节）
+# Pagella 一键部署脚本（版本 0.7.4，规格见设计方案 v11 第 23.7 / 23.8 节）
 #
 # 在全新 Ubuntu 24.04（Debian 12 次要支持）上把「装 Docker → 生成配置 → 取镜像（单镜像：应用 + Nginx 反代合一）→
 # 起应用与反代 → 证书与 HTTPS → 安全加固 → cron → 收尾」压成一条命令。
@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-VERSION="0.7.3"
+VERSION="0.7.4"
 PROG="$(basename "$0")"
 
 # ---------------------------------------------------------------------------
@@ -59,7 +59,7 @@ Pagella ${VERSION} 一键部署脚本
   --mirror cn            安装 Docker / 拉镜像走国内镜像（需同时提供环境变量
                          DOCKER_APT_MIRROR 与/或 DOCKER_REGISTRY_MIRROR，未提供则报错退出，脚本不猜来源）
   --skip-docker-install  已有 docker + compose v2 时跳过安装
-  --reconfigure          保留数据卷，只重写 .env/模板并重启（不动 pagella_data）
+  --reconfigure          保留数据卷，只重写 .env/模板并重启（不动 pagella_config / pagella_usr / pagella_data）
   -h | --help            打印本说明（含「脚本不做的事」）
 
 脚本不做的事：
@@ -238,7 +238,7 @@ if [ "$TEST_MODE" != "1" ]; then
     fi
 fi
 
-for need_file in deploy/setup.sh share docker-compose.yml deploy/.env.example; do
+for need_file in deploy/setup.sh docker-compose.yml deploy/.env.example; do
     if [ ! -e "${APP_DIR}/${need_file}" ]; then
         err "缺少 ${APP_DIR}/${need_file}，请在完整的发布包/仓库目录内执行"
         exit 1

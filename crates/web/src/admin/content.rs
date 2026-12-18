@@ -1297,7 +1297,7 @@ pub(super) async fn themes_page(a: &Actx) -> Response {
         ));
     }
     let body = format!(
-        "<div class=\"card\"><h2>上传主题（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于数据目录 themes/&lt;slug&gt;，不会自动激活。</p><form method=\"post\" action=\"/admin/themes/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传主题</button></form></div>{cards}",
+        "<div class=\"card\"><h2>上传主题（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于 usr/themes/&lt;slug&gt;（安装根下），不会自动激活。</p><form method=\"post\" action=\"/admin/themes/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传主题</button></form></div>{cards}",
         csrf = a.form_hidden(),
         cards = cards
     );
@@ -1411,7 +1411,7 @@ pub(super) async fn theme_files_page(a: &Actx, slug: &str) -> Response {
         ));
     }
     let body = format!(
-        "<div class=\"card\"><p class=\"muted small\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题的修改会写入数据目录 themes/ 形成覆盖（写时复制）。</p><div class=\"file-editor\"><aside class=\"file-list\">{list}</aside><div class=\"file-main\"><form method=\"post\" action=\"/admin/themes/{slug}/files/save\">{csrf}<input type=\"hidden\" name=\"path\" value=\"{cur}\"><div class=\"card-head\"><b class=\"mono\">{cur}</b><button class=\"btn primary sm\" type=\"submit\">保存文件</button></div><textarea name=\"content\" class=\"code-editor\" rows=\"28\" spellcheck=\"false\">{content}</textarea></form></div></div></div>",
+        "<div class=\"card\"><p class=\"muted small\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 var/backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题与用户主题同在 usr/themes/，升级时保留你改过的文件。</p><div class=\"file-editor\"><aside class=\"file-list\">{list}</aside><div class=\"file-main\"><form method=\"post\" action=\"/admin/themes/{slug}/files/save\">{csrf}<input type=\"hidden\" name=\"path\" value=\"{cur}\"><div class=\"card-head\"><b class=\"mono\">{cur}</b><button class=\"btn primary sm\" type=\"submit\">保存文件</button></div><textarea name=\"content\" class=\"code-editor\" rows=\"28\" spellcheck=\"false\">{content}</textarea></form></div></div></div>",
         slug = esc(slug),
         list = list,
         csrf = a.form_hidden(),

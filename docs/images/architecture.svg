@@ -67,13 +67,13 @@
   <rect x="905" y="100" width="175" height="232" rx="9" fill="#fffdf8" stroke="#d6ccbd"/>
   <path d="M905 109 a9 9 0 0 1 9 -9 h157 a9 9 0 0 1 9 9 v25 h-175 z" fill="#7a6a52"/>
   <text x="992" y="124" text-anchor="middle" class="bh">数据与文件</text>
-  <text x="919" y="160" class="tx">SQLite（WAL · FTS5）</text>
+  <text x="919" y="160" class="tx">var/ SQLite（WAL · FTS5）</text>
   <text x="919" y="182" class="mut">blog.db · 自动迁移</text>
   <text x="919" y="212" class="tx">static/ 静态页</text>
   <text x="919" y="234" class="mut">index.html + .html.br</text>
   <text x="919" y="262" class="tx">media/ 上传与缩略图</text>
-  <text x="919" y="288" class="tx">share/ 主题 · 插件 · 后台</text>
-  <text x="919" y="314" class="tx">backup/ 一致性快照</text>
+  <text x="919" y="288" class="tx">usr/ 主题 · 插件 · 后台</text>
+  <text x="919" y="314" class="tx">backups/ 一致性快照</text>
 
   <!-- 连线 -->
   <line x1="180" y1="217" x2="234" y2="217" stroke="#4a3f33" stroke-width="1.7" marker-end="url(#ah)"/>

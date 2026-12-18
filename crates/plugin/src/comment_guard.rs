@@ -472,7 +472,7 @@ impl NativePlugin for CommentGuard {
     }
 }
 
-/// 内置插件的默认设置（与 `share/plugins/comment-guard/plugin.toml` 保持一致；测试与文档引用）。
+/// 内置插件的默认设置（与 `usr/plugins/comment-guard/plugin.toml` 保持一致；测试与文档引用）。
 pub const DEFAULT_KEYWORDS: &str = "加微信\n加我微信\n微信号\n加vx\n加v信\n加qq\nqq群\n刷单\n兼职日结\n日结\n代购\n办证\n代开发票\n贷款\n网贷\n博彩\n威尼斯人\n棋牌\n私服\n点击领取\n免费领取\n扫码领取\n优惠券\n低价\n代刷\n成人视频\n色情\n约炮\n看片\n裸聊\n返利\n推广赚钱\n引流";
 pub const DEFAULT_DOMAINS: &str = "t.cn\nbit.ly\nurl.cn\ndwz.cn\ntinyurl.com\ngo.gl\nis.gd\nsuo.im\n6url.cn";
 

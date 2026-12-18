@@ -2,7 +2,7 @@
 # 压测造数：调用 `pagella seed` 写入示例文章与评论（默认 1000 篇 / 50000 条）。
 #
 # 用法：
-#   bash scripts/bench-seed.sh                                  # 裸机：默认读 /etc/pagella/config.toml
+#   bash scripts/bench-seed.sh                                  # 裸机：默认读 /opt/pagella/config/config.toml
 #   PAGELLA_CONFIG=/tmp/bench/config.toml bash scripts/bench-seed.sh --posts 1000 --comments 50000
 #   bash scripts/bench-seed.sh --docker                         # 容器内：docker compose exec -T app pagella seed
 #

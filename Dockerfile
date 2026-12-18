@@ -22,7 +22,7 @@
 ARG NGINX_VERSION=1.28.0
 ARG NGINX_SHA256=c6b5c6b086c0df9d3ca3ff5e084c1d0ef909e6038279c71c1c3e985f576ff76a
 ARG NGX_BROTLI_COMMIT=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
-ARG APP_VERSION=0.7.3
+ARG APP_VERSION=0.7.4
 ARG GIT_SHA=unknown
 
 # ---------------------------------------------------------------------------
@@ -81,7 +81,7 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
-COPY share ./share
+COPY usr ./usr
 COPY wit ./wit
 
 # release 档：opt-level=3、lto=fat、codegen-units=1、panic=abort、strip=symbols（见根 Cargo.toml）
@@ -106,10 +106,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends libvips42 ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 1000 pagella \
- && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin -d /var/lib/pagella pagella \
- && mkdir -p /var/lib/pagella/media /var/lib/pagella/cache /var/lib/pagella/backup /var/lib/pagella/static \
-             /etc/pagella /opt/pagella/share /etc/nginx/templates /var/www/certbot \
- && chown -R pagella:pagella /var/lib/pagella /etc/pagella /opt/pagella \
+ && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin -d /opt/pagella pagella \
+ && mkdir -p /opt/pagella/bin /opt/pagella/config /opt/pagella/usr \
+             /opt/pagella/var/media /opt/pagella/var/cache /opt/pagella/var/backups /opt/pagella/var/static \
+             /etc/nginx/templates /var/www/certbot \
+ && chown -R pagella:pagella /opt/pagella \
  && mkdir -p /var/cache/nginx/client_temp /var/cache/nginx/proxy_temp /var/cache/nginx/fastcgi_temp \
              /var/cache/nginx/uwsgi_temp /var/cache/nginx/scgi_temp \
  && chown -R nginx:nginx /var/cache/nginx
@@ -135,22 +136,19 @@ RUN set -eux; \
     nginx -t; \
     rm -f /tmp/load-test.conf /tmp/nginx-v.txt /tmp/nginx-V.txt /etc/nginx/conf.d/default.conf
 
-COPY --from=builder /build/release/pagella /usr/local/bin/pagella
-COPY share/ /opt/pagella/share/
-COPY etc/config.example.toml /etc/pagella/config.example.toml
-COPY etc/config.example.toml /opt/pagella/share/config.example.toml
+COPY --from=builder /build/release/pagella /opt/pagella/bin/pagella
+COPY etc/config.example.toml /opt/pagella/config/config.example.toml
 COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/pagella /usr/local/bin/docker-entrypoint.sh \
- && chmod 0640 /etc/pagella/config.example.toml \
- && chown pagella:pagella /etc/pagella/config.example.toml \
- && chmod -R a+rX /opt/pagella/share
+RUN chmod 0755 /opt/pagella/bin/pagella /usr/local/bin/docker-entrypoint.sh \
+ && chmod 0640 /opt/pagella/config/config.example.toml \
+ && chown pagella:pagella /opt/pagella/config/config.example.toml
 
-ENV PAGELLA_CONFIG=/etc/pagella/config.toml \
-    PAGELLA_SHARE_DIR=/opt/pagella/share \
+ENV PAGELLA_CONFIG=/opt/pagella/config/config.toml \
+    PATH=/opt/pagella/bin:$PATH \
     NGINX_CONF=nginx.conf.tmpl
 
-WORKDIR /var/lib/pagella
+WORKDIR /opt/pagella
 EXPOSE 80 443 443/udp
 # 官方 nginx 镜像默认 STOPSIGNAL=SIGQUIT；本镜像入口脚本按 SIGTERM 优雅停止 nginx + pagella，必须改回 SIGTERM
 STOPSIGNAL SIGTERM

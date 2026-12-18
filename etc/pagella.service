@@ -1,8 +1,8 @@
-# Pagella systemd unit（版本 0.7.3，要点见设计方案 v11 第 23.2 节）
+# Pagella systemd unit（版本 0.7.4，要点见设计方案 v11 第 23.2 节）
 # 安装位置：/etc/systemd/system/pagella.service
 # 启用：sudo systemctl daemon-reload && sudo systemctl enable --now pagella
 [Unit]
-Description=Pagella 单机动态博客（版本 0.7.3）
+Description=Pagella 单机动态博客（版本 0.7.4）
 Documentation=https://github.com/izyw/pagella
 After=network-online.target
 Wants=network-online.target
@@ -11,7 +11,7 @@ Wants=network-online.target
 Type=simple
 User=pagella
 Group=pagella
-Environment=PAGELLA_CONFIG=/etc/pagella/config.toml
+Environment=PAGELLA_CONFIG=/opt/pagella/config/config.toml
 ExecStart=/opt/pagella/bin/pagella serve
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=always
@@ -35,9 +35,9 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
-# 唯一可写目录：数据目录（数据库、静态页、媒体、缓存、备份）
-ReadWritePaths=/var/lib/pagella
-ReadOnlyPaths=/opt/pagella/share /etc/pagella
+# 可写目录：usr/（上传主题与插件、内置版释放）与 var/（数据库、静态页、媒体、缓存、备份）
+ReadWritePaths=/opt/pagella/usr /opt/pagella/var
+ReadOnlyPaths=/opt/pagella/bin /opt/pagella/config
 
 [Install]
 WantedBy=multi-user.target

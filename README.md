@@ -2,18 +2,18 @@
 
 Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写文章、发文章，别人打开就是一个完整的博客站点。
 
-它只有三样东西：一个 Rust 写的程序 `pagella`，前台、后台和命令行都在这一个文件里；一个 SQLite 数据库 `blog.db`，文章、评论、用户都存在里面；一个 `share/` 目录，放着默认主题、后台资源和内置插件。主题和插件都能自己写。用 Docker 部署时只有一个镜像 `izyw/pagella`：里面同时带着博客程序和 Nginx 反代（HTTPS、Brotli 压缩、静态页直出），一条命令就能起完整站点。
+所有东西都在一个安装目录 `/opt/pagella` 里：`bin/pagella` 是程序本体（一个 Rust 写的文件，前台、后台、命令行都在里面，默认主题、后台资源和内置插件也一并嵌在二进制里，首次启动释放到 `usr/`）；`var/blog.db` 是 SQLite 数据库（文章、评论、用户、选项）；`var/` 里还放静态页、媒体和备份；`usr/` 里是主题与插件（内置版和用户上传的都在同一处）；`config/config.toml` 是配置。主题和插件都能自己写。用 Docker 部署时只有一个镜像 `izyw/pagella`：里面同时带着博客程序和 Nginx 反代（HTTPS、Brotli 压缩、静态页直出），一条命令就能起完整站点。
 
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.7.3`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.7.3`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.7.4`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.7.4`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
 
-它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签，还能给每篇内容加自定义字段（名称到值的键值对，主题模板里用 `post.fields` 读取），每次修改自动留一份修订版本，可以回滚到任意一版（每篇最多保留 50 条）；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证，账号分管理员、编辑、作者、访客四种角色；也能用应用令牌走 JSON 接口发文章，或从 WordPress、Typecho、Markdown 导入已有内容。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 3 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
+它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签，还能给每篇内容加自定义字段（名称到值的键值对，主题模板里用 `post.fields` 读取），每次修改自动留一份修订版本，可以回滚到任意一版（每篇最多保留 50 条）；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证，账号分管理员、编辑、作者、访客四种角色；也能用应用令牌走 JSON 接口发文章，或从 WordPress、Typecho、Markdown 导入已有内容。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 4 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
 
 ## 为什么性能强
 
@@ -72,11 +72,11 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 ```bash
 docker run -d --name pagella --restart unless-stopped \
   -p 8080:80 \
-  -v pagella_data:/var/lib/pagella -v pagella_config:/etc/pagella \
+  -v pagella_config:/opt/pagella/config -v pagella_usr:/opt/pagella/usr -v pagella_data:/opt/pagella/var \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.7.3
+  izyw/pagella:0.7.4
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -84,8 +84,8 @@ docker run -d --name pagella --restart unless-stopped \
 **手动用 Compose 部署**（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.3/pagella-0.7.3-linux-x86_64.tar.gz
-tar xzf pagella-0.7.3-linux-x86_64.tar.gz && cd pagella-0.7.3-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.4/pagella-0.7.4-linux-x86_64.tar.gz
+tar xzf pagella-0.7.4-linux-x86_64.tar.gz && cd pagella-0.7.4-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -96,7 +96,7 @@ sed -i 's|^NGINX_CONF=.*|NGINX_CONF=nginx-https.conf.tmpl|' .env
 docker compose up -d app
 ```
 
-`.env` 里还能填这些：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`。初始化只做一次：第一次启动、而且 `/etc/pagella/config.toml` 还不存在的时候。
+`.env` 里还能填这些：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`。初始化只做一次：第一次启动、而且 `/opt/pagella/config/config.toml` 还不存在的时候。
 
 **不用 Docker，直接装在裸机上**（Nginx 自己准备），在解压出来的包根目录执行：
 
@@ -110,18 +110,19 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 
 装完先看一眼 `/etc/nginx/conf.d/pagella.conf`，确认没问题再 `nginx -t && systemctl reload nginx`。
 
-**卸载**：`sudo bash uninstall.sh`（默认保留 `/var/lib/pagella` 和 `/etc/pagella`，加 `--purge` 一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
+**卸载**：`sudo bash uninstall.sh`（默认只删程序 `/opt/pagella/bin`，保留 `/opt/pagella` 下的 `config/`、`usr/`、`var/`；加 `--purge` 连同整个安装根一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
 
 ### 配置与路径
 
 | 位置 | 内容 |
 | --- | --- |
-| `/etc/pagella/config.toml` | 主配置（`--config` 或 `PAGELLA_CONFIG` 可以改路径） |
-| `/var/lib/pagella/blog.db` | SQLite：正文、评论、用户、选项、全文索引 |
-| `/var/lib/pagella/static/` | 静态页：目录式是 `<路径>/index.html`，文件式是 `<路径>/<名称>.html`，各带一份 `.br` |
-| `/var/lib/pagella/media/` | 上传的图片和缩略图 |
-| `/var/lib/pagella/backup/` | `pagella backup` 的输出 |
-| `/opt/pagella/share/` | 主题、后台资源、内置插件（`PAGELLA_SHARE_DIR` 可以覆盖） |
+| `/opt/pagella/bin/pagella` | 程序本体（内置主题/插件/后台资源已嵌入） |
+| `/opt/pagella/config/config.toml` | 主配置（`--config` 或 `PAGELLA_CONFIG` 可以改路径） |
+| `/opt/pagella/usr/themes/`、`/opt/pagella/usr/plugins/` | 主题与插件：内置版首次启动释放到这里，用户上传与修改也在同一目录（升级保留改过的文件） |
+| `/opt/pagella/var/blog.db` | SQLite：正文、评论、用户、选项、全文索引 |
+| `/opt/pagella/var/static/` | 静态页：目录式是 `<路径>/index.html`，文件式是 `<路径>/<名称>.html`，各带一份 `.br` |
+| `/opt/pagella/var/media/` | 上传的图片和缩略图 |
+| `/opt/pagella/var/backups/` | `pagella backup` 的输出（主题文件修改前的备份在其下 `theme/`） |
 
 不想动配置文件的话，大部分配置项都能用 `PAGELLA__<SECTION>__<KEY>` 这样的环境变量覆盖（比如 `PAGELLA__SERVER__TRUST_PROXY=true`）。三者优先级从高到低是：环境变量、配置文件、默认值。Pagella 默认只监听 `127.0.0.1:8787`，本来就是留给反向代理转发用的。
 
@@ -155,15 +156,15 @@ sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这�
 
 ### 备份、重建与升级
 
-`pagella backup` 用 `VACUUM INTO` 给 `blog.db` 做一份一致的副本，写到 `/var/lib/pagella/backup/`（一键脚本已经把它加进每日定时任务）。`pagella cache rebuild` 会清空进程内缓存，再把所有静态页重新生成一遍；`cache flush` 只清缓存。改了 `share/` 里的模板或静态资源，执行一次 rebuild 就生效。
+`pagella backup` 用 `VACUUM INTO` 给 `blog.db` 做一份一致的副本，写到 `/opt/pagella/var/backups/`（一键脚本已经把它加进每日定时任务）。`pagella cache rebuild` 会清空进程内缓存，再把所有静态页重新生成一遍；`cache flush` 只清缓存。改了 `usr/` 里的模板或静态资源，执行一次 rebuild 就生效。
 
 升级：Docker 部署把镜像标签换成新版本，再执行 `docker compose pull app && docker compose up -d app`；裸机部署替换二进制后执行 `pagella migrate`（可以重复跑，迁移前会自动备份成 `blog.db.bak`）。回滚步骤和旧卷名的迁移方法见 [UPGRADE.md](UPGRADE.md)，每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 主题与插件
 
-主题就是 `share/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
+主题就是 `usr/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
 
-插件放在 `share/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
+插件放在 `usr/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
 
 写主题、写插件，或者想从 WordPress / Typecho 搬过来，可以看 [docs/theme-dev.md](docs/theme-dev.md) 和 [docs/plugin-dev.md](docs/plugin-dev.md)，里面有对照说明；最小的例子在 `examples/theme-mini` 和 `examples/plugin-demo`（常驻进程 + 回调示例）。评论广告过滤（对标 Akismet / SmartSpam）已内置为 `comment-guard`，启用即用；`examples/plugin-comment-guard` 是它的 Python 常驻写法参考。
 

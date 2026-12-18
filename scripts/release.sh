@@ -125,7 +125,7 @@ fi
 (cd dist && sha256sum -c SHA256SUMS 2>/dev/null | grep "pagella-$NEW-linux-x86_64.tar.gz" || true)
 tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz" >/dev/null && echo "  tar 完整性通过"
 grep -q "bin/pagella" <(tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz") && echo "  包内含 bin/pagella"
-grep -q "share/themes/default/theme.toml" <(tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz") && echo "  包内含默认主题"
+grep -q "etc/config.example.toml" <(tar -tzf "dist/pagella-$NEW-linux-x86_64.tar.gz") && echo "  包内含示例配置"
 echo "  包校验和："
 grep "pagella-$NEW-linux-x86_64.tar.gz" dist/SHA256SUMS || true
 

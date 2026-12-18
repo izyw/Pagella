@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """Pagella 常驻进程插件示例：评论广告过滤（仅用 Python 3 标准库）。
 
-说明：同款功能已内置为原生插件 comment-guard（share/plugins/comment-guard，默认不启用，
+说明：同款功能已内置为原生插件 comment-guard（usr/plugins/comment-guard，默认不启用，
 零子进程开销）。本目录保留为「用 Python 写同类插件」的参考实现：清单写 stream = true，
 宿主复用常驻工作进程，统计通过回调宿主 kv_incr 原子自增，并发下不丢计数。
 安装本示例请先把 id 改成不与内置冲突的名字（默认 id = "comment-guard-demo"）。

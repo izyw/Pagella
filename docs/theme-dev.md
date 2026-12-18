@@ -1,10 +1,10 @@
 # 主题开发与 WordPress / Typecho 主题移植指南
 
-适用版本：Pagella 0.1.4（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
+适用版本：Pagella 0.7.4（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
 
 ## 1. 目录结构与 `theme.toml`
 
-主题放在 `share/themes/<slug>/`（内置）或数据目录 `themes/<slug>/`（用户上传），最小结构：
+主题放在安装根的 `usr/themes/<slug>/`（内置主题 `default` 与用户上传主题同处此目录；内置版由二进制在首次启动时释放，改过的文件升级时保留），最小结构：
 
 ```
 my-theme/
@@ -56,7 +56,7 @@ description = "说明（可选）"
 | `excerpt` | `{{ text|excerpt(120) }}` | 截取摘要长度 |
 | `strip_html` | `{{ html|strip_html }}` | 去标签得纯文本 |
 | `markdown` | `{{ text|markdown }}` | Markdown 渲染为 HTML（`\|safe` 输出） |
-| `asset` | `{{ 'app.css'|asset }}` | 站点 `share/assets` 资源 URL |
+| `asset` | `{{ 'app.css'|asset }}` | 站点 `/assets/themes/<当前主题>/` 资源 URL |
 | `theme_asset` | `{{ 'css/x.css'|theme_asset }}` | 当前主题 `assets/` 资源 URL（自动带版本参数防缓存） |
 | `url` | `{{ '/tag/rust/'|url }}` | 拼站点 URL |
 | `json` | `{{ data|json }}` | 序列化为 JSON |
@@ -151,5 +151,5 @@ description = "说明（可选）"
 ## 6. 参考
 
 - 完整示例主题：`examples/theme-mini/`（演示别名、条件标签、`widgets`、`theme_version` 注入点）。
-- 内置主题：`share/themes/default/`（纸墨，展示样式与脚本接入方式）。
+- 内置主题：`usr/themes/default/`（纸墨，展示样式与脚本接入方式）。
 - 插件注入点与钩子见 `docs/plugin-dev.md`。

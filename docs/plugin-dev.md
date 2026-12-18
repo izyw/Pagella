@@ -1,12 +1,12 @@
 # 插件开发与 WordPress / Typecho 插件移植指南
 
-适用版本：Pagella 0.7.3（插件 API `api = 1`）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
+适用版本：Pagella 0.7.4（插件 API `api = 1`，48 个钩子：20 个 filter、25 个 action、`admin.page` 与 2 个生命周期）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
 
 ## 1. 执行后端
 
 | 后端 | 适用对象 | 入口 | 单次超时 |
 | --- | --- | --- | --- |
-| 原生内置 `native` | `share/plugins/` 下的内置插件（read-count / comment-notify / code-copy / comment-guard） | Rust 代码，`entry = ""` | 50ms |
+| 原生内置 `native` | `usr/plugins/` 下的内置插件（read-count / comment-notify / code-copy / comment-guard） | Rust 代码，`entry = ""` | 50ms |
 | 外部进程 `process`（单次） | 第三方上传的插件，任意语言；清单不写 `stream` 或 `stream = false` | `entry` 指向 `.py` / `.js` / `.php` / `.sh` / 可执行文件 | 默认 2000ms，清单 `timeout_ms` 可在 100–5000 之间调整 |
 | 外部进程 `process`（常驻） | 同上，清单写 `stream = true` | 同上 | 同上 |
 | WASM 组件 `wasm` | 预留（当前版本未接入 wasmtime） | `runtime = "wasm"` 或 `entry = "*.wasm"` | 插件会被列出但 `runnable = false`，原因写明「WASM」 |
@@ -83,7 +83,7 @@ description = "演示 settings 如何传给插件"
   "hook": "filter.content",
   "input": { "post_id": 1, "html": "<p><a href=\"https://a.example\">x</a></p>" },
   "settings": { "note": "示例插件已启用" },
-  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.7.3", "theme": "default", "timezone": "Asia/Shanghai" },
+  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.7.4", "theme": "default", "timezone": "Asia/Shanghai" },
   "kv": { "views:1": "7" },
   "stream": true
 }
@@ -167,6 +167,20 @@ description = "演示 settings 如何传给插件"
 | `filter.head` | `{"page_type": "home\|post\|page\|category\|tag\|archive\|search\|404", "url": "/…"}` | `{"html": "…"}`（注入 `<head>`） |
 | `filter.footer` | `{}` | `{"html": "…"}`（注入页脚） |
 | `filter.feed` | `{"xml": "…"}` | `{"xml": "…"}` |
+| `filter.post_input` | `{id, type, title, text, slug, status, allow_comment, category_ids, tag_ids, fields}` | 同构对象，只采纳出现的键（`id`/`type` 不可改；`status` 仅接受合法值；`fields` 整体替换；`category_ids`/`tag_ids` 追加已有分类/标签） |
+| `filter.page` | `{page_type, url, status, html}` | `{"html": "…"}`（≤2MB；仅 `text/html` 公开页；结果随页面入缓存与静态页） |
+| `filter.route` | `{method, path, query}` | `{"action":"continue"}` / `{"action":"rewrite","path":"/…"}` / `{"action":"respond","status":200,"content-type":"…","body":"…","headers":{…}}`（裁决型 fail-open；`respond` 不进缓存，默认 `Cache-Control: no-store`，头仅允许 `Location`/`Cache-Control`/`Vary`，content-type 白名单 `text/html`、`text/plain`、`application/json`、`application/xml`、`text/xml`） |
+| `filter.query_args` | `{kind, page, per_page, sort, include_ids, exclude_ids, category_id, tag_id, year, month, q}` | 同构对象，只采纳出现的键：`page≥1`、`per_page` 1–50、`sort` 仅 `newest\|oldest\|views`、两个 id 列表各 ≤200；`q` 不可改 |
+| `filter.comment_list` | `{post_id, comments:[{id,parent,depth,author,url,created_at,text}]}` | `{"comments":[…同构…]}`（id 须在原列表内且不重复，`parent` 为 0 或列表内 id，≤500 条；可重排/删减/改写 author 与 text） |
+| `filter.comment_meta` | `{post_id, parent_id, author, mail, url, ip_prefix, user_agent}` | `{"author":"…","mail":"…","url":"…"}`（可只回部分键；之后仍走格式校验） |
+| `filter.login` | `{user_id, name, role, ip_prefix, twofa_enabled, stage:"password"\|"twofa"}` | `{"action":"allow"}`（默认）/ `{"action":"deny","reason":"…"}`（≤100 字，显示在登录页；裁决型 fail-open） |
+| `filter.admin_head` | `{path, user_id, role}` | `{"html":"…"}`（≤128KB，原样注入后台 `</head>` 前，不过 ammonia；需 `admin_page` 权限） |
+| `filter.admin_footer` | `{path, user_id, role}` | `{"html":"…"}`（≤128KB，原样注入后台 `</body>` 前；需 `admin_page` 权限） |
+| `filter.admin_menu` | `{user_id, role}` | `{"items":[{"label":"…","href":"/admin/ext/<plugin_id>/…","order":50}]}`（≤10 项，label ≤20 字，href 须指向 `/admin/ext/<插件 id>/…`；需 `admin_page` 权限） |
+| `filter.admin_post_form` | `{kind, content_id, status, fields:[{name,value}]}` | `{"html":"…"}`（≤32KB，过 ammonia 清洗，以折叠面板插在编辑页「自定义字段」之后；需 `admin_page` 权限） |
+| `filter.feed_item` | `{feed:"rss"\|"atom", kind, item:{title,url,published,updated,author,summary}}` | `{"item":{…同构…}}`（只采纳出现的键；title ≤500、summary ≤20000 字；url 须为 `/…` 或 `http(s)://…`） |
+
+**0.7.4 新增过滤钩子要点**：`filter.post_input` 是写路径入口（后台保存、`/api/v1/posts` 新建与更新、修订回滚、导入器落库前都经过它），之后仍走全部校验，校验失败按原错误返回。`filter.page` 在整页 HTML 渲染完、写缓存与静态页之前调用一次（含 404 与搜索页）。`filter.route` 只在公开 GET/HEAD 上触发（`/admin`、`/api`、`/assets`、`/media`、`/static`、`/healthz` 不走）；`rewrite` 后按正常路由继续，`respond` 由宿主直接返回。`filter.query_args` 在首页/分类/标签/归档/搜索查询之前触发，生效参数进页面缓存键（改参数不会串页）。`filter.login` 在密码（或 2FA）通过后、签发会话前裁决；拒绝时不写会话、记审计 `login.denied` 并回登录页显示原因；超时或非法输出按 `allow` 放行。`filter.comment_meta` 改写评论者 author/mail/url 后仍走原有格式校验；`filter.comment_list` 改写在评论列表渲染前、结果进页面缓存。
 
 `filter.comment`（反垃圾 / 反广告判定，0.7.2 起）：公开评论提交时在写库前调用，入参含评论者与正文的全部可见信息。插件返回 `allow` 不改行为、`review` 把评论置为待审（等同后台「待审」）、`reject` 直接拒绝提交（评论者收到 400 与 `reason`，最多展示 100 字符；不入库）；可选 `text` 字段可顺带改写正文（改写后会重新校验 1–5000 字符并重新统计链接数）。无插件挂载该钩子时零开销跳过；插件超时/出错/输出非法 JSON 一律按放行处理（与其它过滤钩子一致，不阻断评论）。`filter.comment_text` 与 `filter.comment` 同时存在时先跑 `filter.comment_text`。内置插件 `comment-guard` 已实现完整的广告过滤（默认不启用）；Python 常驻版参考实现见 `examples/plugin-comment-guard/`。
 
@@ -183,6 +197,21 @@ description = "演示 settings 如何传给插件"
 | `action.media.uploaded` | `{media_id, id, path, mime, width, height}` |
 | `action.theme.activated` | `{slug}` |
 | `action.cron.daily` | `{ts}`（站点时区每日 03:00 后首次满足时触发，`options.cron.last_daily` 去重；需同时声明 `cron` 权限，否则不触发） |
+| `action.cron.hourly` | `{ts}`（距上次触发满 3600 秒一次，`options.cron.last_hourly` 去重；需 `cron` 权限） |
+| `action.post.status_changed` | `{post_id, type, from, to, actor_id, actor_role}`（新建非 `publish` 时 `from="none"`；新建即发布仍只发 `action.post.published`） |
+| `action.comment.deleted` | `{comment_id, post_id, parent_id}`（删文章级联删评论不逐条发） |
+| `action.comment.status_changed` | `{comment_id, post_id, from, to}`（后台审核变更；公开提交被判 `waiting` 时 `from="none"`） |
+| `action.user.login_failed` | `{name, ip_prefix, reason:"bad_password"\|"locked"\|"denied"\|"twofa_failed"}` |
+| `action.user.logout` | `{user_id}` |
+| `action.user.created` | `{user_id, name, role, by_admin, actor_id}`（后台新建与 CLI `user add`） |
+| `action.user.updated` | `{user_id, changed:["profile"\|"email"\|"password"\|"role"\|"twofa"], actor_id}`（`changed` 为空不触发；不回传密码） |
+| `action.user.deleted` | `{user_id, name, actor_id}` |
+| `action.meta.created` | `{type:"category"\|"tag", id, name, slug, parent_id}`（后台保存、API、导入器、写文章时自动新建的分类/标签） |
+| `action.meta.updated` | `{type, id, changed:["name"\|"slug"\|"description"\|"sort_order"]}` |
+| `action.meta.deleted` | `{type, id, name}` |
+| `action.media.deleted` | `{media_id, path}` |
+| `action.theme.installed` | `{slug, version, source:"upload"}` |
+| `action.theme.deleted` | `{slug}` |
 | `admin.page` | `{method, path, query, body, user_id}` → `{"status": 200, "content-type": "text/html; charset=utf-8", "body": "<…>"}`，页面挂在 `/admin/ext/<插件 id>/<path>`（需声明 `admin_page` 权限） |
 | `lifecycle.activate` / `lifecycle.deactivate` | `{"plugin_id": "…"}`（后台启用/停用时触发） |
 
@@ -190,14 +219,14 @@ description = "演示 settings 如何传给插件"
 
 - `kv`：KV 读写。单次模式用响应里的 `kv_set` / `kv_incr` / `kv_delete`；常驻模式另可回调 `kv_get` / `kv_set` / `kv_incr` / `kv_delete` / `kv_list`。
 - `http`：宿主内置最小 HTTP/1.1 客户端（常驻模式回调 `http_get` / `http_post`）。**仅支持明文 `http://`**，单次请求超时 5 秒、响应体上限 1MB、不跟随重定向（3xx 按错误返回并提示 `Location`）。当前构建未链接 TLS 库，`https://` 会返回明确错误——需要 HTTPS 请在插件进程内用脚本语言自带库请求（进程插件无沙箱）。
-- `assets`：静态资源。内置插件放 `share/plugins/<id>/assets/`，用户插件放 `<data_dir>/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
-- `admin_page`：`admin.page` 钩子与 `/admin/ext/<id>/…` 扩展页；未声明则不触发。
-- `cron`：`action.cron.daily` 每日定时钩子；未声明则不触发（与 `admin_page` 同一规则）。
+- `assets`：静态资源。内置与用户插件同在 `usr/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
+- `admin_page`：`admin.page` 钩子、`/admin/ext/<id>/…` 扩展页，以及后台界面钩子 `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form`；未声明则不触发。
+- `cron`：`action.cron.daily`（每日）与 `action.cron.hourly`（每小时）定时钩子；未声明则不触发（与 `admin_page` 同一规则）。
 - `mail`：常驻模式回调 `mail_send`。当前版本宿主**没有内置 SMTP 发信实现**：`mail_send` 写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志，用于排队/自检；真实发信请在插件进程内自行连接 SMTP（进程插件无沙箱）。
 
 ## 5. 内置插件
 
-内置插件位于 `share/plugins/<id>/plugin.toml`，随程序与 Docker 镜像分发；在后台「插件」页与用户插件同列展示（标「内置」「原生内置」），默认均不启用，可启用/停用/改设置，不可删除，CLI 与后台均拒绝重复安装同 id。
+内置插件位于 `usr/plugins/<id>/plugin.toml`（随二进制分发，首次启动释放到安装根 `usr/plugins/`）；在后台「插件」页与用户插件同列展示（标「内置」「原生内置」），默认均不启用，可启用/停用/改设置，不可删除，CLI 与后台均拒绝重复安装同 id。
 
 | id | 钩子 | 权限 | 作用 |
 | --- | --- | --- | --- |
@@ -289,5 +318,24 @@ echo json_encode($out, JSON_UNESCAPED_UNICODE), "\n";
 | 定时任务 `wp_cron` | 声明 `action.cron.daily` + `cron` 权限（每日 03:00 后一次） |
 | 邮件 `wp_mail` | 常驻模式回调 `mail_send`（当前仅写 outbox 与日志）；真实发信在插件进程内自带库完成 |
 | `wp_remote_get()` / `wp_remote_post()` | 常驻模式回调 `http_get` / `http_post`（仅 `http://`，5 秒超时，1MB 上限）；HTTPS 在进程内自带库完成 |
+| `wp_insert_post_data` / Typecho `write` | `hooks = ["filter.post_input"]`（入库前整条草稿改写） |
+| `template_redirect`（输出阶段） | `hooks = ["filter.page"]`（整页 HTML 渲染后、进缓存前） |
+| `parse_request` / Typecho `index.php begin` | `hooks = ["filter.route"]`（改写路径或直接响应，可做短链/自定义路由） |
+| `pre_get_posts` | `hooks = ["filter.query_args"]`（列表/搜索查询参数改写） |
+| `transition_post_status` | `action.post.status_changed` |
+| `pre_comment_author_*` / Typecho 评论者字段 | `hooks = ["filter.comment_meta"]` |
+| `comments_array` / Typecho `listComments` | `hooks = ["filter.comment_list"]` |
+| `deleted_comment` | `action.comment.deleted` |
+| `wp_set_comment_status` | `action.comment.status_changed` |
+| `authenticate` 后段 / Typecho `Widget_User::login` | `hooks = ["filter.login"]`（放行/拒绝登录） |
+| `wp_login_failed` / `wp_logout` | `action.user.login_failed` / `action.user.logout` |
+| `user_register` / `profile_update` / `deleted_user` | `action.user.created` / `action.user.updated` / `action.user.deleted` |
+| `created_term` / `edited_term` / `delete_term` | `action.meta.created` / `action.meta.updated` / `action.meta.deleted` |
+| `delete_attachment` | `action.media.deleted` |
+| `admin_head` / `admin_footer` / `admin_menu` | `hooks = ["filter.admin_head"]` / `filter.admin_footer` / `filter.admin_menu`（需 `admin_page` 权限） |
+| `add_meta_box`（展示位） | `hooks = ["filter.admin_post_form"]`（需 `admin_page` 权限） |
+| `wp_schedule_event('hourly')` | `action.cron.hourly` + `cron` 权限 |
+| `upgrader_process_complete`（主题）/ `delete_theme` | `action.theme.installed` / `action.theme.deleted` |
+| `rss2_item` / `the_content_feed` | `hooks = ["filter.feed_item"]` |
 
 移植建议：WP/Typecho 插件里的 PHP 代码不必逐行翻译，把「钩子点 + 输入输出」抽出来即可——每个钩子就是一个 `hook → 请求 → 响应` 函数，用 Python/Node/PHP 十几行即可接上。完整协议见 `crates/plugin/src/process.rs` 顶部注释。

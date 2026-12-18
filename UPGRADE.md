@@ -26,9 +26,75 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 1. 备份：`pagella backup`（容器内同）。
 2. 替换二进制 / 拉取新镜像：
    - 容器：把 `docker-compose.yml` 里的镜像标签改为新版本（或 `.env` 的 `PAGELLA_IMAGE`），`docker compose pull app && docker compose up -d app`（单容器内含 Pagella + Nginx）。
-   - 裸机：解包新包，`sudo bash install.sh`（会原子替换 `/opt/pagella/share` 与二进制，保留 `/etc/pagella` 与 `/var/lib/pagella`），`sudo systemctl restart pagella`。
+   - 裸机：解包新包，`sudo bash install.sh`（替换 `/opt/pagella/bin/pagella`；保留 `/opt/pagella` 下的 `config/`、`usr/`、`var/`），`sudo systemctl restart pagella`。
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
+
+## 0.7.3 → 0.7.4：目录结构大改 + 27 个新插件钩子（无数据库迁移）
+
+数据库结构仍为 schema 5、插件接口仍为 1，但**安装布局从多处改为单一安装根 `/opt/pagella`**，升级时要把旧位置的文件挪进来：
+
+```
+/opt/pagella/
+├─ bin/pagella             程序本体
+├─ config/config.toml      主配置（原 /etc/pagella/config.toml）
+├─ usr/themes/             主题（原 /opt/pagella/share/themes + 数据目录/themes）
+├─ usr/plugins/            插件（原 /opt/pagella/share/plugins + 数据目录/plugins）
+└─ var/                    数据目录
+   ├─ blog.db              原 /var/lib/pagella/blog.db
+   ├─ static/  media/  cache/  backups/（原 backup/ 改为 backups/）
+```
+
+### 裸机升级
+
+```bash
+sudo systemctl stop pagella
+sudo mkdir -p /opt/pagella/{config,usr,var}
+# 数据目录整体搬迁（保留权限与属主）
+sudo cp -a /var/lib/pagella/. /opt/pagella/var/
+sudo chown -R pagella:pagella /opt/pagella/var
+# 0.7.3 里用户上传的主题/插件在数据目录的 themes/、plugins/，挪到 usr/ 下
+[ -d /opt/pagella/var/themes ]  && sudo mv /opt/pagella/var/themes/*  /opt/pagella/usr/themes/  2>/dev/null || true
+[ -d /opt/pagella/var/plugins ] && sudo mv /opt/pagella/var/plugins/* /opt/pagella/usr/plugins/ 2>/dev/null || true
+sudo rm -rf /opt/pagella/var/themes /opt/pagella/var/plugins
+# 配置
+sudo cp -a /etc/pagella/config.toml /opt/pagella/config/config.toml
+sudo chown -R pagella:pagella /opt/pagella/config /opt/pagella/usr
+# 旧的内置资源目录与数据/配置旧位置（确认新位置内容无误后再删旧目录）
+sudo rm -rf /opt/pagella/share /var/lib/pagella /etc/pagella
+# 装新二进制与 unit（新 unit 的 PAGELLA_CONFIG / ReadWritePaths 指向新路径）
+sudo bash install.sh && sudo systemctl start pagella
+# 如果旧 config.toml 里显式写过 database.path / cache.static_dir / media.dir，改成新路径：
+#   /opt/pagella/var/blog.db  /opt/pagella/var/static  /opt/pagella/var/media
+```
+
+### Docker / Compose 升级
+
+镜像内不变的是路径规则，变的是卷挂载点：`/opt/pagella/config`、`/opt/pagella/usr`、`/opt/pagella/var`（旧的是 `/etc/pagella`、`/var/lib/pagella`）。先把旧卷内容拷进新卷，再换新 compose：
+
+```bash
+cd /opt/pagella-docker        # 你的安装目录（compose 项目）
+docker compose down || true
+docker volume create pagella_config_new ; docker volume create pagella_usr_new ; docker volume create pagella_data_new
+# 旧卷名以实际为准（通常是 <项目名>_pagella_config / _pagella_data）
+docker run --rm -v <项目>_pagella_config:/old -v pagella_config_new:/new alpine sh -c 'cp -a /old/. /new/'
+docker run --rm -v <项目>_pagella_data:/old   -v pagella_data_new:/new   alpine sh -c 'cp -a /old/. /new/'
+# 旧数据卷里用户主题/插件在 themes/、plugins/，挪进 usr 卷
+docker run --rm -v pagella_data_new:/var -v pagella_usr_new:/usr/t sh -c '
+  [ -d /var/themes ] && cp -a /var/themes/. /usr/t/themes/ ; [ -d /var/plugins ] && cp -a /var/plugins/. /usr/t/plugins/ ;
+  rm -rf /var/themes /var/plugins ; mkdir -p /usr/t/themes /usr/t/plugins'
+# 用新版 docker-compose.yml（卷挂到 /opt/pagella/{config,usr,var}）并把旧 .env 的 PAGELLA_IMAGE 改到 0.7.4
+docker compose up -d app
+```
+
+旧的 `PAGELLA_SHARE_DIR` 环境变量、`/opt/pagella/share/` 下的自定义改动（Nginx alias 指向的插件/主题静态文件）不再使用：内置主题与插件已在二进制里，Nginx 模板改为 `/assets/` 回源应用、插件与主题资源指向 `/opt/pagella/usr/`——升级后请用新发布包里的 `deploy/nginx*.tmpl` 与 `etc/nginx.conf.example`。
+
+### 插件作者注意
+
+- 新增 27 个钩子（共 48 个，全部向后兼容）；完整入参/返回见 `docs/plugin-dev.md` §4。
+- `action.post.pinned` **未实现**：内容表没有置顶字段，置顶是主题/插件自定义能力，不提供该钩子。
+- `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form` 需声明 `admin_page` 权限；`action.cron.hourly` 需声明 `cron` 权限。
+- `filter.route`、`filter.login` 是裁决型：超时/非法输出按放行（fail-open），不会让站点 500。
 
 ## 0.7.2 → 0.7.3：无迁移（插件系统补齐短板 + 内置 comment-guard）
 

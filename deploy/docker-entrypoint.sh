@@ -6,15 +6,14 @@
 #   0) 非 serve 子命令（如 docker compose run --rm app pagella backup）降权后直接透传；
 #   1) 按 NGINX_CONF 选模板（nginx.conf.tmpl / nginx-https.conf.tmpl），envsubst 只替换 ${DOMAIN}，
 #      渲染到 /etc/nginx/conf.d/default.conf；nginx -t 预检，失败即退出并打印原因；
-#   2) /etc/pagella/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install（pagella 用户执行），否则提示并 exit 1；
+#   2) /opt/pagella/config/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install（pagella 用户执行），否则提示并 exit 1；
 #   3) pagella migrate（幂等；schema 低于代码则升级，高于代码 exit 1 并打印降级提示）；
 #   4) 后台启动 pagella serve（uid 1000），等健康检查通过后启动 nginx（root master，daemon off）；
 #   5) 任一进程退出即整体退出；SIGTERM/SIGINT 优雅停止两者（nginx QUIT → pagella TERM）。
 set -eu
 
 BIN="${PAGELLA_BIN:-pagella}"
-CONFIG_PATH="${PAGELLA_CONFIG:-/etc/pagella/config.toml}"
-SHARE_DIR="${PAGELLA_SHARE_DIR:-/opt/pagella/share}"
+CONFIG_PATH="${PAGELLA_CONFIG:-/opt/pagella/config/config.toml}"
 NGINX_CONF="${NGINX_CONF:-nginx.conf.tmpl}"
 NGINX_TMPL_DIR="${NGINX_TMPL_DIR:-/etc/nginx/templates}"
 DOMAIN="${DOMAIN:-localhost}"
@@ -22,7 +21,6 @@ PAGELLA_UID="${PAGELLA_UID:-1000}"
 PAGELLA_GID="${PAGELLA_GID:-1000}"
 
 export PAGELLA_CONFIG="$CONFIG_PATH"
-export PAGELLA_SHARE_DIR="$SHARE_DIR"
 export DOMAIN
 
 # 以 pagella 用户跑一条命令（已是非 root 时直接执行，便于本地调试）

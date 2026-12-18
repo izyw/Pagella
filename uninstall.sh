@@ -1,22 +1,24 @@
 #!/usr/bin/env bash
-# Pagella 裸机卸载脚本（版本 0.7.3）
+# Pagella 裸机卸载脚本（版本 0.7.4）
 #
 # 用法：sudo bash uninstall.sh [--purge] [--yes]
-#   --purge  同时删除数据目录 /var/lib/pagella 与配置目录 /etc/pagella（不可恢复！默认保留）
-#   --yes    非交互模式（不询问确认；--purge 时请务必确认已自行备份数据库）
+#   --purge  同时删除整个安装根 /opt/pagella（含 config、usr、var 里的数据库/媒体/备份与 usr 里的主题插件，不可恢复！默认保留）
+#   --yes    非交互模式（不询问确认；--purge 时请务必确认已自行备份）
 #
 # 默认行为（安全）：
 #   - 停止并禁用 systemd 服务、删除 unit 文件并 daemon-reload
-#   - 删除 /opt/pagella（二进制与 share）
+#   - 删除 /opt/pagella/bin（程序本体）
 #   - 删除 /etc/nginx/conf.d/pagella.conf（若存在）
-#   - **保留** /var/lib/pagella（数据库、媒体、静态页、备份）与 /etc/pagella（配置）
-#   - 不删除 pagella 系统用户（避免影响保留数据目录的属主）
+#   - **保留** /opt/pagella/var（数据库、媒体、静态页、缓存、备份）、/opt/pagella/usr（主题与插件）
+#     与 /opt/pagella/config（配置）
+#   - 不删除 pagella 系统用户（避免影响保留文件的属主）
 
 set -euo pipefail
 
 PREFIX="/opt/pagella"
-DATA_DIR="/var/lib/pagella"
-CONF_DIR="/etc/pagella"
+DATA_DIR="${PREFIX}/var"
+USR_DIR="${PREFIX}/usr"
+CONF_DIR="${PREFIX}/config"
 UNIT_PATH="/etc/systemd/system/pagella.service"
 NGINX_CONF="/etc/nginx/conf.d/pagella.conf"
 SERVICE_USER="pagella"
@@ -28,7 +30,7 @@ for arg in "$@"; do
         --purge) PURGE=1 ;;
         --yes|-y) ASSUME_YES=1 ;;
         -h|--help)
-            sed -n '2,13p' "$0"
+            sed -n '2,14p' "$0"
             exit 0
             ;;
         *)
@@ -48,8 +50,8 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ "$PURGE" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ]; then
-    printf '⚠ --purge 将删除 %s 与 %s（数据库、媒体、备份、配置全部不可恢复）。\n' "$DATA_DIR" "$CONF_DIR"
-    printf '先自行备份（例如：sudo /opt/pagella/bin/pagella backup 或 cp -a %s/db/ /your/backup），再输入 yes 继续：' "$DATA_DIR"
+    printf '⚠ --purge 将删除整个 %s（程序、config、usr 主题与插件、var 数据库/媒体/备份/静态页，全部不可恢复）。\n' "$PREFIX"
+    printf '先自行备份（例如：sudo /opt/pagella/bin/pagella backup 或 cp -a /opt/pagella/var /your/backup），再输入 yes 继续：'
     read -r ans || true
     if [ "$ans" != "yes" ]; then
         err "已取消"
@@ -71,10 +73,18 @@ else
     warn "系统没有 systemctl，跳过服务停止"
 fi
 
-# 2) 删除程序目录
-if [ -d "$PREFIX" ]; then
-    rm -rf "$PREFIX"
-    log "已删除 ${PREFIX}"
+# 2) 程序本体 / 整个安装根
+if [ "$PURGE" -eq 1 ]; then
+    if [ -d "$PREFIX" ]; then
+        rm -rf "$PREFIX"
+        log "已按 --purge 删除整个安装根 ${PREFIX}（含 config / usr / var / bin）"
+    fi
+else
+    if [ -d "${PREFIX}/bin" ]; then
+        rm -rf "${PREFIX}/bin"
+        log "已删除程序目录 ${PREFIX}/bin"
+    fi
+    rmdir "$PREFIX" 2>/dev/null || true
 fi
 if [ -L /usr/local/bin/pagella ]; then
     rm -f /usr/local/bin/pagella
@@ -87,10 +97,8 @@ if [ -f "$NGINX_CONF" ]; then
     log "已删除 ${NGINX_CONF}（请自行执行 nginx -t && systemctl reload nginx）"
 fi
 
-# 4) 数据与配置
+# 4) 数据与配置提示
 if [ "$PURGE" -eq 1 ]; then
-    rm -rf "$DATA_DIR" "$CONF_DIR"
-    log "已按 --purge 删除 ${DATA_DIR} 与 ${CONF_DIR}"
     if id -u "$SERVICE_USER" >/dev/null 2>&1; then
         userdel "$SERVICE_USER" >/dev/null 2>&1 || warn "删除用户 ${SERVICE_USER} 失败（可能有进程仍在运行）"
     fi
@@ -98,7 +106,7 @@ if [ "$PURGE" -eq 1 ]; then
         groupdel "$SERVICE_USER" >/dev/null 2>&1 || true
     fi
 else
-    log "已保留数据目录 ${DATA_DIR} 与配置目录 ${CONF_DIR}（如需彻底删除请重跑并加 --purge）"
+    log "已保留数据目录 ${DATA_DIR}、主题插件目录 ${USR_DIR} 与配置目录 ${CONF_DIR}（如需彻底删除请重跑并加 --purge）"
 fi
 
 log "卸载完成"

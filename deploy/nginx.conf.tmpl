@@ -13,7 +13,7 @@ server {
     listen 80 default_server backlog=4096 fastopen=256;
     server_name ${DOMAIN};
 
-    root /var/lib/pagella;
+    root /opt/pagella/var;
     server_tokens off;
     client_max_body_size 12m;
 
@@ -70,48 +70,54 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # ---- 后台资源：/assets/admin/<x> → share/admin-assets/<x>（应用内同一映射）----
-    # 兼容规格 e2e 断言里的 /assets/admin.css（直接指向 admin-assets/admin.css）
+    # ---- 后台资源（admin.css / admin.js 内嵌于应用二进制）：回源由应用直出 ----
     location = /assets/admin.css {
-        alias /opt/pagella/share/admin-assets/admin.css;
-        add_header Cache-Control "public, max-age=31536000, immutable" always;
-        add_header X-Content-Type-Options "nosniff" always;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     location = /assets/admin.js {
-        alias /opt/pagella/share/admin-assets/admin.js;
-        add_header Cache-Control "public, max-age=31536000, immutable" always;
-        add_header X-Content-Type-Options "nosniff" always;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
     location ^~ /assets/admin/ {
-        alias /opt/pagella/share/admin-assets/;
-        add_header Cache-Control "public, max-age=31536000, immutable" always;
-        add_header X-Content-Type-Options "nosniff" always;
+        proxy_pass http://pagella;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # ---- 插件资源：/assets/plugins/<id>/<x> → share/plugins/<id>/assets/<x> ----
+    # ---- 插件资源：/assets/plugins/<id>/<x> → /opt/pagella/usr/plugins/<id>/assets/<x> ----
     location ~ "^/assets/plugins/([a-z0-9-]{1,64})/(.+)$" {
-        alias /opt/pagella/share/plugins/$1/assets/$2;
+        alias /opt/pagella/usr/plugins/$1/assets/$2;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
 
-    # ---- 主题与其余静态资源：/assets/<x> → /opt/pagella/share/<x> ----
-    location /assets/ {
-        alias /opt/pagella/share/;
+    # ---- 主题资源：/assets/themes/<slug>/<x> → /opt/pagella/usr/themes/<slug>/<x> ----
+    location ~ "^/assets/themes/([a-z0-9-]{1,64})/(.+)$" {
+        alias /opt/pagella/usr/themes/$1/$2;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
 
-    # ---- 内部文件不对外：弱口令黑名单与迁移 SQL 也在 share/ 内，不能经 /assets/ 下载 ----
-    location ~ ^/assets/(weak-passwords\.txt|migrations/) {
-        return 404;
-    }
-
-    # ---- 媒体：/media/<x> → /var/lib/pagella/media/<x> ----
+    # ---- 媒体：/media/<x> → /opt/pagella/var/media/<x> ----
     location /media/ {
-        alias /var/lib/pagella/media/;
+        alias /opt/pagella/var/media/;
         add_header Cache-Control "public, max-age=2592000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
@@ -120,7 +126,7 @@ server {
     location ^~ /static/ {
         internal;
         charset utf-8;
-        root /var/lib/pagella;
+        root /opt/pagella/var;
         add_header Cache-Control "public, max-age=0, must-revalidate" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         add_header X-Content-Type-Options "nosniff" always;

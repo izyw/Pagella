@@ -2,6 +2,38 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.7.4] - 2026-12-18
+
+两件事一起发：**安装布局收敛为单一安装根 `/opt/pagella`**（默认主题与内置插件内嵌进二进制，首次启动释放到 `usr/`），以及**一次补齐 27 个 P0 插件钩子**（12 个 filter、15 个 action；全部钩子从 21 增至 48，其中 filter 20、action 25、`admin.page` 1、生命周期 2）。数据库 schema 仍为 5、插件接口仍为 1（无数据库迁移），但旧安装升级必须先搬目录，步骤见 `UPGRADE.md`。
+
+### Added — 27 个插件钩子
+
+- **写路径与呈现**：`filter.post_input`（入库前整条草稿：`title/slug/text/status/allow_comment/fields/category_ids/tag_ids` 可改写，`id`/`type` 不可改；后台保存、`/api/v1/posts` 新建与更新、修订回滚、导入器落库前都经过）、`filter.page`（整页 HTML 渲染后、进缓存与写静态页之前；≤2MB；含 404 与搜索页）、`filter.route`（公开 GET/HEAD 路由裁决：`rewrite` 路径或直接 `respond`；`respond` 不进缓存、默认 `Cache-Control: no-store`，头仅允许 `Location`/`Cache-Control`/`Vary`；裁决型 fail-open）、`filter.query_args`（首页/分类/标签/归档/年份/月份/搜索的查询参数：`page`、`per_page` 1–50、`sort` 仅 `newest|oldest|views`、`include_ids`/`exclude_ids` 各 ≤200；生效参数进页面缓存键，不串页）、`filter.feed_item`（RSS/Atom 单条目 `title/url/published/updated/author/summary` 改写）。
+- **评论**：`filter.comment_meta`（提交时改写评论者 `author`/`mail`/`url`，之后仍走原格式校验）、`filter.comment_list`（渲染前重排/删减/改写评论列表，结果进页面缓存）。
+- **登录**：`filter.login`（密码或 2FA 通过后、签发会话前裁决 `allow`/`deny`；拒绝不写会话、审计 `login.denied`、登录页显示原因 ≤100 字；裁决型 fail-open）。
+- **后台界面（需声明 `admin_page` 权限，否则不触发）**：`filter.admin_head` / `filter.admin_footer`（≤128KB，原样注入后台 `</head>` / `</body>` 前，不过 ammonia）、`filter.admin_menu`（后台侧栏菜单项 ≤10 项，`href` 必须指向 `/admin/ext/<插件 id>/…`）、`filter.admin_post_form`（文章/页面编辑页表单区折叠面板，过 ammonia，≤32KB）。
+- **动作**：`action.post.status_changed`（`from`/`to`、`actor_id`/`actor_role`）、`action.comment.deleted`、`action.comment.status_changed`、`action.user.login_failed`（`bad_password`/`locked`/`denied`/`twofa_failed`）、`action.user.logout`、`action.user.created`、`action.user.updated`（`changed` 列 `profile`/`email`/`password`/`role`/`twofa`，不回传密码）、`action.user.deleted`、`action.meta.created`、`action.meta.updated`、`action.meta.deleted`、`action.media.deleted`、`action.theme.installed`、`action.theme.deleted`、`action.cron.hourly`（需 `cron` 权限；`options.cron.last_hourly` 去重）。
+- `crates/plugin-sdk` 新增对应 `HOOK_*` 常量并加入 `HOOKS` 列表；`docs/plugin-dev.md` 钩子表、入参/返回、权限规则与 WordPress / Typecho 对照表补全。
+
+### Changed — 单一安装根 `/opt/pagella`
+
+- 目录：`bin/pagella`（程序本体）、`config/config.toml`（原 `/etc/pagella/config.toml`）、`usr/themes/` 与 `usr/plugins/`（内置与用户同在 `usr/`）、`var/{blog.db,static,media,cache,backups}`（原 `/var/lib/pagella`；备份目录由 `backup/` 统一为 `backups/`）。
+- 默认主题 `default`、4 个内置插件与后台资源 `admin.css`/`admin.js` 改由二进制内嵌（`crates/web/src/builtin.rs`），首次启动释放到 `usr/`；按 `usr/.builtin.sha256` 判断用户是否改过文件——没改过升级时覆盖为新版，改过则保留用户版本。旧布局 `<数据目录>/themes|plugins` 启动时自动迁入 `usr/`（同 id 以 `usr/` 现有版本优先）。
+- 默认路径与配置迁移：`database.path` → `/opt/pagella/var/blog.db`，`cache.static_dir` → `/opt/pagella/var/static`，`media.dir` → `/opt/pagella/var/media`；`PAGELLA_SHARE_DIR` 移除（不再有外置 share 目录）；`/assets/admin/*` 由内嵌资源直接提供。
+- 部署脚本同步：`install.sh`/`uninstall.sh`（默认只删 `bin/`，`--purge` 才删整个安装根）、`Dockerfile`（单镜像只留 `/opt/pagella`，`PATH=/opt/pagella/bin`）、`docker-compose.yml`（卷挂载点改为 `/opt/pagella/config`、`/opt/pagella/usr`、`/opt/pagella/var`，新增卷 `pagella_usr`）、`deploy/setup.sh`、`etc/pagella.service`、`etc/nginx.conf.example` 与 `deploy/nginx*.tmpl`（插件与主题资源指向 `/opt/pagella/usr/`）。
+- `scripts/pack.sh`：二进制包不再带 `share/`、不再预压缩 `.br`（内置资源随二进制释放，动态压缩仍可用）；源码包带 `usr/` 取代 `share/`。
+- 文档：`README.md`（安装、路径表、卸载说明）、`UPGRADE.md`（新增 `0.7.3 → 0.7.4` 裸机与 Docker 两套搬目录步骤）、`docs/plugin-dev.md`、`docs/theme-dev.md`、`etc/config.example.toml`、`deploy/dockerhub-pagella.md`、`docs/images/architecture.svg` 同步新路径。
+
+### Notes 与已知边界
+
+- 新增 27 个钩子的验收：`scripts/e2e.sh` 新增 73 项断言（`tests/e2e-hook-probe/` 探针插件覆盖 12 个 filter、14 个 action 的生效与计数，以及探针插件上传/启用/停用/删除全流程）；`action.cron.hourly` 与 `filter.admin_*` 的「无 `admin_page` 权限不触发」权限门未做 e2e，按实现与文档为准。
+- `action.post.pinned` **未实现**（内容表没有置顶字段，置顶是主题/插件自定义能力）；P0 草案 28 个钩子本次落地 27 个。
+- `filter.admin_head` / `filter.admin_footer` 是管理员可见面，输出原样注入不过 ammonia（需 `admin_page` 权限，等同管理员信任边界）。
+- `filter.login` 是裁决点（放行/拒绝），不是 WP `authenticate` 那样能改写认证结果。
+- 旧安装升级前必须按 `UPGRADE.md` 搬目录；直接换二进制不会自动找到旧位置。
+- 其余边界沿用 0.7.3：WASM 插件未接、宿主 `http` 仅明文 `http://`、`mail_send` 只写 outbox 无 SMTP、进程插件无沙箱。
+- WSL 下 `cargo test --workspace --offline` 全部通过；`scripts/e2e.sh` **PASS=299 FAIL=0 SKIP=0**（0.7.3 为 226 项，新增 73 项）。
+
 ## [0.7.3] - 2026-12-18
 
 补齐插件系统短板：进程插件支持常驻工作进程与宿主回调（性能与能力不再「长短脚」），KV 新增原子自增，`http` / `assets` / `cron` / `mail` 权限全部落地，命令新增 `plugin install` / `plugin remove`，并把评论广告过滤做成内置原生插件 `comment-guard`（默认不启用，零进程开销）。无 schema 迁移；插件接口仍为 1，旧插件不改清单行为完全不变。

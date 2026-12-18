@@ -71,7 +71,6 @@ hdr() { grep -i "^$1:" "$TMP/head" | head -1 | tr -d '\r' | sed "s/^[^:]*: *//";
 body() { cat "$TMP/body"; }
 
 echo "[1/3] 非交互 install"
-export PAGELLA_SHARE_DIR="$ROOT/share"
 if "$BIN" --config "$TMP/config.toml" install --non-interactive \
   --data-dir "$TMP/data" --site-name "端到端测试" --site-url "$BASE" \
   --admin-user admin --admin-mail admin@example.com \
@@ -130,7 +129,7 @@ fi
 
 # ---------- 纸墨性能口径（设计方案 v12 §27.8 / §27.9） ----------
 echo "[3/3+] 纸墨性能口径（内联 ≤4KB / 异步与 JS gzip 预算 / 字体 ≤60KB / 资产压缩）"
-TD="$ROOT/share/themes/default"
+TD="$ROOT/usr/themes/default"
 CRIT_BYTES=$(wc -c < "$TD/critical.css" | tr -d ' ')
 if [ "$CRIT_BYTES" -le 4096 ]; then ok "关键 CSS critical.css ≤4096B（$CRIT_BYTES）"; else bad "关键 CSS critical.css 超限（$CRIT_BYTES > 4096）"; fi
 C=$(api GET /)
@@ -649,6 +648,212 @@ if printf '%s' "$(body)" | grep -q '"subtitle"'; then bad "替换字段后仍残
 C=$(api PATCH "/api/v1/posts/$FID" -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" \
   --data-binary '{"fields":null}'); need "fields:null 清空 → 200" "$C" "200"
 need "清空后 fields 为空对象" "$(body)" '"fields":{}'
+
+# ---------- 0.7.4：新增过滤与动作钩子（tests/e2e-hook-probe 探针插件） ----------
+echo "[3/3++++] 0.7.4 新钩子（post_input/page/route/query_args、comment_list/meta、login、admin_*、feed_item 与 14 个动作）"
+if [ -z "$PYEXE" ]; then
+  skip "无 python，跳过 0.7.4 新钩子断言"
+elif ! pack_zip "$TMP/hook-probe.zip" "$ROOT/tests/e2e-hook-probe"; then
+  bad "打包 tests/e2e-hook-probe 失败"
+else
+  DB="$TMP/data/blog.db"; [ -f "$DB" ] || DB="$TMP/data/var/blog.db"
+  db_one() { "$PYEXE" -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); r=c.execute(sys.argv[2]).fetchone(); print(r[0] if r else "")' "$DB" "$1"; }
+  C=$(api POST /admin/plugins/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/hook-probe.zip")
+  need "上传探针插件 hook-probe → 303" "$C" "303"
+  C=$(api POST /admin/plugins/hook-probe/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "启用探针插件 → 303" "$C" "303"
+
+  # 1) filter.post_input：保存时改写 title / slug；id / type 不可改
+  C=$(api POST /admin/posts/save -b "$JAR" \
+    --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+    --data-urlencode "title=探针输入测试" --data-urlencode "slug=probe-raw" \
+    --data-urlencode "text=探针正文" --data-urlencode "status=draft" --data-urlencode "allow_comment=1")
+  need "探针文章新建草稿 → 303" "$C" "303"
+  PRBPID=$(hdr location | sed 's#.*/posts/##; s#?.*##')
+  C=$(api GET "/admin/posts/$PRBPID" -b "$JAR")
+  need "filter.post_input 改写 title 入库（编辑页可见）" "$(body)" "探针输入测试［探针改写］"
+  need "filter.post_input 改写 slug 入库（编辑页可见）" "$(body)" 'value="probe-input-ok"'
+  C=$(api POST /admin/posts/save -b "$JAR" \
+    --data-urlencode "csrf_token=$TOK" --data-urlencode "id=$PRBPID" --data-urlencode "type=post" \
+    --data-urlencode "title=探针输入测试" --data-urlencode "slug=probe-raw" \
+    --data-urlencode "text=探针正文" --data-urlencode "status=publish" --data-urlencode "allow_comment=1")
+  need "探针文章发布（draft→publish）→ 303" "$C" "303"
+  PUB=""; C=""
+  for _ in $(seq 1 40); do
+    C=$(api GET /probe-input-ok/)
+    PUB=$(body)
+    if [ "$C" = "200" ] && printf '%s' "$PUB" | grep -qF 'id="probe-page"'; then break; fi
+    sleep 0.25
+  done
+  need "发布后公开页 /probe-input-ok/ → 200" "$C" "200"
+  need "filter.post_input 改写后的 slug 可直接访问（含探针正文）" "$PUB" "探针正文"
+  need "filter.page 在整页注入（id=probe-page）" "$PUB" 'id="probe-page"'
+  need "改写后的标题出现在公开页" "$PUB" "探针输入测试［探针改写］"
+
+  # 2) filter.route：rewrite 与 respond
+  C=$(api GET /probe-alias)
+  need "filter.route rewrite /probe-alias → 200" "$C" "200"
+  need "rewrite 后落到探针文章" "$(body)" "探针正文"
+  C=$(api GET /probe-direct)
+  need "filter.route respond /probe-direct → 200" "$C" "200"
+  need "respond 正文为 probe-direct-ok" "$(body)" "probe-direct-ok"
+  need "respond 默认 Cache-Control: no-store" "$(hdr cache-control)" "no-store"
+
+  # 3) filter.query_args：首页 per_page 改为 1 → 重建后首页出现分页（原来 10 篇/页没有分页）
+  C=$(api POST /admin/tools/rebuild -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "重建缓存与静态页 → 303" "$C" "303"
+  HOME_Q=""
+  for _ in $(seq 1 40); do
+    C=$(api GET /)
+    HOME_Q=$(body)
+    if printf '%s' "$HOME_Q" | grep -qF 'class="pagination"'; then break; fi
+    sleep 0.25
+  done
+  need "filter.query_args 把首页 per_page 改成 1（首页出现分页）" "$HOME_Q" 'class="pagination"'
+  C=$(api GET '/page/2/')
+  need "query_args 生效后第 2 页（/page/2/）→ 200" "$C" "200"
+  need "第 2 页分页位置显示「第 2 /」" "$(body)" "第 2 /"
+
+  # 4) filter.comment_meta + filter.comment_list
+  C=$(api GET /probe-input-ok/)
+  CT=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
+  TS=$(( $(date +%s) - 10 ))
+  C=$(api POST "/comment/$PRBPID" \
+    --data-urlencode "csrf_token=$CT" --data-urlencode "parent=0" --data-urlencode "_ts=$TS" --data-urlencode "_hp=" \
+    --data-urlencode "author=探针读者" --data-urlencode "mail=probe@example.com" --data-urlencode "url=" \
+    --data-urlencode "text=钩子探针评论")
+  need "探针读者评论提交 → 303" "$C" "303"
+  CAUTH=$(db_one "select author from comments order by id desc limit 1")
+  need "filter.comment_meta 改写评论者 author 入库" "$CAUTH" "探针读者改"
+  LHTML=""
+  for _ in $(seq 1 40); do
+    C=$(api GET /probe-input-ok/)
+    LHTML=$(body)
+    if printf '%s' "$LHTML" | grep -qF '[L] 钩子探针评论'; then break; fi
+    sleep 0.25
+  done
+  need "filter.comment_list 改写评论列表正文（[L] 前缀）" "$LHTML" "[L] 钩子探针评论"
+  need "评论列表显示改写后的作者（探针读者改）" "$LHTML" "探针读者改"
+
+  # 5) filter.login：先错误密码触发 action.user.login_failed，再拒绝登录，再恢复
+  JARF="$TMP/jar-fail.txt"; rm -f "$JARF"
+  curl -sS -m 15 -c "$JARF" -o "$TMP/loginf.html" "$BASE/admin/login" 2>/dev/null
+  TOKF=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/loginf.html" | head -1 | sed 's/.*value="//;s/"$//')
+  C=$(api POST /admin/login -b "$JARF" -c "$JARF" --data-urlencode "csrf_token=$TOKF" --data-urlencode "username=admin" --data-urlencode "password=Wrong-Pass-2026")
+  need "错误密码登录 → 303 回登录页" "$C" "303"
+  C=$(api POST /admin/plugins/hook-probe/settings/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "s_block_login=1")
+  need "保存探针设置 block_login=1 → 303" "$C" "303"
+  JAR2="$TMP/jar2.txt"; rm -f "$JAR2"
+  curl -sS -m 15 -c "$JAR2" -o "$TMP/login2.html" "$BASE/admin/login" 2>/dev/null
+  TOKL2=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/login2.html" | head -1 | sed 's/.*value="//;s/"$//')
+  C=$(api POST /admin/login -b "$JAR2" -c "$JAR2" --data-urlencode "csrf_token=$TOKL2" --data-urlencode "username=admin" --data-urlencode "password=E2e-Test-Pass-2026")
+  need "filter.login 拒绝登录 → 303" "$C" "303"
+  need "拒绝后跳转带 e=denied" "$(hdr location)" "e=denied"
+  if grep -i 'set-cookie: __Host-sid=' "$TMP/head" >/dev/null 2>&1; then bad "filter.login 拒绝后仍下发了 __Host-sid"; else ok "filter.login 拒绝后未签发会话 cookie"; fi
+  DLOC=$(hdr location)
+  C=$(api GET "$DLOC")
+  need "拒绝页显示插件给出的原因" "$(body)" "探针拒绝登录"
+  C=$(api POST /admin/plugins/hook-probe/settings/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "s_block_login=0")
+  need "保存探针设置 block_login=0 → 303" "$C" "303"
+  JAR3="$TMP/jar3.txt"; rm -f "$JAR3"
+  curl -sS -m 15 -c "$JAR3" -o "$TMP/login3.html" "$BASE/admin/login" 2>/dev/null
+  TOKL3=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/login3.html" | head -1 | sed 's/.*value="//;s/"$//')
+  C=$(api POST /admin/login -b "$JAR3" -c "$JAR3" --data-urlencode "csrf_token=$TOKL3" --data-urlencode "username=admin" --data-urlencode "password=E2e-Test-Pass-2026")
+  need "恢复后新会话登录成功 → 303" "$C" "303"
+  need "恢复后跳转 /admin" "$(hdr location)" "/admin"
+  C=$(api GET /admin -b "$JAR3")
+  TOK3=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
+  C=$(api POST /admin/logout -b "$JAR3" --data-urlencode "csrf_token=$TOK3")
+  need "登出 → 303" "$C" "303"
+
+  # 6) 后台界面钩子（filter.admin_head / admin_footer / admin_menu / admin_post_form）与扩展页
+  C=$(api GET /admin -b "$JAR")
+  need "filter.admin_head 注入后台 <head>" "$(body)" 'name="probe-head"'
+  need "filter.admin_footer 注入后台页脚" "$(body)" "probe-footer"
+  need "filter.admin_menu 加菜单项（探针页）" "$(body)" '/admin/ext/hook-probe/page'
+  C=$(api GET "/admin/posts/$PRBPID" -b "$JAR")
+  need "filter.admin_post_form 注入编辑页表单块（probe-post-form）" "$(body)" "probe-post-form"
+  C=$(api GET /admin/ext/hook-probe/page -b "$JAR")
+  need "探针扩展页 /admin/ext/hook-probe/page → 200" "$C" "200"
+  need "扩展页由 admin.page 输出" "$(body)" "probe-admin-page"
+
+  # 7) filter.feed_item
+  C=$(api POST /admin/tools/flush -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "清页面缓存 → 303" "$C" "303"
+  C=$(api GET /feed)
+  need "RSS /feed → 200" "$C" "200"
+  need "filter.feed_item 改写 RSS 条目标题（[P] 后缀）" "$(body)" " [P]"
+  C=$(api GET /feed/atom)
+  need "Atom /feed/atom → 200" "$C" "200"
+  need "filter.feed_item 改写 Atom 条目标题（[P] 后缀）" "$(body)" " [P]"
+
+  # 8) 动作钩子：评论（approved→spam→删除）
+  CMID=$(db_one "select max(id) from comments")
+  C=$(api POST "/admin/comments/$CMID/status" -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "status=spam")
+  need "评论状态改为 spam → 303" "$C" "303"
+  C=$(api POST "/admin/comments/$CMID/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除探针评论 → 303" "$C" "303"
+  # 用户（created / updated / deleted）
+  C=$(api POST /admin/users/save -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "id=0" --data-urlencode "name=probeuser" --data-urlencode "screen_name=探针用户" \
+    --data-urlencode "mail=probeuser@example.com" --data-urlencode "url=" --data-urlencode "role=author" \
+    --data-urlencode "timezone=Asia/Shanghai" --data-urlencode "password=Probe-User-Pass-2026" --data-urlencode "activated=1")
+  need "后台新建用户 probeuser → 303" "$C" "303"
+  UID_P=$(db_one "select max(id) from users")
+  C=$(api POST /admin/users/save -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "id=$UID_P" --data-urlencode "name=probeuser" --data-urlencode "screen_name=探针用户改" \
+    --data-urlencode "mail=probeuser@example.com" --data-urlencode "url=" --data-urlencode "role=author" \
+    --data-urlencode "timezone=Asia/Shanghai" --data-urlencode "password=" --data-urlencode "activated=1")
+  need "后台修改用户资料 → 303" "$C" "303"
+  C=$(api POST "/admin/users/$UID_P/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "后台删除用户 probeuser → 303" "$C" "303"
+  # 分类（created / updated / deleted）
+  C=$(api POST /admin/metas/save -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "id=0" --data-urlencode "type=category" --data-urlencode "name=探针分类" \
+    --data-urlencode "slug=probe-cat" --data-urlencode "description=" --data-urlencode "sort_order=0")
+  need "后台新建分类 → 303" "$C" "303"
+  MID_P=$(db_one "select max(id) from metas")
+  C=$(api POST /admin/metas/save -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "id=$MID_P" --data-urlencode "type=category" --data-urlencode "name=探针分类改" \
+    --data-urlencode "slug=probe-cat" --data-urlencode "description=" --data-urlencode "sort_order=0")
+  need "后台改名分类 → 303" "$C" "303"
+  C=$(api POST "/admin/metas/$MID_P/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "后台删除分类 → 303" "$C" "303"
+  # 媒体（上传 → 删除）
+  "$PYEXE" -c 'import base64,sys; sys.stdout.buffer.write(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="))' > "$TMP/probe.png" 2>/dev/null
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe.png;type=image/png")
+  need "上传探针 PNG → 303" "$C" "303"
+  IMID_P=$(db_one "select max(id) from media")
+  C=$(api POST "/admin/media/$IMID_P/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除探针媒体 → 303" "$C" "303"
+  # 主题（安装 → 删除）
+  if pack_zip "$TMP/theme-probe.zip" "$ROOT/examples/theme-mini"; then
+    C=$(api POST /admin/themes/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/theme-probe.zip")
+    need "上传示例主题（触发 action.theme.installed）→ 303" "$C" "303"
+    C=$(api POST /admin/themes/mini/delete -b "$JAR" --data-urlencode "csrf_token=$TOK")
+    need "删除示例主题（触发 action.theme.deleted）→ 303" "$C" "303"
+  else
+    skip "无 zip，跳过主题安装/删除动作钩子断言"
+  fi
+
+  # 9) 动作钩子计数（探针 admin.page 输出 kv_list 的 hit:* 统计）
+  C=$(api GET /admin/ext/hook-probe/page -b "$JAR")
+  KVD=$(body)
+  for hk in action.post.status_changed action.comment.status_changed action.comment.deleted \
+            action.user.login_failed action.user.logout action.user.created action.user.updated action.user.deleted \
+            action.meta.created action.meta.updated action.meta.deleted action.media.deleted \
+            action.theme.installed action.theme.deleted; do
+    need "动作钩子命中计数 $hk" "$KVD" "hit:$hk="
+  done
+
+  # 10) 清理探针插件
+  C=$(api POST /admin/plugins/hook-probe/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "停用探针插件 → 303" "$C" "303"
+  C=$(api POST /admin/plugins/hook-probe/delete -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除探针插件 → 303" "$C" "303"
+  C=$(api GET /admin/plugins -b "$JAR")
+  if printf '%s' "$(body)" | grep -q 'hook-probe'; then bad "清理后插件列表仍出现 hook-probe"; else ok "清理后插件列表不含 hook-probe"; fi
+fi
 
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"

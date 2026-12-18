@@ -1,4 +1,4 @@
-# Pagella Docker Compose（0.7.3）
+# Pagella Docker Compose（0.7.4）
 #
 # 只允许两个服务：app（唯一常驻服务：Pagella 应用 + Nginx 反代合一，单镜像）与
 # certbot（独立 profile，仅 run 调用一次申请证书）。
@@ -16,7 +16,7 @@
 
 services:
   app:
-    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.7.3}
+    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.7.4}
     build:
       context: .
       dockerfile: Dockerfile
@@ -31,8 +31,9 @@ services:
       DOMAIN: "${DOMAIN}"
       NGINX_CONF: "${NGINX_CONF:-nginx.conf.tmpl}"
     volumes:
-      - pagella_data:/var/lib/pagella
-      - pagella_config:/etc/pagella
+      - pagella_config:/opt/pagella/config
+      - pagella_usr:/opt/pagella/usr
+      - pagella_data:/opt/pagella/var
       - ./certbot/conf:/etc/letsencrypt:ro
       - ./certbot/www:/var/www/certbot:ro
     # 应用 + nginx 同容器合计上限（原两容器时 app 为 512m，nginx 另计；合并后取 768m）
@@ -73,5 +74,6 @@ services:
       - --non-interactive
 
 volumes:
-  pagella_data:
   pagella_config:
+  pagella_usr:
+  pagella_data:

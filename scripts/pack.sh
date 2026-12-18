@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 发布打包脚本（0.7.3，规格见设计方案 v11 第 23.1 节）
+# Pagella 发布打包脚本（0.7.4，规格见设计方案 v11 第 23.1 节）
 #
 # 用法：
 #   bash scripts/pack.sh              组装二进制发布包 pagella-<ver>-linux-x86_64.tar.gz，
@@ -16,7 +16,7 @@
 #   - 二进制包必须在 Linux 上（或已安装 x86_64-unknown-linux-gnu 工具链的宿主）构建出真实 ELF，
 #     脚本会校验 ELF 魔数与架构；可用环境变量 PAGELLA_BIN 指定现成二进制路径。
 #   - 包结构（二进制包）：
-#       bin/pagella  share/{themes,admin-assets,plugins,weak-passwords.txt}（含 .br）
+#       bin/pagella（内置主题/插件/后台资源已嵌入二进制，首次启动释放到安装根 usr/）
 #       etc/{config.example.toml,pagella.service,nginx.conf.example}
 #       Dockerfile  docker-compose.yml
 #       deploy/{setup.sh,docker-entrypoint.sh,nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,.env.example}
@@ -65,7 +65,7 @@ if [ "$MODE" = "source" ]; then
     mkdir -p "$OUT"
     cp Cargo.toml Cargo.lock Dockerfile docker-compose.yml \
        install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$OUT/"
-    for d in crates migrations share wit etc deploy scripts tests examples docs; do
+    for d in crates migrations usr wit etc deploy scripts tests examples docs; do
         [ -d "$d" ] && cp -R "$d" "$OUT/"
     done
     # 清掉临时与缓存文件（不打包 target/dist/.git/.workbuddy 等）
@@ -136,7 +136,7 @@ mkdir -p "$PKG"
 log "组装 $NAME"
 mkdir -p "$PKG/bin"
 cp "$BIN" "$PKG/bin/pagella"
-for d in share etc deploy migrations scripts tests wit; do
+for d in etc deploy migrations scripts tests wit; do
     [ -d "$d" ] && cp -R "$d" "$PKG/"
 done
 cp Dockerfile docker-compose.yml install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$PKG/"
@@ -146,15 +146,6 @@ chmod 0755 "$PKG/bin/pagella" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/deploy
 for s in "$PKG"/scripts/*.sh; do chmod 0755 "$s" 2>/dev/null || true; done
 # 清理不应入包的临时文件
 find "$PKG" \( -name '*.log' -o -name '.tmp*' -o -name '.env' -o -name '.env.bak*' \) -type f -delete
-
-# 预压缩 .br（q=11，与 Tier 0 静态页档位一致）；需要 brotli 命令
-if command -v brotli >/dev/null 2>&1; then
-    log "预压缩静态资源为 .br（brotli -q 11）"
-    find "$PKG/share" -type f \( -name '*.css' -o -name '*.js' -o -name '*.svg' -o -name '*.html' -o -name '*.json' -o -name '*.txt' -o -name '*.xml' \) \
-        -exec brotli -q 11 -f -k {} \;
-else
-    log "警告：未找到 brotli 命令，跳过静态资源预压缩（Nginx brotli_static 将无 .br 可直出；应用内动态压缩仍可用）"
-fi
 
 # 包内校验和
 ( cd "$PKG" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | while IFS= read -r f; do sha256sum "$f"; done > SHA256SUMS )

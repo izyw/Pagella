@@ -1,0 +1,30 @@
+id = "hook-probe"
+name = "钩子探针（e2e 夹具）"
+version = "0.1.0"
+api = 1
+author = "Pagella e2e"
+description = "e2e 专用探针插件：覆盖 0.7.4 新增的过滤钩子与动作钩子，所有改写只对探针测试数据生效，不用于实际站点。"
+entry = "plugin.py"
+runtime = "process"
+stream = true
+hooks = [
+  "filter.post_input", "filter.page", "filter.route", "filter.query_args",
+  "filter.comment_list", "filter.comment_meta", "filter.login",
+  "filter.admin_head", "filter.admin_footer", "filter.admin_menu", "filter.admin_post_form",
+  "filter.feed_item",
+  "action.post.status_changed", "action.comment.deleted", "action.comment.status_changed",
+  "action.user.login_failed", "action.user.logout", "action.user.created",
+  "action.user.updated", "action.user.deleted",
+  "action.meta.created", "action.meta.updated", "action.meta.deleted",
+  "action.media.deleted", "action.theme.installed", "action.theme.deleted",
+  "admin.page",
+]
+capabilities = ["kv", "admin_page"]
+timeout_ms = 1500
+
+[[settings]]
+key = "block_login"
+type = "text"
+label = "拒绝登录开关（e2e 用：1 拒绝所有登录）"
+default = "0"
+description = "e2e 断言：设为 1 时 filter.login 拒绝登录并给出原因；改回 0 恢复。"
