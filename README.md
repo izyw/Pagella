@@ -7,8 +7,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.7.4`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.7.4`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.7.5`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.7.5`（数据库 schema 5 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -37,11 +37,49 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 
 ### 安装
 
-动手之前要准备好：一台 x86_64 的 Linux 机器（一键脚本支持 Ubuntu 24.04 和 Debian 12），域名已经解析到这台机器，放行 80 和 443 端口——8787 端口不要对外开放。
+动手之前要准备好：一台 x86_64 的 Linux VPS（支持 Ubuntu 24.04 和 Debian 12），域名已经解析到这台机器，放行 80 和 443 端口（8787 不要对外开放）。三种方式任选其一：
 
-**最省事：一键在线安装（推荐）**
+| 方式 | 需要 Docker？ | 一条命令入口 | 适合谁 |
+| --- | --- | --- | --- |
+| 方式一：裸机一键安装 | 不需要 | `deploy/get-native.sh` | 全新 VPS、新手首选：脚本自动装 Nginx/Certbot、申请证书、启用 443 |
+| 方式二：Docker 一键安装 | 脚本会自动装 | `deploy/get.sh` | 想跑在 Docker 里：一个镜像内含应用 + Nginx |
+| 方式三：已有 Docker 手动运行 | 需要已有 Docker | `docker run` / `docker compose` | 已经装好 Docker，想直接拉官方镜像 |
 
-不带参数运行，接下来终端会一项一项地问你：
+**方式一：裸机一键安装（不使用 Docker，推荐新手）**
+
+在全新 VPS 的终端里执行一条命令，接下来脚本会一项一项地问你（直接回车取默认值）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
+```
+
+脚本依次完成：查最新 Release → 下载发布包并校验 SHA256 → 询问站点域名、ACME 证书邮箱、站点名、管理员用户名与密码、时区 → 安装系统组件（Nginx、Certbot、cron）→ 创建 `pagella` 用户、把程序安装到 `/opt/pagella`、初始化配置/数据库/管理员 → 启动 systemd 服务 `pagella`（只监听 `127.0.0.1:8787`）→ 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf` 并先以 HTTP 80 验证 → 用 certbot webroot 自动申请 Let's Encrypt 证书 → 切到 443 HTTPS（80 自动跳转 443）→ 配置每日备份、证书自动续期、ufw（已激活时）与内核网络调优 → 自检并打印访问地址、后台地址、管理员账号与初始密码。全程不需要 Docker，也不需要手工装 Nginx 或改配置。
+
+想提前填好或无人值守，在 `--` 后面加选项：
+
+| 选项 | 作用 |
+| --- | --- |
+| `--domain` / `--email` | 域名与 ACME 证书邮箱（非 `--http-only` 时必给） |
+| `--yes` | 非交互，没指定的项用默认值 |
+| `--site-name` / `--admin-user` / `--admin-pass` / `--timezone` | 站点名、管理员账号密码、时区 |
+| `--http-only` | 只部署 HTTP 80，不申请证书（仅用 IP / 内网验证；之后再重跑可补证书） |
+| `--acme-staging` | 用 Let's Encrypt 测试环境演练证书，免得触发签发频率限制 |
+| `--reconfigure` | 保留已有数据与配置，只重新生成 Nginx 配置并检查证书 |
+| `--help` | 完整选项说明 |
+
+想直接给域名为 `blog.example.com` 的服务器装好（自动生成 24 位密码并打印一次），可以：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
+```
+
+环境变量写在 `sudo` 后面：`PAGELLA_VERSION` 指定版本；`PAGELLA_DRY_RUN=1` 只下载、校验、解压并打印，不真正安装。退出码：`0` 成功；`1` 预检/安装/应用未就绪；`2` 站点 HTTP 已可用但证书或 HTTPS 验证失败（这时 `http://域名/` 仍可访问，确认 DNS 与 80 端口后重跑即可，数据不会丢）。重复执行是幂等的：保留已有 `/opt/pagella/{config,usr,var}` 数据与管理员账号。
+
+也可以把发布包下载解压后，在包根目录执行 `sudo bash install.sh`，效果完全一样。
+
+**方式二：Docker 一键安装（脚本会自动装 Docker）**
+
+同样是一条命令，终端逐项询问域名、ACME 证书邮箱、站点名、管理员账号密码、时区：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
@@ -67,7 +105,9 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 
 **机器上已经有 Docker**：`…get.sh | sudo bash -s -- --skip-docker-install`，跳过装 Docker，其余照常。
 
-**只想先看看效果：一个容器**（应用和 Nginx 都在里面，映射到 8080，不占 80 端口也不申请证书）：
+**方式三：已经装好 Docker，直接拉官方镜像**
+
+只想先看看效果：一个容器（应用和 Nginx 都在里面，映射到 8080，不占 80 端口也不申请证书）：
 
 ```bash
 docker run -d --name pagella --restart unless-stopped \
@@ -76,16 +116,16 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.7.4
+  izyw/pagella:0.7.5
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
 
-**手动用 Compose 部署**（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
+正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.4/pagella-0.7.4-linux-x86_64.tar.gz
-tar xzf pagella-0.7.4-linux-x86_64.tar.gz && cd pagella-0.7.4-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.7.5/pagella-0.7.5-linux-x86_64.tar.gz
+tar xzf pagella-0.7.5-linux-x86_64.tar.gz && cd pagella-0.7.5-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -98,19 +138,7 @@ docker compose up -d app
 
 `.env` 里还能填这些：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`。初始化只做一次：第一次启动、而且 `/opt/pagella/config/config.toml` 还不存在的时候。
 
-**不用 Docker，直接装在裸机上**（Nginx 自己准备），在解压出来的包根目录执行：
-
-```bash
-sudo bash install.sh                              # 建 pagella 用户、装到 /opt/pagella、装 systemd 服务
-sudo -u pagella /opt/pagella/bin/pagella install # 交互式生成配置、建库、建管理员
-sudo systemctl enable --now pagella
-curl -fsS http://127.0.0.1:8787/healthz
-sudo usermod -aG pagella www-data && sudo systemctl restart nginx  # 没有这一步 /media/ 和静态页会 403
-```
-
-装完先看一眼 `/etc/nginx/conf.d/pagella.conf`，确认没问题再 `nginx -t && systemctl reload nginx`。
-
-**卸载**：`sudo bash uninstall.sh`（默认只删程序 `/opt/pagella/bin`，保留 `/opt/pagella` 下的 `config/`、`usr/`、`var/`；加 `--purge` 连同整个安装根一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
+**卸载**：裸机安装执行 `sudo /opt/pagella/bin/uninstall.sh`（默认只删程序 `/opt/pagella/bin`，保留 `/opt/pagella` 下的 `config/`、`usr/`、`var/`；加 `--purge` 连同整个安装根一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
 
 ### 配置与路径
 

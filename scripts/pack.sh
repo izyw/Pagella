@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 发布打包脚本（0.7.4，规格见设计方案 v11 第 23.1 节）
+# Pagella 发布打包脚本（0.7.5，规格见设计方案 v11 第 23.1 节）
 #
 # 用法：
 #   bash scripts/pack.sh              组装二进制发布包 pagella-<ver>-linux-x86_64.tar.gz，
@@ -19,7 +19,7 @@
 #       bin/pagella（内置主题/插件/后台资源已嵌入二进制，首次启动释放到安装根 usr/）
 #       etc/{config.example.toml,pagella.service,nginx.conf.example}
 #       Dockerfile  docker-compose.yml
-#       deploy/{setup.sh,docker-entrypoint.sh,nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,.env.example}
+#       deploy/{setup.sh,get.sh,get-native.sh,docker-entrypoint.sh,nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,nginx-native.conf.tmpl,nginx-native-https.conf.tmpl,.env.example}
 #       migrations/  scripts/  tests/  wit/
 #       install.sh  uninstall.sh  README.md  CHANGELOG.md  UPGRADE.md  LICENSE  SHA256SUMS
 #   - 输出到 dist/，并在 dist/SHA256SUMS 里追加该压缩包的 sha256。
@@ -142,7 +142,7 @@ done
 cp Dockerfile docker-compose.yml install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$PKG/"
 [ -f LICENSES.txt ] && cp LICENSES.txt "$PKG/" || true
 
-chmod 0755 "$PKG/bin/pagella" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/deploy/setup.sh" "$PKG/deploy/docker-entrypoint.sh"
+chmod 0755 "$PKG/bin/pagella" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/deploy/setup.sh" "$PKG/deploy/get.sh" "$PKG/deploy/get-native.sh" "$PKG/deploy/docker-entrypoint.sh"
 for s in "$PKG"/scripts/*.sh; do chmod 0755 "$s" 2>/dev/null || true; done
 # 清理不应入包的临时文件
 find "$PKG" \( -name '*.log' -o -name '.tmp*' -o -name '.env' -o -name '.env.bak*' \) -type f -delete

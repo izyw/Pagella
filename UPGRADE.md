@@ -30,6 +30,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.7.4 → 0.7.5：裸机一键安装脚本（无数据库迁移 / 无目录变化）
+
+数据库 schema 仍为 5、插件接口仍为 1、目录结构不变；**已运行的站点不需要搬任何文件或改配置**。
+
+- **新增裸机一键安装**：在全新 VPS 上执行
+  `curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash`
+  （或解压发布包后 `sudo bash install.sh`）：自动装 Nginx/Certbot、初始化 `/opt/pagella`、申请 Let's Encrypt 证书、启用 443 HTTPS、配置每日备份与证书续期 cron、输出访问地址与管理员初始密码。
+- **升级已有裸机站点**：解压新发布包执行 `sudo bash install.sh --yes`（脚本会识别已有 `/opt/pagella/config/config.toml` 并跳过初始化，保留数据库、管理员密码、站点设置与 `usr/` 里的自定义主题插件，只更新程序并校验/渲染 Nginx 配置与证书）；也可继续按原来的方式只替换 `/opt/pagella/bin/pagella` 后 `sudo systemctl restart pagella`。
+- **升级已有 Docker 站点**：`deploy/get.sh` 与 `docker-compose.yml` 逻辑不变，镜像版本改为 `izyw/pagella:0.7.5`；按旧流程 `docker compose pull && docker compose up -d`（或 `deploy/setup.sh --reconfigure`）即可。
+- **卸载增强**：`uninstall.sh` 现在会一并删除 `/etc/cron.d/pagella-backup`、`/etc/cron.d/pagella-certbot`、`/etc/sysctl.d/99-pagella.conf`，并提示 Let's Encrypt 证书记录位置（默认不删证书；彻底删除用 `certbot delete --cert-name <域名>`）。
+
 ## 0.7.3 → 0.7.4：目录结构大改 + 27 个新插件钩子（无数据库迁移）
 
 数据库结构仍为 schema 5、插件接口仍为 1，但**安装布局从多处改为单一安装根 `/opt/pagella`**，升级时要把旧位置的文件挪进来：

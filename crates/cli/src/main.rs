@@ -514,7 +514,7 @@ async fn cmd_install(args: InstallArgs, cfg_path: &Path) -> Result<()> {
     println!();
     println!("下一步：");
     println!("  1) systemd：sudo systemctl enable --now pagella   （或直接运行 `pagella serve`）");
-    println!("  2) Nginx：将包内 etc/nginx.conf.example 复制到 /etc/nginx/conf.d/pagella.conf 并 nginx -s reload");
+    println!("  2) Nginx：把 80/443 反代到 127.0.0.1:8787（一键裸机安装时由 install.sh 自动配置）");
     println!("  3) 后台入口：{}/admin", cfg.server.public_url.trim_end_matches('/'));
     println!("  当前版本：{}", version_line());
     Ok(())

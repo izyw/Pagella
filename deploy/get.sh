@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 在线一键安装脚本
+# Pagella Docker 一键安装脚本（脚本会自动安装 Docker 并运行单镜像 izyw/pagella；不使用 Docker 的裸机安装请用 deploy/get-native.sh）
 #
 # 用法（一条命令，不带任何参数；运行后会在终端交互询问域名、邮箱等）：
 #   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
@@ -15,7 +15,7 @@
 #     无需手动下载、解压或上传任何文件。
 #
 # 环境变量（可选）：
-#   PAGELLA_VERSION=0.7.4          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
+#   PAGELLA_VERSION=0.7.5          指定版本；不设则取 GitHub 最新 Release，取不到时用脚本内置默认版本
 #   PAGELLA_INSTALL_DIR=/opt/pagella-docker   安装目录（存放 docker-compose.yml 与 .env，需长期保留）
 #   PAGELLA_DRY_RUN=1              只下载、校验、解压并打印结果，不移动目录、不执行 setup.sh
 #   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>；测试用）
@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO="izyw/pagella"
-DEFAULT_VERSION="0.7.4"
+DEFAULT_VERSION="0.7.5"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
 DEFAULT_INSTALL_DIR="/opt/pagella-docker"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
@@ -36,10 +36,13 @@ die() { printf '[get-pagella][ERROR] %s\n' "$*" >&2; exit 1; }
 
 usage() {
     cat <<'EOF'
-Pagella 在线一键安装脚本
+Pagella Docker 一键安装脚本（自动安装 Docker）
 
 用法：
   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
+
+不用 Docker 的裸机一键安装见 deploy/get-native.sh：
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
 
 不带参数运行即可：下载并校验发布包后，脚本会在终端逐项询问站点域名、ACME 证书邮箱、站点名称、
 管理员用户名与密码、时区（直接回车取默认值），随后自动完成部署（安装 Docker、拉镜像、起服务、

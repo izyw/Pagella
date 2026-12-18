@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 裸机卸载脚本（版本 0.7.4）
+# Pagella 裸机卸载脚本（版本 0.7.5）
 #
 # 用法：sudo bash uninstall.sh [--purge] [--yes]
 #   --purge  同时删除整个安装根 /opt/pagella（含 config、usr、var 里的数据库/媒体/备份与 usr 里的主题插件，不可恢复！默认保留）
@@ -21,6 +21,9 @@ USR_DIR="${PREFIX}/usr"
 CONF_DIR="${PREFIX}/config"
 UNIT_PATH="/etc/systemd/system/pagella.service"
 NGINX_CONF="/etc/nginx/conf.d/pagella.conf"
+CRON_BACKUP="/etc/cron.d/pagella-backup"
+CRON_CERTBOT="/etc/cron.d/pagella-certbot"
+SYSCTL_FILE="/etc/sysctl.d/99-pagella.conf"
 SERVICE_USER="pagella"
 
 PURGE=0
@@ -59,6 +62,11 @@ if [ "$PURGE" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ]; then
     fi
 fi
 
+DOMAIN_HINT=""
+if [ -f "${CONF_DIR}/config.toml" ]; then
+    DOMAIN_HINT="$(sed -n 's/^public_url *= *"\([^"]*\)".*/\1/p' "${CONF_DIR}/config.toml" | head -n 1 | sed -E 's#^https?://##; s#/.*$##')"
+fi
+
 # 1) 停止并禁用服务
 if command -v systemctl >/dev/null 2>&1; then
     if systemctl list-unit-files 2>/dev/null | grep -q '^pagella\.service'; then
@@ -91,10 +99,30 @@ if [ -L /usr/local/bin/pagella ]; then
     log "已移除符号链接 /usr/local/bin/pagella"
 fi
 
-# 3) Nginx 配置
+# 3) Nginx 配置与相关系统文件
 if [ -f "$NGINX_CONF" ]; then
     rm -f "$NGINX_CONF"
-    log "已删除 ${NGINX_CONF}（请自行执行 nginx -t && systemctl reload nginx）"
+    log "已删除 ${NGINX_CONF}"
+    if command -v nginx >/dev/null 2>&1; then
+        if nginx -t >/dev/null 2>&1; then
+            if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+                systemctl reload nginx >/dev/null 2>&1 || true
+            else
+                nginx -s reload >/dev/null 2>&1 || true
+            fi
+            log "已重载 Nginx（站点配置已移除）"
+        fi
+    fi
+fi
+for f in "$CRON_BACKUP" "$CRON_CERTBOT"; do
+    if [ -f "$f" ]; then
+        rm -f "$f"
+        log "已删除计划任务 ${f}"
+    fi
+done
+if [ -f "$SYSCTL_FILE" ]; then
+    rm -f "$SYSCTL_FILE"
+    log "已删除内核调优配置 ${SYSCTL_FILE}（已生效的内核参数在重启后恢复默认）"
 fi
 
 # 4) 数据与配置提示
@@ -109,4 +137,7 @@ else
     log "已保留数据目录 ${DATA_DIR}、主题插件目录 ${USR_DIR} 与配置目录 ${CONF_DIR}（如需彻底删除请重跑并加 --purge）"
 fi
 
+if [ -n "$DOMAIN_HINT" ] && [ -d "/etc/letsencrypt/live/${DOMAIN_HINT}" ]; then
+    log "Let's Encrypt 证书记录仍保留在 /etc/letsencrypt/live/${DOMAIN_HINT}/；如需删除：sudo certbot delete --cert-name ${DOMAIN_HINT}"
+fi
 log "卸载完成"

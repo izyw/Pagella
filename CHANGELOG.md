@@ -2,6 +2,20 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.7.5] - 2026-12-18
+
+### 新增
+- **裸机一键安装**（不使用 Docker）：新增 `deploy/get-native.sh`，重写根目录 `install.sh`。在全新 Linux VPS（Ubuntu 24.04 / Debian 12，x86_64）上执行一条命令
+  `curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash`：终端逐项询问域名、ACME 证书邮箱、站点名、管理员账号密码、时区；自动 `apt` 安装 Nginx / Certbot / cron，安装程序到 `/opt/pagella`，初始化配置/数据库/管理员，启动 systemd 服务 `pagella`（仅 `127.0.0.1:8787`），写 `/etc/nginx/conf.d/pagella.conf`（先 HTTP 验证），`certbot --webroot` 申请 Let's Encrypt 证书后切 443 HTTPS（80 跳转 443），配置每日备份 cron、证书续期 cron、ufw（已激活时）与内核网络调优，最后打印访问地址、后台入口、管理员账号与初始密码。
+  - 选项与 Docker 版一致：`--domain` / `--email` / `--yes` / `--site-name` / `--admin-user` / `--admin-pass` / `--timezone` / `--http-only` / `--acme-staging` / `--reconfigure` / `--help`；退出码 `0` 成功、`1` 预检/应用未就绪、`2` HTTP 已可用但证书或 HTTPS 失败；幂等重跑保留已有 `/opt/pagella/{config,usr,var}` 与管理员。
+  - 新增裸机 Nginx 模板 `deploy/nginx-native.conf.tmpl`（HTTP）与 `deploy/nginx-native-https.conf.tmpl`（HTTPS，只用内建 gzip/gzip_static 与标准 ssl/http2，兼容系统 Nginx，不依赖 ngx_brotli / HTTP3）。
+- `uninstall.sh` 同步清理 `/etc/cron.d/pagella-backup`、`/etc/cron.d/pagella-certbot`、`/etc/sysctl.d/99-pagella.conf`，删除 Nginx 站点配置后自动校验并重载（可行时），并提示 Let's Encrypt 证书记录位置。
+
+### 变更
+- `README.md` 安装章节重构为三种方式：① 裸机一键安装（推荐新手，`deploy/get-native.sh`）② Docker 一键安装（`deploy/get.sh`，自动装 Docker）③ 已有 Docker 直接 `docker run` / `docker compose`；并补充裸机脚本选项与退出码说明。
+- `etc/nginx.conf.example` ACME webroot 改为 `/opt/pagella/var/acme` 并注明与 `install.sh` 模板的关系；`pagella install` 的下一步提示不再要求手工复制示例配置；`deploy/get.sh` 明确为 Docker 一键安装脚本。
+- `deploy/setup.sh`、Dockerfile、Compose、systemd unit、示例配置与文档版本号同步到 `0.7.5`（二进制功能与 0.7.4 相同；无数据库/目录/钩子接口变更）。
+
 ## [0.7.4] - 2026-12-18
 
 两件事一起发：**安装布局收敛为单一安装根 `/opt/pagella`**（默认主题与内置插件内嵌进二进制，首次启动释放到 `usr/`），以及**一次补齐 27 个 P0 插件钩子**（12 个 filter、15 个 action；全部钩子从 21 增至 48，其中 filter 20、action 25、`admin.page` 1、生命周期 2）。数据库 schema 仍为 5、插件接口仍为 1（无数据库迁移），但旧安装升级必须先搬目录，步骤见 `UPGRADE.md`。
