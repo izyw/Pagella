@@ -69,6 +69,89 @@ pub struct WriteOk {
 /// 保存内容时写进修订历史的备注（普通保存与回滚都为固定备注，回滚本身由修订链体现）。
 const NOTE_SAVE: &str = "";
 
+/// `filter.post_input`：入库前对整条草稿做改写（未挂载该钩子的插件时零开销直接返回）。
+/// 入参 / 返回同构：`{id,type,title,text,slug,status,allow_comment,category_ids,tag_ids,fields}`；
+/// `id`、`type` 不可改；`status` 只采纳 post 的 `publish|draft|hidden|waiting`（页面不含 waiting）；
+/// `category_ids`/`tag_ids` 追加已存在的分类/标签（未知 id 忽略）；`fields` 整体替换自定义字段。
+/// 改写后继续走现有全部校验（标题、字段、链接冲突等）。
+pub async fn apply_post_input(st: &Arc<AppState>, mut d: ContentDraft) -> ContentDraft {
+    if !st.plugins.has_hook("filter.post_input") {
+        return d;
+    }
+    let (cats, tags) = (
+        repo::meta_list(&st.db, "category").await.unwrap_or_default(),
+        repo::meta_list(&st.db, "tag").await.unwrap_or_default(),
+    );
+    let cat_ids: Vec<i64> = cats.iter().filter(|m| d.categories.iter().any(|n| n.trim() == m.name)).map(|m| m.id).collect();
+    let tag_ids: Vec<i64> = tags.iter().filter(|m| d.tags.iter().any(|n| n.trim() == m.name)).map(|m| m.id).collect();
+    let fields_json: Vec<serde_json::Value> = d.fields.iter().map(|(n, v)| json!({"name": n, "value": v})).collect();
+    let input = json!({
+        "id": d.id,
+        "type": d.kind,
+        "title": d.title,
+        "text": d.text,
+        "slug": d.slug,
+        "status": d.status,
+        "allow_comment": d.allow_comment != 0,
+        "category_ids": cat_ids,
+        "tag_ids": tag_ids,
+        "fields": fields_json,
+    });
+    let out = st.plugins.run_filter("filter.post_input", &st.db, &input.to_string()).await;
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return d;
+    };
+    let Some(obj) = v.as_object() else { return d };
+    if let Some(t) = obj.get("title").and_then(|x| x.as_str()) {
+        d.title = t.to_string();
+    }
+    if let Some(t) = obj.get("text").and_then(|x| x.as_str()) {
+        d.text = t.to_string();
+    }
+    if let Some(t) = obj.get("slug").and_then(|x| x.as_str()) {
+        d.slug = t.to_string();
+    }
+    if let Some(s) = obj.get("status").and_then(|x| x.as_str()) {
+        let ok = match d.kind.as_str() {
+            "page" => matches!(s, "publish" | "draft" | "hidden"),
+            _ => matches!(s, "publish" | "draft" | "hidden" | "waiting"),
+        };
+        if ok {
+            d.status = s.to_string();
+        }
+    }
+    if let Some(b) = obj.get("allow_comment").and_then(|x| x.as_bool()) {
+        d.allow_comment = if b { 1 } else { 0 };
+    }
+    if let Some(arr) = obj.get("fields").and_then(|x| x.as_array()) {
+        let mut nf: Vec<(String, String)> = Vec::with_capacity(arr.len());
+        for f in arr {
+            let (Some(n), Some(val)) = (
+                f.get("name").and_then(|x| x.as_str()),
+                f.get("value").and_then(|x| x.as_str()),
+            ) else {
+                continue;
+            };
+            nf.push((n.to_string(), val.to_string()));
+        }
+        d.fields = nf;
+    }
+    // 分类/标签：返回 ids 里属于对应类型的元数据，按名称追加（去重）
+    for (key, r#type, list) in [
+        ("category_ids", "category", &mut d.categories),
+        ("tag_ids", "tag", &mut d.tags),
+    ] {
+        let Some(ids) = obj.get(key).and_then(|x| x.as_array()) else { continue };
+        for id in ids.iter().filter_map(|x| x.as_i64()) {
+            let Ok(Some(m)) = repo::meta_by_id(&st.db, id).await else { continue };
+            if m.r#type == r#type && !list.iter().any(|n| n.trim() == m.name) {
+                list.push(m.name);
+            }
+        }
+    }
+    d
+}
+
 /// 保存内容（新建或更新）。不写审计日志——由调用方按自己的动作名（content.create / api.post.create 等）补记。
 pub async fn content_write(
     st: &Arc<AppState>,
@@ -91,6 +174,8 @@ pub async fn content_write(
             return Err(WriteError::Forbidden("作者只能编辑自己的文章".into()));
         }
     }
+    // 入库前整条改写的钩子（filter.post_input）：只对声明了该钩子的插件生效
+    let d = apply_post_input(st, d).await;
     let title_in = d.title.trim().to_string();
     if title_in.is_empty() {
         return Err(WriteError::Invalid("标题不能为空".into()));
@@ -174,7 +259,12 @@ pub async fn content_write(
         if name.is_empty() {
             continue;
         }
-        if let Ok(mid) = repo::meta_find_or_create(&st.db, "category", name).await {
+        if let Ok((mid, created)) = repo::meta_find_or_create_ex(&st.db, "category", name).await {
+            if created && st.plugins.has_hook("action.meta.created") {
+                let slug = repo::meta_by_id(&st.db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
+                let ev = json!({"type": "category", "id": mid, "name": name, "slug": slug, "parent_id": 0});
+                st.plugins.run_action("action.meta.created", &st.db, &ev.to_string()).await;
+            }
             if let Ok(Some(m)) = repo::meta_by_id(&st.db, mid).await {
                 if !cat_metas.iter().any(|x| x.id == m.id) {
                     cat_metas.push(m);
@@ -190,7 +280,12 @@ pub async fn content_write(
         if name.is_empty() {
             continue;
         }
-        if let Ok(mid) = repo::meta_find_or_create(&st.db, "tag", name).await {
+        if let Ok((mid, created)) = repo::meta_find_or_create_ex(&st.db, "tag", name).await {
+            if created && st.plugins.has_hook("action.meta.created") {
+                let slug = repo::meta_by_id(&st.db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
+                let ev = json!({"type": "tag", "id": mid, "name": name, "slug": slug, "parent_id": 0});
+                st.plugins.run_action("action.meta.created", &st.db, &ev.to_string()).await;
+            }
             if !meta_ids.contains(&mid) {
                 meta_ids.push(mid);
             }
@@ -332,9 +427,24 @@ pub async fn content_write(
     if created {
         if status == "publish" {
             st.plugins.run_action("action.post.published", &st.db, &payload.to_string()).await;
+        } else {
+            // 新建即为草稿/隐藏/待审：发状态流转事件，from = "none"
+            let ev = json!({
+                "post_id": cid, "type": kind, "from": "none", "to": status,
+                "actor_id": actor_uid, "actor_role": actor_role,
+            });
+            st.plugins.run_action("action.post.status_changed", &st.db, &ev.to_string()).await;
         }
     } else {
         st.plugins.run_action("action.post.updated", &st.db, &payload.to_string()).await;
+        let old_status = existing.as_ref().map(|c| c.status.as_str()).unwrap_or("");
+        if old_status != status {
+            let ev = json!({
+                "post_id": cid, "type": kind, "from": old_status, "to": status,
+                "actor_id": actor_uid, "actor_role": actor_role,
+            });
+            st.plugins.run_action("action.post.status_changed", &st.db, &ev.to_string()).await;
+        }
     }
     // 有效链接或发布状态变化时整体轮换静态目录：旧链接的静态页（含 .br）随旧目录一起退休，不会继续被 Nginx 直出。
     if let Some(c) = &saved {

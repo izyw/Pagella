@@ -880,6 +880,11 @@ async fn cmd_user(cfg: &Config, op: UserCmd) -> Result<()> {
             let slug = slugify_ascii(&name);
             let slug = if slug.is_empty() { format!("u-{}", random_hex(3)) } else { slug };
             let uid = repo::user_create(&db, &name, &slug, &mail, &hash, &role, &timezone).await?;
+            let engine = pagella_plugin::PluginEngine::new(cfg.usr_dir().join("plugins"), cfg.data_dir());
+            if engine.has_hook("action.user.created") {
+                let ev = serde_json::json!({"user_id": uid, "name": name, "role": role, "by_admin": true, "actor_id": 0});
+                engine.run_action("action.user.created", &db, &ev.to_string()).await;
+            }
             println!("✓ 已创建用户 {name}（id {uid}，角色 {role}）");
             Ok(())
         }

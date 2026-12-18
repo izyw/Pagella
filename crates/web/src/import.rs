@@ -1625,6 +1625,36 @@ pub async fn run_import(
             rep.contents_ignored += 1;
             continue;
         }
+        let created = if c.created_at > 0 { c.created_at } else { now() };
+        let modified = if c.modified_at >= created { c.modified_at } else { created };
+        let draft_status = match c.status.as_str() {
+            "publish" | "draft" | "hidden" | "waiting" => c.status.as_str(),
+            _ => "draft",
+        };
+        // 写路径入口：filter.post_input（入库前整条改写；未挂载时零开销返回原值）
+        let draft = crate::content_write::ContentDraft {
+            id: 0,
+            kind: kind.to_string(),
+            title: title_in.clone(),
+            slug: slug_in.clone(),
+            text: c.text.clone(),
+            status: draft_status.to_string(),
+            created_at: Some(created),
+            allow_comment: if c.allow_comment != 0 { 1 } else { 0 },
+            password: String::new(),
+            template: c.template.clone(),
+            sort_order: c.sort_order,
+            cover_media_id: None,
+            url_path: pagella_core::permalink::validate_custom_url_path(&c.url_path).unwrap_or_default(),
+            categories: c.categories.clone(),
+            tags: c.tags.clone(),
+            fields: c.fields.clone(),
+            author_id,
+            modified_at: modified,
+        };
+        let draft = crate::content_write::apply_post_input(st, draft).await;
+        let title_in = draft.title.trim().to_string();
+        let slug_in = draft.slug.trim().to_string();
         let mut slug = if slug_in.is_empty() { slugify_ascii(&title_in) } else { slugify_ascii(&slug_in) };
         if slug.is_empty() {
             slug = if c.source_id > 0 {
@@ -1651,7 +1681,7 @@ pub async fn run_import(
         let title_arg = json!({"post_id": 0, "title": title_in}).to_string();
         let title_out = st.plugins.run_filter("filter.title", db, &title_arg).await;
         let title = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title_in.clone());
-        let rendered = render_markdown(&c.text);
+        let rendered = render_markdown(&draft.text);
         let content_arg = json!({"post_id": 0, "html": rendered.html}).to_string();
         let content_out = st.plugins.run_filter("filter.content", db, &content_arg).await;
         let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
@@ -1659,33 +1689,26 @@ pub async fn run_import(
         let ex_arg = json!({"post_id": 0, "excerpt": ex_raw}).to_string();
         let ex_out = st.plugins.run_filter("filter.excerpt", db, &ex_arg).await;
         let excerpt = pagella_plugin::filter_field(&ex_out, "excerpt").unwrap_or(ex_raw);
-        let hh = html_hash(&c.text, &plugin_ids);
-        let created = if c.created_at > 0 { c.created_at } else { now() };
-        let modified = if c.modified_at >= created { c.modified_at } else { created };
-        let status = match c.status.as_str() {
-            "publish" | "draft" | "hidden" | "waiting" => c.status.as_str(),
-            _ => "draft",
-        };
-        let url_path = pagella_core::permalink::validate_custom_url_path(&c.url_path).unwrap_or_default();
+        let hh = html_hash(&draft.text, &plugin_ids);
         let input = repo::ContentInput {
             title,
             title_raw: title_in,
             slug: slug.clone(),
             r#type: kind.to_string(),
-            status: status.to_string(),
+            status: draft.status.clone(),
             author_id,
             created_at: created,
             modified_at: modified,
-            text: c.text.clone(),
+            text: draft.text.clone(),
             html,
             html_hash: hh,
             excerpt,
-            allow_comment: if c.allow_comment != 0 { 1 } else { 0 },
+            allow_comment: if draft.allow_comment != 0 { 1 } else { 0 },
             password: String::new(),
             template: c.template.clone(),
             sort_order: c.sort_order,
             cover_media_id: None,
-            url_path,
+            url_path: draft.url_path.clone(),
         };
         match repo::content_create(db, &input).await {
             Ok(new_id) => {
@@ -1693,31 +1716,41 @@ pub async fn run_import(
                 if c.source_id != 0 {
                     cid_map.insert(c.source_id, new_id);
                 }
-                if !c.fields.is_empty() {
-                    if let Ok(norm) = repo::normalize_fields(&c.fields) {
+                if !draft.fields.is_empty() {
+                    if let Ok(norm) = repo::normalize_fields(&draft.fields) {
                         if !norm.is_empty() {
                             let _ = repo::fields_set(db, new_id, &norm).await;
                         }
                     }
                 }
                 let mut mids: Vec<i64> = Vec::new();
-                for name in &c.categories {
+                for name in &draft.categories {
                     let name = name.trim();
                     if name.is_empty() {
                         continue;
                     }
-                    if let Ok(mid) = repo::meta_find_or_create(db, "category", name).await {
+                    if let Ok((mid, was_new)) = repo::meta_find_or_create_ex(db, "category", name).await {
+                        if was_new && st.plugins.has_hook("action.meta.created") {
+                            let slug = repo::meta_by_id(db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
+                            let ev = json!({"type": "category", "id": mid, "name": name, "slug": slug, "parent_id": 0});
+                            st.plugins.run_action("action.meta.created", db, &ev.to_string()).await;
+                        }
                         if !mids.contains(&mid) {
                             mids.push(mid);
                         }
                     }
                 }
-                for name in &c.tags {
+                for name in &draft.tags {
                     let name = name.trim();
                     if name.is_empty() {
                         continue;
                     }
-                    if let Ok(mid) = repo::meta_find_or_create(db, "tag", name).await {
+                    if let Ok((mid, was_new)) = repo::meta_find_or_create_ex(db, "tag", name).await {
+                        if was_new && st.plugins.has_hook("action.meta.created") {
+                            let slug = repo::meta_by_id(db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
+                            let ev = json!({"type": "tag", "id": mid, "name": name, "slug": slug, "parent_id": 0});
+                            st.plugins.run_action("action.meta.created", db, &ev.to_string()).await;
+                        }
                         if !mids.contains(&mid) {
                             mids.push(mid);
                         }

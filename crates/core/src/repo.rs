@@ -486,22 +486,68 @@ pub async fn slug_exists(db: &Db, r#type: &str, slug: &str, except_id: Option<i6
     })
 }
 
+/// 列表/搜索的可选过滤与排序（`filter.query_args` 钩子生效后的规范化参数）。
+/// 默认为空（include/exclude 空、sort 空），与历史查询完全等价。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct QueryArgs {
+    #[serde(default)]
+    pub include_ids: Vec<i64>,
+    #[serde(default)]
+    pub exclude_ids: Vec<i64>,
+    /// newest（默认）| oldest | views
+    #[serde(default)]
+    pub sort: String,
+}
+
+impl QueryArgs {
+    fn id_clause(&self, col: &str) -> String {
+        let mut sql = String::new();
+        if !self.include_ids.is_empty() {
+            let ids: Vec<String> = self.include_ids.iter().map(|i| i.to_string()).collect();
+            sql.push_str(&format!(" AND {col} IN ({})", ids.join(",")));
+        }
+        if !self.exclude_ids.is_empty() {
+            let ids: Vec<String> = self.exclude_ids.iter().map(|i| i.to_string()).collect();
+            sql.push_str(&format!(" AND {col} NOT IN ({})", ids.join(",")));
+        }
+        sql
+    }
+    fn order_by(&self, p: &str) -> String {
+        let (c, id, views) = (format!("{p}created_at"), format!("{p}id"), format!("{p}views"));
+        match self.sort.as_str() {
+            "oldest" => format!("{c} ASC, {id} ASC"),
+            "views" => format!("{views} DESC, {c} DESC, {id} DESC"),
+            _ => format!("{c} DESC, {id} DESC"),
+        }
+    }
+}
+
 pub async fn list_published(db: &Db, post_type: &str, limit: i64, offset: i64) -> Result<Vec<Content>> {
-    Ok(sqlx::query_as::<_, Content>(
-        "SELECT * FROM contents WHERE status = 'publish' AND type = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(post_type)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&db.pool)
-    .await?)
+    list_published_q(db, post_type, &QueryArgs::default(), limit, offset).await
+}
+
+pub async fn list_published_q(
+    db: &Db,
+    post_type: &str,
+    q: &QueryArgs,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Content>> {
+    let sql = format!(
+        "SELECT * FROM contents WHERE status = 'publish' AND type = ?{} ORDER BY {} LIMIT ? OFFSET ?",
+        q.id_clause("id"),
+        q.order_by("")
+    );
+    Ok(sqlx::query_as::<_, Content>(&sql).bind(post_type).bind(limit).bind(offset).fetch_all(&db.pool).await?)
 }
 
 pub async fn count_published(db: &Db, post_type: &str) -> Result<i64> {
-    let r = sqlx::query("SELECT COUNT(*) AS c FROM contents WHERE status = 'publish' AND type = ?")
-        .bind(post_type)
-        .fetch_one(&db.pool)
-        .await?;
+    count_published_q(db, post_type, &QueryArgs::default()).await
+}
+
+pub async fn count_published_q(db: &Db, post_type: &str, q: &QueryArgs) -> Result<i64> {
+    let sql = format!("SELECT COUNT(*) AS c FROM contents WHERE status = 'publish' AND type = ?{}", q.id_clause("id"));
+    let r = sqlx::query(&sql).bind(post_type).fetch_one(&db.pool).await?;
     Ok(r.try_get::<i64, _>("c")?)
 }
 
@@ -514,46 +560,67 @@ pub async fn list_pages(db: &Db) -> Result<Vec<Content>> {
 }
 
 pub async fn list_by_meta(db: &Db, meta_id: i64, limit: i64, offset: i64) -> Result<Vec<Content>> {
-    Ok(sqlx::query_as::<_, Content>(
-        "SELECT c.* FROM contents c JOIN relationships r ON r.cid = c.id WHERE r.mid = ? AND c.status = 'publish' AND c.type = 'post' ORDER BY c.created_at DESC, c.id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(meta_id)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&db.pool)
-    .await?)
+    list_by_meta_q(db, meta_id, &QueryArgs::default(), limit, offset).await
+}
+
+pub async fn list_by_meta_q(
+    db: &Db,
+    meta_id: i64,
+    q: &QueryArgs,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Content>> {
+    let sql = format!(
+        "SELECT c.* FROM contents c JOIN relationships r ON r.cid = c.id WHERE r.mid = ? AND c.status = 'publish' AND c.type = 'post'{} ORDER BY {} LIMIT ? OFFSET ?",
+        q.id_clause("c.id"),
+        q.order_by("c.")
+    );
+    Ok(sqlx::query_as::<_, Content>(&sql).bind(meta_id).bind(limit).bind(offset).fetch_all(&db.pool).await?)
 }
 
 pub async fn count_by_meta(db: &Db, meta_id: i64) -> Result<i64> {
-    let r = sqlx::query(
-        "SELECT COUNT(*) AS c FROM contents c JOIN relationships r ON r.cid = c.id WHERE r.mid = ? AND c.status = 'publish' AND c.type = 'post'",
-    )
-    .bind(meta_id)
-    .fetch_one(&db.pool)
-    .await?;
+    count_by_meta_q(db, meta_id, &QueryArgs::default()).await
+}
+
+pub async fn count_by_meta_q(db: &Db, meta_id: i64, q: &QueryArgs) -> Result<i64> {
+    let sql = format!(
+        "SELECT COUNT(*) AS c FROM contents c JOIN relationships r ON r.cid = c.id WHERE r.mid = ? AND c.status = 'publish' AND c.type = 'post'{}",
+        q.id_clause("c.id")
+    );
+    let r = sqlx::query(&sql).bind(meta_id).fetch_one(&db.pool).await?;
     Ok(r.try_get::<i64, _>("c")?)
 }
 
 pub async fn list_by_range(db: &Db, start: i64, end: i64, limit: i64, offset: i64) -> Result<Vec<Content>> {
-    Ok(sqlx::query_as::<_, Content>(
-        "SELECT * FROM contents WHERE status = 'publish' AND type = 'post' AND created_at >= ? AND created_at < ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    )
-    .bind(start)
-    .bind(end)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(&db.pool)
-    .await?)
+    list_by_range_q(db, start, end, &QueryArgs::default(), limit, offset).await
+}
+
+pub async fn list_by_range_q(
+    db: &Db,
+    start: i64,
+    end: i64,
+    q: &QueryArgs,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<Content>> {
+    let sql = format!(
+        "SELECT * FROM contents WHERE status = 'publish' AND type = 'post' AND created_at >= ? AND created_at < ?{} ORDER BY {} LIMIT ? OFFSET ?",
+        q.id_clause("id"),
+        q.order_by("")
+    );
+    Ok(sqlx::query_as::<_, Content>(&sql).bind(start).bind(end).bind(limit).bind(offset).fetch_all(&db.pool).await?)
 }
 
 pub async fn count_by_range(db: &Db, start: i64, end: i64) -> Result<i64> {
-    let r = sqlx::query(
-        "SELECT COUNT(*) AS c FROM contents WHERE status = 'publish' AND type = 'post' AND created_at >= ? AND created_at < ?",
-    )
-    .bind(start)
-    .bind(end)
-    .fetch_one(&db.pool)
-    .await?;
+    count_by_range_q(db, start, end, &QueryArgs::default()).await
+}
+
+pub async fn count_by_range_q(db: &Db, start: i64, end: i64, q: &QueryArgs) -> Result<i64> {
+    let sql = format!(
+        "SELECT COUNT(*) AS c FROM contents WHERE status = 'publish' AND type = 'post' AND created_at >= ? AND created_at < ?{}",
+        q.id_clause("id")
+    );
+    let r = sqlx::query(&sql).bind(start).bind(end).fetch_one(&db.pool).await?;
     Ok(r.try_get::<i64, _>("c")?)
 }
 
@@ -866,6 +933,11 @@ pub async fn set_rels(db: &Db, cid: i64, meta_ids: &[i64]) -> Result<()> {
 
 /// 按名称找或建 meta（文章提交时 `cats`/`tags` 是逗号分隔的名称列表）。
 pub async fn meta_find_or_create(db: &Db, r#type: &str, name: &str) -> Result<i64> {
+    Ok(meta_find_or_create_ex(db, r#type, name).await?.0)
+}
+
+/// 同 `meta_find_or_create`，额外返回本次是否新建（供 `action.meta.created` 使用）。
+pub async fn meta_find_or_create_ex(db: &Db, r#type: &str, name: &str) -> Result<(i64, bool)> {
     let name = name.trim();
     if name.is_empty() {
         bail!("名称为空");
@@ -881,9 +953,10 @@ pub async fn meta_find_or_create(db: &Db, r#type: &str, name: &str) -> Result<i6
         .fetch_optional(&db.pool)
         .await?
     {
-        return Ok(m.id);
+        return Ok((m.id, false));
     }
-    meta_create(db, name, &slug, r#type, "", 0).await
+    let id = meta_create(db, name, &slug, r#type, "", 0).await?;
+    Ok((id, true))
 }
 
 // ================= 评论 =================
@@ -1398,6 +1471,17 @@ pub async fn kv_delete(db: &Db, plugin_id: &str, key: &str) -> Result<()> {
 // ================= 搜索（FTS5 trigram；<3 字符回退 LIKE） =================
 
 pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<SearchHit>, i64)> {
+    search_args(db, q, &QueryArgs::default(), limit, offset).await
+}
+
+/// 带过滤/排序的搜索（`filter.query_args` 作用于 `kind = "search"`）。
+pub async fn search_args(
+    db: &Db,
+    q: &str,
+    args: &QueryArgs,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<SearchHit>, i64)> {
     let q = q.trim();
     if q.is_empty() {
         return Ok((vec![], 0));
@@ -1408,18 +1492,25 @@ pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<Se
         // 总数与取行合并为一条语句：CTE 里用 COUNT(*) OVER () 在 LIMIT/OFFSET 之前算出全部命中数；
         // 外层再按 rowid 回表调用 snippet()（FTS5 的 snippet 不能与窗口函数出现在同一层查询，
         // 拆成「内层窗口计数 + 外层取片段」才能一条 SQL 同时拿到分页行与总数）。
-        let rows = sqlx::query(
+        let idc = args.id_clause("c.id");
+        let order = match args.sort.as_str() {
+            "oldest" => "m.created_at ASC, m.id ASC",
+            "views" => "m.views DESC, m.created_at DESC, m.id DESC",
+            _ => "m.created_at DESC, m.id DESC",
+        };
+        let sql = format!(
             "WITH m AS ( \
-               SELECT c.id AS id, c.title AS title, c.slug AS slug, c.created_at AS created_at, c.excerpt AS excerpt, c.comments_num AS comments_num, \
+               SELECT c.id AS id, c.title AS title, c.slug AS slug, c.created_at AS created_at, c.views AS views, c.excerpt AS excerpt, c.comments_num AS comments_num, \
                       post_fts.rowid AS rid, rank, COUNT(*) OVER () AS total \
                FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
-               WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post' \
+               WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{idc} \
              ) \
              SELECT m.id AS id, m.title AS title, m.slug AS slug, m.created_at AS created_at, m.excerpt AS excerpt, m.comments_num AS comments_num, \
                     m.total AS total, snippet(post_fts, 1, '<mark>', '</mark>', '…', 16) AS snip \
              FROM m JOIN post_fts ON post_fts.rowid = m.rid \
-             ORDER BY m.rank LIMIT ? OFFSET ?",
-        )
+             ORDER BY {order} LIMIT ? OFFSET ?"
+        );
+        let rows = sqlx::query(&sql)
         .bind(&match_expr)
         .bind(limit)
         .bind(offset)
@@ -1444,9 +1535,10 @@ pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<Se
         }
         let total = match total {
             Some(t) => t,
-            None if offset > 0 => sqlx::query_scalar::<_, i64>(
-                "SELECT COUNT(*) FROM post_fts JOIN contents c ON c.id = post_fts.rowid WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'",
-            )
+            None if offset > 0 => sqlx::query_scalar::<_, i64>(&format!(
+                "SELECT COUNT(*) FROM post_fts JOIN contents c ON c.id = post_fts.rowid WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{}",
+                args.id_clause("c.id")
+            ))
             .bind(&match_expr)
             .fetch_one(&db.pool)
             .await
@@ -1456,17 +1548,19 @@ pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<Se
         Ok((hits, total))
     } else {
         let pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-        let total: i64 = sqlx::query(
-            "SELECT COUNT(*) AS c FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')",
-        )
+        let idc = args.id_clause("id");
+        let total: i64 = sqlx::query(&format!(
+            "SELECT COUNT(*) AS c FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\'){idc}"
+        ))
         .bind(&pat)
         .bind(&pat)
         .fetch_one(&db.pool)
         .await?
         .try_get("c")?;
-        let rows = sqlx::query_as::<_, Content>(
-            "SELECT * FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\') ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-        )
+        let rows = sqlx::query_as::<_, Content>(&format!(
+            "SELECT * FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\'){idc} ORDER BY {} LIMIT ? OFFSET ?",
+            args.order_by("")
+        ))
         .bind(&pat)
         .bind(&pat)
         .bind(limit)

@@ -45,6 +45,10 @@ pub(crate) struct Actx {
     pub csrf: String,
     pub csrf_cookie: String,
     pub set_cookies: Vec<String>,
+    /// filter.admin_head / admin_footer / admin_menu 在 dispatch 阶段求值后暂存，layout() 同步拼装。
+    pub plugin_head: String,
+    pub plugin_footer: String,
+    pub plugin_menu: String,
 }
 
 impl Actx {
@@ -274,17 +278,23 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
         csrf = a.form_hidden(),
     );
     let flash = a.flash();
+    let mut nav_all = nav;
+    if !a.plugin_menu.is_empty() {
+        nav_all.push_str(&format!("<hr><p class=\"side-group\">扩展</p>{}", a.plugin_menu));
+    }
     format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella 后台</title><link rel=\"stylesheet\" href=\"/assets/admin/admin.css\"><script src=\"/assets/admin/admin.js\" defer nonce=\"{n}\"></script></head><body class=\"admin\"><a class=\"skip\" href=\"#main\">跳到主内容</a><aside class=\"side\"><div class=\"side-brand\"><span class=\"bn\">纸墨</span><span class=\"bv\">Pagella {ver}</span></div><nav aria-label=\"后台导航\">{nav}</nav></aside><div class=\"admin-main\"><header class=\"topbar\"><h1>{t}</h1>{new_post}{toggle}{userbtn}</header><main class=\"content\" id=\"main\">{flash}{body}</main></div></body></html>",
+        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella 后台</title><link rel=\"stylesheet\" href=\"/assets/admin/admin.css\"><script src=\"/assets/admin/admin.js\" defer nonce=\"{n}\"></script>{phead}</head><body class=\"admin\"><a class=\"skip\" href=\"#main\">跳到主内容</a><aside class=\"side\"><div class=\"side-brand\"><span class=\"bn\">纸墨</span><span class=\"bv\">Pagella {ver}</span></div><nav aria-label=\"后台导航\">{nav}</nav></aside><div class=\"admin-main\"><header class=\"topbar\"><h1>{t}</h1>{new_post}{toggle}{userbtn}</header><main class=\"content\" id=\"main\">{flash}{body}</main></div>{pfoot}</body></html>",
         t = esc(title),
         n = esc(&a.nonce),
         ver = esc(APP_VERSION),
         new_post = new_post,
         toggle = THEME_TOGGLE,
         userbtn = userbtn,
-        nav = nav,
+        nav = nav_all,
         flash = flash,
         body = body,
+        phead = a.plugin_head,
+        pfoot = a.plugin_footer,
     )
 }
 
@@ -387,6 +397,9 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         csrf,
         csrf_cookie,
         set_cookies,
+        plugin_head: String::new(),
+        plugin_footer: String::new(),
+        plugin_menu: String::new(),
     };
 
     // 非认证类 POST：统一校验 CSRF
@@ -400,6 +413,10 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         }
     }
 
+    // 后台界面类钩子（filter.admin_head / admin_footer / admin_menu）：仅已登录会话求值一次
+    if a.user.is_some() {
+        inject_admin_chrome(&mut a).await;
+    }
     let r: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     // 插件扩展页：/admin/ext/{plugin_id}/{path...}（admin.page 钩子）
     if r.first() == Some(&"ext") && r.len() >= 2 {
@@ -567,6 +584,14 @@ fn login_page(a: &Actx) -> Response {
         "2" => "<p class=\"flash err\">失败次数过多，已临时锁定 15 分钟。</p>",
         "3" => "<p class=\"flash err\">表单校验失败，请重试。</p>",
         "4" => "<p class=\"flash err\">服务繁忙，请稍后再试。</p>",
+        "denied" => {
+            let r = a.query.get("r").map(|s| s.as_str()).unwrap_or("").trim().chars().take(100).collect::<String>();
+            if r.is_empty() {
+                "<p class=\"flash err\">登录被拒绝。</p>"
+            } else {
+                return login_denied_page(a, &r);
+            }
+        }
         _ => "",
     };
     let body = format!(
@@ -578,7 +603,41 @@ fn login_page(a: &Actx) -> Response {
     a.auth_page("登录", &body)
 }
 
-async fn issue_session(st: &AppState, uid: i64, ip: &str, ua: &str) -> (String, String) {
+/// 签发会话；`stage` = "password"（密码通过后）或 "twofa"（二次验证通过后）。
+/// filter.login 可拒绝登录（返回 Err(reason)），拒绝时不写会话；钩子未挂载时行为不变。
+async fn issue_session(
+    st: &AppState,
+    uid: i64,
+    ip: &str,
+    ua: &str,
+    stage: &str,
+) -> Result<(String, String), String> {
+    if st.plugins.has_hook("filter.login") {
+        let u = repo::user_by_id(&st.db, uid).await.ok().flatten();
+        let name = u.as_ref().map(|x| x.name.clone()).unwrap_or_default();
+        let role = u.as_ref().map(|x| x.role.clone()).unwrap_or_default();
+        let twofa = u.as_ref().map(|x| x.totp_enabled != 0).unwrap_or(false);
+        let input = json!({
+            "user_id": uid, "name": name, "role": role, "ip_prefix": ip,
+            "twofa_enabled": twofa, "stage": stage,
+        })
+        .to_string();
+        let out = st.plugins.run_filter("filter.login", &st.db, &input).await;
+        if out != input {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
+                if v.get("action").and_then(|x| x.as_str()) == Some("deny") {
+                    let reason: String = v
+                        .get("reason")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(100)
+                        .collect();
+                    return Err(reason);
+                }
+            }
+        }
+    }
     let sid = random_hex(32);
     let id_hash = sha256_hex(sid.as_bytes());
     let ttl_days = st.cfg.security.session_ttl_days.max(1) as i64;
@@ -586,7 +645,99 @@ async fn issue_session(st: &AppState, uid: i64, ip: &str, ua: &str) -> (String, 
     let ua_short: String = ua.chars().take(200).collect();
     let _ = repo::session_insert(&st.db, &id_hash, uid, expires, ip, &ua_short).await;
     let cookie = set_cookie(SID_COOKIE, &sid, Some(ttl_days * 86400), true);
-    (id_hash, cookie)
+    Ok((id_hash, cookie))
+}
+
+/// 登录被 filter.login 拒绝时的提示页（错误原因按纯文本转义）。
+fn login_denied_page(a: &Actx, reason: &str) -> Response {
+    let body = format!(
+        "<p class=\"flash err\">登录被拒绝：{}</p><p><a class=\"btn\" href=\"/admin/login\">返回登录</a></p>",
+        esc(reason)
+    );
+    a.auth_page("登录被拒绝", &body)
+}
+
+async fn emit_login_failed(a: &Actx, name: &str, reason: &str) {
+    if a.st.plugins.has_hook("action.user.login_failed") {
+        let ev = json!({"name": name, "ip_prefix": a.ip, "reason": reason});
+        a.st.plugins.run_action("action.user.login_failed", &a.st.db, &ev.to_string()).await;
+    }
+}
+
+async fn emit_user_updated(a: &Actx, uid: i64, changed: &[&str]) {
+    if changed.is_empty() || !a.st.plugins.has_hook("action.user.updated") {
+        return;
+    }
+    let ev = json!({"user_id": uid, "changed": changed, "actor_id": a.uid()});
+    a.st.plugins.run_action("action.user.updated", &a.st.db, &ev.to_string()).await;
+}
+
+/// 求值后台界面类钩子并暂存到 Actx（无对应钩子时零开销直接返回）。
+async fn inject_admin_chrome(a: &mut Actx) {
+    let st = a.st.clone();
+    let has_head = st.plugins.has_hook("filter.admin_head");
+    let has_foot = st.plugins.has_hook("filter.admin_footer");
+    let has_menu = st.plugins.has_hook("filter.admin_menu");
+    if !has_head && !has_foot && !has_menu {
+        return;
+    }
+    let uid = a.uid();
+    let role = a.role().to_string();
+    if has_head {
+        let input = json!({"path": a.path, "user_id": uid, "role": role}).to_string();
+        let out = st.plugins.run_filter("filter.admin_head", &st.db, &input).await;
+        if let Some(h) = pagella_plugin::filter_field(&out, "html") {
+            if h.len() <= 128 * 1024 {
+                a.plugin_head = h;
+            }
+        }
+    }
+    if has_foot {
+        let input = json!({"path": a.path, "user_id": uid, "role": role}).to_string();
+        let out = st.plugins.run_filter("filter.admin_footer", &st.db, &input).await;
+        if let Some(h) = pagella_plugin::filter_field(&out, "html") {
+            if h.len() <= 128 * 1024 {
+                a.plugin_footer = h;
+            }
+        }
+    }
+    if has_menu {
+        let input = json!({"user_id": uid, "role": role}).to_string();
+        let out = st.plugins.run_filter("filter.admin_menu", &st.db, &input).await;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
+            if let Some(items) = v.get("items").and_then(|x| x.as_array()) {
+                let mut list: Vec<(i64, String, String)> = Vec::new();
+                for it in items {
+                    let label: String = it
+                        .get("label")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(20)
+                        .collect();
+                    let href = it.get("href").and_then(|x| x.as_str()).unwrap_or("");
+                    let order = it.get("order").and_then(|x| x.as_i64()).unwrap_or(100);
+                    let Some(rest) = href.strip_prefix("/admin/ext/") else { continue };
+                    let Some((pid, tail)) = rest.split_once('/') else { continue };
+                    if label.is_empty() || !pagella_plugin::is_valid_id(pid) || tail.is_empty() {
+                        continue;
+                    }
+                    if href.chars().any(|c| matches!(c, '"' | '\'' | '<' | '>' | ' ')) {
+                        continue;
+                    }
+                    list.push((order, label, href.to_string()));
+                }
+                list.sort_by_key(|x| x.0);
+                list.truncate(10);
+                let mut html = String::new();
+                for (_, label, href) in list {
+                    html.push_str(&format!("<a href=\"{}\">{}</a>", esc(&href), esc(&label)));
+                }
+                a.plugin_menu = html;
+            }
+        }
+    }
 }
 
 /// 用户名全局维度的登录失败锁定阈值（防多 IP 换着打同一个账号；单 IP 维度仍为 5 次）。
@@ -627,9 +778,11 @@ async fn login_submit(a: &mut Actx) -> Response {
     let key = format!("login:{}:{}", a.ip, uname_lower);
     let user_key = format!("login_user:{}", uname_lower);
     if a.st.login_is_locked(&key) || a.st.login_is_locked_max(&user_key, LOGIN_USER_FAIL_MAX) {
+        emit_login_failed(a, &username, "locked").await;
         return a.redirect("/admin/login?e=2");
     }
     if !a.st.rate_limit(&format!("login_ip:{}", a.ip), 30, 900) {
+        emit_login_failed(a, &username, "locked").await;
         return a.redirect("/admin/login?e=2");
     }
     let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -639,6 +792,7 @@ async fn login_submit(a: &mut Actx) -> Response {
             a.st.login_record_fail(&key);
             a.st.login_record_fail(&user_key);
             let _ = repo::audit(&a.st.db, 0, "login.failed", &username, &a.ip, "用户不存在").await;
+            emit_login_failed(a, &username, "bad_password").await;
             return a.redirect("/admin/login?e=1");
         }
     };
@@ -653,16 +807,20 @@ async fn login_submit(a: &mut Actx) -> Response {
         let _ = repo::audit(&a.st.db, user.id, "login.failed", &username, &a.ip, "密码错误").await;
         if n >= 5 {
             let _ = repo::audit(&a.st.db, user.id, "login.locked", &username, &a.ip, "15 分钟内 5 次失败").await;
+            emit_login_failed(a, &user.name, "locked").await;
             return a.redirect("/admin/login?e=2");
         }
         if nu >= LOGIN_USER_FAIL_MAX {
             let _ = repo::audit(&a.st.db, user.id, "login.locked", &username, &a.ip, "15 分钟内多来源累计失败，账号临时锁定").await;
+            emit_login_failed(a, &user.name, "locked").await;
             return a.redirect("/admin/login?e=2");
         }
+        emit_login_failed(a, &user.name, "bad_password").await;
         return a.redirect("/admin/login?e=1");
     }
     if user.activated == 0 || user.role == "visitor" {
         let _ = repo::audit(&a.st.db, user.id, "login.failed", &username, &a.ip, "账号未激活或无后台权限").await;
+        emit_login_failed(a, &user.name, "denied").await;
         return a.redirect("/admin/login?e=1");
     }
     a.st.login_clear(&key);
@@ -672,7 +830,15 @@ async fn login_submit(a: &mut Actx) -> Response {
         a.set_cookies.push(set_cookie(TWOFA_COOKIE, &ticket, Some(300), true));
         return a.redirect("/admin/2fa");
     }
-    let (_id_hash, cookie) = issue_session(&a.st, user.id, &a.ip, &ua).await;
+    let (_id_hash, cookie) = match issue_session(&a.st, user.id, &a.ip, &ua, "password").await {
+        Ok(v) => v,
+        Err(reason) => {
+            let _ = repo::audit(&a.st.db, user.id, "login.denied", &user.name, &a.ip, &reason).await;
+            emit_login_failed(a, &user.name, "denied").await;
+            let qs = encode_query(&[("e", "denied"), ("r", &reason)]);
+            return a.redirect(&format!("/admin/login?{qs}"));
+        }
+    };
     a.set_cookies.push(cookie);
     let _ = repo::user_touch_login(&a.st.db, user.id).await;
     a.audit("login.success", &user.name, "密码登录").await;
@@ -728,10 +894,19 @@ async fn twofa_submit(a: &mut Actx) -> Response {
     }
     if !ok {
         let _ = repo::audit(&a.st.db, uid, "login.failed", &user.name, &a.ip, "2FA 验证失败").await;
+        emit_login_failed(a, &user.name, "twofa_failed").await;
         return a.redirect("/admin/2fa?e=1");
     }
     let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let (_h, cookie) = issue_session(&a.st, uid, &a.ip, &ua).await;
+    let (_h, cookie) = match issue_session(&a.st, uid, &a.ip, &ua, "twofa").await {
+        Ok(v) => v,
+        Err(reason) => {
+            let _ = repo::audit(&a.st.db, uid, "login.denied", &user.name, &a.ip, &reason).await;
+            emit_login_failed(a, &user.name, "denied").await;
+            let qs = encode_query(&[("e", "denied"), ("r", &reason)]);
+            return a.redirect(&format!("/admin/login?{qs}"));
+        }
+    };
     a.set_cookies.push(cookie);
     a.set_cookies.push(clear_cookie(TWOFA_COOKIE));
     let _ = repo::user_touch_login(&a.st.db, uid).await;
@@ -754,6 +929,12 @@ async fn logout(a: &mut Actx) -> Response {
     }
     if let Some(h) = &a.sid_hash {
         let _ = repo::session_delete(&a.st.db, h).await;
+    }
+    let uid = a.uid();
+    if uid > 0 && a.st.plugins.has_hook("action.user.logout") {
+        a.st.plugins
+            .run_action("action.user.logout", &a.st.db, &json!({"user_id": uid}).to_string())
+            .await;
     }
     a.set_cookies.push(clear_cookie(SID_COOKIE));
     a.redirect("/admin/login?m=loggedout")
@@ -1282,7 +1463,15 @@ async fn profile_save(a: &mut Actx) -> Response {
     } else {
         return a.message_page("保存失败", "时区非法：需要 IANA 名称，如 Asia/Shanghai。");
     };
+    let mut changed: Vec<&str> = Vec::new();
+    if mail != user.mail {
+        changed.push("email");
+    }
+    if screen_name != user.screen_name || url != user.url || timezone != user.timezone {
+        changed.push("profile");
+    }
     let _ = repo::user_update(&a.st.db, user.id, &screen_name, &mail, &url, &timezone, &user.role).await;
+    emit_user_updated(a, user.id, &changed).await;
     a.audit("user.update", &user.name, "修改个人资料").await;
     a.redirect("/admin/profile?m=saved")
 }
@@ -1325,6 +1514,7 @@ async fn profile_password(a: &mut Actx) -> Response {
     if let Some(h) = &a.sid_hash {
         let _ = repo::session_delete_user(&a.st.db, user.id, Some(h)).await;
     }
+    emit_user_updated(a, user.id, &["password"]).await;
     a.audit("user.password", &user.name, "自行修改密码").await;
     a.redirect("/admin/profile?m=saved")
 }
@@ -1387,6 +1577,7 @@ async fn twofa_confirm_post(a: &mut Actx) -> Response {
         .unwrap_or_else(|e| e.into_inner())
         .pending_2fa
         .remove(&user.id);
+    emit_user_updated(a, user.id, &["twofa"]).await;
     a.audit("user.2fa.enable", &user.name, "启用 TOTP").await;
     // 重新读取用户后展示恢复码
     let fresh = repo::user_by_id(&a.st.db, user.id).await.ok().flatten();
@@ -1405,6 +1596,9 @@ async fn twofa_confirm_post(a: &mut Actx) -> Response {
         csrf: a.csrf.clone(),
         csrf_cookie: a.csrf_cookie.clone(),
         set_cookies: std::mem::take(&mut a.set_cookies),
+        plugin_head: a.plugin_head.clone(),
+        plugin_footer: a.plugin_footer.clone(),
+        plugin_menu: a.plugin_menu.clone(),
     };
     let resp = profile_page(&a2, Some(&codes), None).await;
     a.set_cookies = std::mem::take(&mut a2.set_cookies);
@@ -1470,6 +1664,9 @@ async fn token_create_post(a: &mut Actx) -> Response {
         csrf: a.csrf.clone(),
         csrf_cookie: a.csrf_cookie.clone(),
         set_cookies: std::mem::take(&mut a.set_cookies),
+        plugin_head: a.plugin_head.clone(),
+        plugin_footer: a.plugin_footer.clone(),
+        plugin_menu: a.plugin_menu.clone(),
     };
     let resp = profile_page(&a2, None, Some(&token)).await;
     a.set_cookies = std::mem::take(&mut a2.set_cookies);
@@ -1505,6 +1702,7 @@ async fn twofa_disable_post(a: &mut Actx) -> Response {
     }
     let _ = repo::user_set_totp(&a.st.db, user.id, "", false).await;
     let _ = repo::recovery_codes_replace(&a.st.db, user.id, &[]).await;
+    emit_user_updated(a, user.id, &["twofa"]).await;
     a.audit("user.2fa.disable", &user.name, "停用 TOTP").await;
     a.redirect("/admin/profile?m=disabled")
 }

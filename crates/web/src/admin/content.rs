@@ -338,8 +338,33 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     } else {
         format!("新建{}", if kind == "post" { "文章" } else { "页面" })
     };
+    // 插件编辑页表单区：filter.admin_post_form，输出过 ammonia 清洗、≤32KB。
+    let mut form_panels = String::new();
+    if a.st.plugins.has_hook("filter.admin_post_form") {
+        let flds: Vec<serde_json::Value> = field_src
+            .iter()
+            .filter(|(n, _)| !n.trim().is_empty())
+            .map(|(n, v)| json!({"name": n, "value": v}))
+            .collect();
+        let in_json = json!({"kind": kind, "content_id": id_val, "status": &status, "fields": flds}).to_string();
+        let out = a.st.plugins.run_filter("filter.admin_post_form", &a.st.db, &in_json).await;
+        if out != in_json {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) {
+                if let Some(html) = v.get("html").and_then(|x| x.as_str()) {
+                    if !html.trim().is_empty() && html.len() <= 32768 {
+                        let clean = pagella_render::sanitize(html);
+                        if !clean.trim().is_empty() {
+                            form_panels = format!(
+                                "<details class=\"card plugin-panel\"><summary>扩展</summary>{clean}</details>"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     let body = format!(
-        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details><details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details>{form_panels}<div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"/admin/{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
         csrf = a.form_hidden(),
         id = id_val,
         kind = kind,
@@ -368,6 +393,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         field_rows = field_rows,
         rev_link = rev_link,
         del_form = del_form,
+        form_panels = form_panels,
     );
     a.admin_page(&heading, section, &body)
 }
@@ -660,19 +686,46 @@ pub(super) async fn meta_save(a: &mut Actx) -> Response {
     };
     let description = a.f(&form, "description").trim().to_string();
     let sort_order: i64 = a.f(&form, "sort_order").trim().parse().unwrap_or(0);
-    let res = if id > 0 {
-        let m = repo::meta_by_id(&a.st.db, id).await.ok().flatten();
+    let old = if id > 0 { repo::meta_by_id(&a.st.db, id).await.ok().flatten() } else { None };
+    let mut meta_changed: Vec<&'static str> = Vec::new();
+    let new_id = if id > 0 {
         let slug_final = if slug.is_empty() {
-            m.map(|x| x.slug).unwrap_or_default()
+            old.as_ref().map(|x| x.slug.clone()).unwrap_or_default()
         } else {
-            slug
+            slug.clone()
         };
-        repo::meta_update(&a.st.db, id, &name, &slug_final, &description, sort_order).await
+        if let Some(o) = &old {
+            if o.name != name {
+                meta_changed.push("name");
+            }
+            if o.slug != slug_final {
+                meta_changed.push("slug");
+            }
+            if o.description != description {
+                meta_changed.push("description");
+            }
+            if o.sort_order != sort_order {
+                meta_changed.push("sort_order");
+            }
+        }
+        if let Err(e) = repo::meta_update(&a.st.db, id, &name, &slug_final, &description, sort_order).await {
+            return a.message_page("保存失败", &format!("{e:#}"));
+        }
+        id
     } else {
-        repo::meta_create(&a.st.db, &name, &slug, mtype, &description, sort_order).await.map(|_| ())
+        match repo::meta_create(&a.st.db, &name, &slug, mtype, &description, sort_order).await {
+            Ok(nid) => nid,
+            Err(e) => return a.message_page("保存失败", &format!("{e:#}")),
+        }
     };
-    if let Err(e) = res {
-        return a.message_page("保存失败", &format!("{e:#}"));
+    if id > 0 {
+        if !meta_changed.is_empty() && a.st.plugins.has_hook("action.meta.updated") {
+            let ev = json!({"type": mtype, "id": id, "changed": meta_changed});
+            a.st.plugins.run_action("action.meta.updated", &a.st.db, &ev.to_string()).await;
+        }
+    } else if a.st.plugins.has_hook("action.meta.created") {
+        let ev = json!({"type": mtype, "id": new_id, "name": name, "slug": slug, "parent_id": 0});
+        a.st.plugins.run_action("action.meta.created", &a.st.db, &ev.to_string()).await;
     }
     let _ = a.st.bump_epoch().await;
     a.audit("meta.update", &name, &format!("type={mtype} id={id}")).await;
@@ -690,6 +743,10 @@ pub(super) async fn meta_delete(a: &mut Actx, id: i64) -> Response {
     let _ = repo::meta_delete(&a.st.db, id).await;
     let _ = a.st.bump_epoch().await;
     a.audit("meta.delete", &m.name, &format!("type={} id={id}", m.r#type)).await;
+    if a.st.plugins.has_hook("action.meta.deleted") {
+        let ev = json!({"type": m.r#type, "id": m.id, "name": m.name});
+        a.st.plugins.run_action("action.meta.deleted", &a.st.db, &ev.to_string()).await;
+    }
     a.st.spawn_static_rebuild();
     a.redirect("/admin/metas?m=deleted")
 }
@@ -794,6 +851,10 @@ pub(super) async fn comment_status(a: &mut Actx, id: i64) -> Response {
     let _ = repo::comment_set_status(&a.st.db, id, &st_new).await;
     let _ = repo::recompute_comments_num(&a.st.db, c.cid).await;
     a.audit("comment.status", &format!("comment#{id}"), &format!("{} → {st_new}", c.status)).await;
+    if c.status != st_new && a.st.plugins.has_hook("action.comment.status_changed") {
+        let ev = json!({"comment_id": id, "post_id": c.cid, "from": c.status, "to": st_new});
+        a.st.plugins.run_action("action.comment.status_changed", &a.st.db, &ev.to_string()).await;
+    }
     if st_new == "approved" {
         a.st
             .plugins
@@ -821,6 +882,10 @@ pub(super) async fn comment_delete(a: &mut Actx, id: i64) -> Response {
     let _ = repo::comment_delete(&a.st.db, id).await;
     let _ = repo::recompute_comments_num(&a.st.db, c.cid).await;
     a.audit("comment.delete", &format!("comment#{id}"), &format!("cid={}", c.cid)).await;
+    if a.st.plugins.has_hook("action.comment.deleted") {
+        let ev = json!({"comment_id": id, "post_id": c.cid, "parent_id": c.parent_id});
+        a.st.plugins.run_action("action.comment.deleted", &a.st.db, &ev.to_string()).await;
+    }
     crate::public::invalidate_after_comment_change(&a.st, c.cid).await;
     a.redirect("/admin/comments?m=deleted")
 }
@@ -950,6 +1015,10 @@ pub(super) async fn media_delete(a: &mut Actx, id: i64) -> Response {
     crate::media::remove_files(&a.st, &m.path, &m.variants);
     let _ = repo::media_delete(&a.st.db, id).await;
     a.audit("media.delete", &m.path, &format!("id={id}")).await;
+    if a.st.plugins.has_hook("action.media.deleted") {
+        let ev = json!({"media_id": id, "path": m.path});
+        a.st.plugins.run_action("action.media.deleted", &a.st.db, &ev.to_string()).await;
+    }
     a.redirect("/admin/media?m=deleted")
 }
 
@@ -1093,6 +1162,10 @@ pub(super) async fn user_save(a: &mut Actx) -> Response {
         let _ = repo::user_update(&a.st.db, uid, &screen_name, &mail, &url, &tz, &role).await;
         let _ = sqlx::query("UPDATE users SET activated = ? WHERE id = ?").bind(if activated { 1i64 } else { 0 }).bind(uid).execute(&a.st.db.pool).await;
         a.audit("user.create", &name, &format!("uid={uid} role={role}")).await;
+        if a.st.plugins.has_hook("action.user.created") {
+            let ev = json!({"user_id": uid, "name": name, "role": role, "by_admin": true, "actor_id": a.uid()});
+            a.st.plugins.run_action("action.user.created", &a.st.db, &ev.to_string()).await;
+        }
         a.redirect("/admin/users?m=created")
     } else {
         let Some(target) = repo::user_by_id(&a.st.db, id).await.ok().flatten() else {
@@ -1113,6 +1186,16 @@ pub(super) async fn user_save(a: &mut Actx) -> Response {
         let _ = repo::user_update(&a.st.db, id, &screen_name, &mail, &url, &tz, &role).await;
         let _ = sqlx::query("UPDATE users SET activated = ? WHERE id = ?").bind(if activated { 1i64 } else { 0 }).bind(id).execute(&a.st.db.pool).await;
         let mut detail = format!("uid={id} role={role}");
+        let mut changed: Vec<&str> = Vec::new();
+        if target.role != role {
+            changed.push("role");
+        }
+        if target.mail != mail {
+            changed.push("email");
+        }
+        if target.screen_name != screen_name || target.url != url || target.timezone != tz {
+            changed.push("profile");
+        }
         if !pw.trim().is_empty() {
             if pw.len() < 10 || password_is_weak(&pw) {
                 return a.message_page("保存失败", "新密码至少 10 位且不能是弱口令。");
@@ -1125,8 +1208,10 @@ pub(super) async fn user_save(a: &mut Actx) -> Response {
             let _ = repo::session_delete_user(&a.st.db, id, except.as_deref()).await;
             a.audit("user.password", &target.name, "管理员重置密码").await;
             detail.push_str(" + 重置密码");
+            changed.push("password");
         }
         a.audit("user.update", &target.name, &detail).await;
+        emit_user_updated(a, id, &changed).await;
         a.redirect("/admin/users?m=saved")
     }
 }
@@ -1153,6 +1238,10 @@ pub(super) async fn user_delete(a: &mut Actx, id: i64) -> Response {
     let _ = repo::user_delete(&a.st.db, id).await;
     let _ = repo::session_delete_user(&a.st.db, id, None).await;
     a.audit("user.delete", &target.name, &format!("uid={id}")).await;
+    if a.st.plugins.has_hook("action.user.deleted") {
+        let ev = json!({"user_id": id, "name": target.name, "actor_id": a.uid()});
+        a.st.plugins.run_action("action.user.deleted", &a.st.db, &ev.to_string()).await;
+    }
     a.redirect("/admin/users?m=deleted")
 }
 
@@ -1248,6 +1337,10 @@ pub(super) async fn theme_delete(a: &mut Actx, slug: &str) -> Response {
     match a.st.themes.delete_theme(slug, &active) {
         Ok(()) => {
             a.audit("theme.delete", slug, "删除用户主题").await;
+            if a.st.plugins.has_hook("action.theme.deleted") {
+                let ev = json!({"slug": slug});
+                a.st.plugins.run_action("action.theme.deleted", &a.st.db, &ev.to_string()).await;
+            }
             a.redirect("/admin/themes?m=deleted")
         }
         Err(e) => a.message_page("删除失败", &format!("{e:#}")),
@@ -1268,6 +1361,11 @@ pub(super) async fn theme_upload(a: &mut Actx) -> Response {
     match a.st.themes.import_zip(&file.data) {
         Ok(slug) => {
             a.audit("theme.upload", &slug, "zip 导入").await;
+            if a.st.plugins.has_hook("action.theme.installed") {
+                let version = a.st.themes.read_manifest(&slug).map(|m| m.version).unwrap_or_default();
+                let ev = json!({"slug": slug, "version": version, "source": "upload"});
+                a.st.plugins.run_action("action.theme.installed", &a.st.db, &ev.to_string()).await;
+            }
             a.redirect("/admin/themes?m=uploaded_theme")
         }
         Err(e) => a.message_page("上传失败", &format!("{e:#}")),
@@ -1499,10 +1597,10 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
         ));
     }
     if cards.is_empty() {
-        cards.push_str("<div class=\"card\"><p class=\"muted\">未发现插件。内置插件位于 share/plugins，用户插件位于数据目录 plugins/。</p></div>");
+        cards.push_str("<div class=\"card\"><p class=\"muted\">未发现插件。内置插件与用户插件均位于 usr/plugins/。</p></div>");
     }
     let body = format!(
-        "<div class=\"card\"><h2>上传插件（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于数据目录 plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p><form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传插件</button></form></div>{cards}",
+        "<div class=\"card\"><h2>上传插件（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于 usr/plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p><form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传插件</button></form></div>{cards}",
         csrf = a.form_hidden(),
         cards = cards
     );
@@ -2226,8 +2324,10 @@ pub(super) async fn tools_restore(a: &mut Actx) -> Response {
     // 恢复后备份里的选项可能覆盖了会话表，但当前会话已在 sessions 里被清空——为当前管理员补发新会话
     if let Some(user) = a.user().cloned() {
         let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        let (_h, cookie) = issue_session(&a.st, user.id, &a.ip, &ua).await;
-        a.set_cookies.push(cookie);
+        match issue_session(&a.st, user.id, &a.ip, &ua, "restore").await {
+            Ok((_h, cookie)) => a.set_cookies.push(cookie),
+            Err(_) => {}
+        }
         let _ = repo::audit(&a.st.db, user.id, "backup.restore", &name, &a.ip, "恢复备份并清空会话").await;
     }
     let _ = crate::static_pages::rotate_to_old(&a.st);

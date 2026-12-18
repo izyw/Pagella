@@ -55,6 +55,95 @@ fn html_cache_control(route: &Route) -> &'static str {
     }
 }
 
+enum RouteDecision {
+    Continue,
+    Rewrite(String),
+    Respond(Response),
+}
+
+/// `filter.route`：裁决型 filter（fail-open）。输出 `continue`（缺省）/ `rewrite`/`respond`。
+async fn run_route_filter(st: &Arc<AppState>, method: &Method, path: &str, query: &str) -> RouteDecision {
+    let input = serde_json::json!({"method": method.as_str(), "path": path, "query": query}).to_string();
+    let out = st.plugins.run_filter("filter.route", &st.db, &input).await;
+    if out == input || out.is_empty() {
+        return RouteDecision::Continue;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&out) else {
+        return RouteDecision::Continue;
+    };
+    match v.get("action").and_then(|x| x.as_str()).unwrap_or("continue") {
+        "rewrite" => {
+            if let Some(p) = v.get("path").and_then(|x| x.as_str()) {
+                if p.starts_with('/')
+                    && !p.starts_with("//")
+                    && !p.contains("..")
+                    && p.len() <= 2048
+                    && !p.chars().any(|c| c.is_control())
+                {
+                    let clean = p.split(['?', '#']).next().unwrap_or(p);
+                    if !clean.is_empty() {
+                        return RouteDecision::Rewrite(clean.to_string());
+                    }
+                }
+            }
+            RouteDecision::Continue
+        }
+        "respond" => {
+            let status = v.get("status").and_then(|x| x.as_u64()).unwrap_or(200);
+            if !(100..=599).contains(&status) {
+                return RouteDecision::Continue;
+            }
+            let ct = v
+                .get("content-type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("text/plain; charset=utf-8");
+            let base_ct = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if !["text/html", "text/plain", "application/json", "application/xml", "text/xml"].contains(&base_ct.as_str()) {
+                return RouteDecision::Continue;
+            }
+            let body = v.get("body").and_then(|x| x.as_str()).unwrap_or("");
+            if body.len() > 2 * 1024 * 1024 {
+                return RouteDecision::Continue;
+            }
+            let ct_clean: String = ct.chars().filter(|c| !c.is_control()).take(100).collect();
+            let mut builder = Response::builder()
+                .status(status as u16)
+                .header(header::CONTENT_TYPE, ct_clean);
+            let mut has_cc = false;
+            if let Some(hs) = v.get("headers").and_then(|x| x.as_object()) {
+                for (k, val) in hs {
+                    let Some(sv) = val.as_str() else { continue };
+                    if sv.contains('\r') || sv.contains('\n') || sv.len() > 2048 {
+                        continue;
+                    }
+                    match k.to_ascii_lowercase().as_str() {
+                        "location" => {
+                            builder = builder.header(header::LOCATION, sv);
+                        }
+                        "cache-control" => {
+                            builder = builder.header(header::CACHE_CONTROL, sv);
+                            has_cc = true;
+                        }
+                        "vary" => {
+                            builder = builder.header(header::VARY, sv);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !has_cc {
+                builder = builder.header(header::CACHE_CONTROL, "no-store");
+            }
+            let body_bytes: Vec<u8> = if *method == Method::HEAD { Vec::new() } else { body.as_bytes().to_vec() };
+            match builder.body(Body::from(body_bytes)) {
+                Ok(r) => RouteDecision::Respond(r),
+                Err(_) => RouteDecision::Continue,
+            }
+        }
+        _ => RouteDecision::Continue,
+    }
+}
+
 /// 非后台路径统一入口。
 pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let method = req.method().clone();
@@ -95,6 +184,17 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     if let Some(rel) = path.strip_prefix("/media/") {
         return serve_media_file(&st, rel, req.headers()).await;
     }
+
+    // 3.5) 插件路由裁决（filter.route）：非 /admin /api /assets /media /static /healthz
+    let path = if st.plugins.has_hook("filter.route") {
+        match run_route_filter(&st, &method, &path, &raw_query).await {
+            RouteDecision::Continue => path,
+            RouteDecision::Rewrite(p2) => p2,
+            RouteDecision::Respond(resp) => return resp,
+        }
+    } else {
+        path
+    };
 
     // 4) 维护模式
     let site = st.site_opts();
@@ -869,10 +969,41 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     }
 
     // 5) 字段校验
-    let author = form.get("author").map(|s| s.trim().to_string()).unwrap_or_default();
-    let mail = form.get("mail").map(|s| s.trim().to_string()).unwrap_or_default();
-    let url = form.get("url").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut author = form.get("author").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut mail = form.get("mail").map(|s| s.trim().to_string()).unwrap_or_default();
+    let mut url = form.get("url").map(|s| s.trim().to_string()).unwrap_or_default();
     let mut text = form.get("text").map(|s| s.trim().to_string()).unwrap_or_default();
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
+    // 5.5) 插件改写评论者信息（filter.comment_meta）：改写后仍走下列格式校验
+    if st.plugins.has_hook("filter.comment_meta") {
+        let parent_raw = form.get("parent").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+        let meta_in = serde_json::json!({
+            "post_id": cid, "parent_id": parent_raw,
+            "author": author, "mail": mail, "url": url,
+            "ip_prefix": ip, "user_agent": agent,
+        })
+        .to_string();
+        let meta_out = st.plugins.run_filter("filter.comment_meta", &st.db, &meta_in).await;
+        if meta_out != meta_in {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&meta_out) {
+                if let Some(s) = v.get("author").and_then(|x| x.as_str()) {
+                    author = s.trim().to_string();
+                }
+                if let Some(s) = v.get("mail").and_then(|x| x.as_str()) {
+                    mail = s.trim().to_string();
+                }
+                if let Some(s) = v.get("url").and_then(|x| x.as_str()) {
+                    url = s.trim().to_string();
+                }
+            }
+        }
+    }
     if author.is_empty() || author.chars().count() > 40 {
         return text_response(StatusCode::BAD_REQUEST, "称呼需为 1–40 个字符");
     }
@@ -886,14 +1017,6 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     if text_len == 0 || text_len > 5000 {
         return text_response(StatusCode::BAD_REQUEST, "评论内容需为 1–5000 个字符");
     }
-    let agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .chars()
-        .take(200)
-        .collect::<String>();
-
     // 6) 插件过滤评论文本（无插件挂该钩子时直接跳过，省一次插件引擎调度）
     if st.plugins.has_hook("filter.comment_text") {
         let ct_arg = serde_json::json!({"post_id": cid, "comment_id": 0, "text": text}).to_string();
@@ -1010,6 +1133,10 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
                 .run_action("action.comment.approved", &st.db, &payload)
                 .await;
         }
+    }
+    if status == "waiting" && st.plugins.has_hook("action.comment.status_changed") {
+        let ev = serde_json::json!({"comment_id": new_id, "post_id": cid, "from": "none", "to": "waiting"});
+        st.plugins.run_action("action.comment.status_changed", &st.db, &ev.to_string()).await;
     }
     if status == "approved" {
         let _ = &mut content;

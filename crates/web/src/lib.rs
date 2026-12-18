@@ -911,6 +911,7 @@ fn spawn_daily_cron(state: Arc<AppState>) {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         loop {
             run_daily_cron_if_due(&state).await;
+            run_hourly_cron_if_due(&state).await;
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
         }
     });
@@ -950,6 +951,35 @@ async fn run_daily_cron_if_due(state: &Arc<AppState>) {
         )
         .await;
     let _ = state.refresh_site().await;
+}
+
+/// 每小时任务：距上次触发满 3600 秒时触发 `action.cron.hourly`，记录 `options.cron.last_hourly`（unix 秒）。
+async fn run_hourly_cron_if_due(state: &Arc<AppState>) {
+    if !state.plugins.has_hook("action.cron.hourly") {
+        return;
+    }
+    let ts = now();
+    let last: i64 = repo::opt_get(&state.db, "cron.last_hourly")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if ts - last < 3600 {
+        return;
+    }
+    // 先落标记再触发：避免多进程/重启时重复执行。
+    if repo::opt_set(&state.db, "cron.last_hourly", &ts.to_string()).await.is_err() {
+        return;
+    }
+    state
+        .plugins
+        .run_action(
+            "action.cron.hourly",
+            &state.db,
+            &serde_json::json!({ "ts": ts }).to_string(),
+        )
+        .await;
 }
 
 async fn shutdown_signal() {

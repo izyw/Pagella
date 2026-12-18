@@ -1,6 +1,6 @@
 //! 公开站点渲染：路由解析、模板上下文、缓存键、Feed/Sitemap/Robots/Healthz。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -559,14 +559,16 @@ pub async fn render_route(
         };
         if let Route::Search { q, page } = route {
             let qn = q.trim();
+            let qv = query_variant(st, route).await;
             let key = format!(
-                "s:{}:{}:{}:{}:{}:{}",
+                "s:{}:{}:{}:{}:{}:{}{}",
                 site.epoch(),
                 RENDERER_VERSION,
                 theme,
                 page,
                 qn.chars().count(),
-                qn
+                qn,
+                qv
             );
             let st2 = st.clone();
             let route2 = route.clone();
@@ -584,13 +586,15 @@ pub async fn render_route(
             return Ok((res, status));
         }
         if route.is_cacheable() {
+            let qv = query_variant(st, route).await;
             let key = format!(
-                "p:{}:{}:{}:{}:-:{}",
+                "p:{}:{}:{}:{}:-:{}{}",
                 site.epoch(),
                 RENDERER_VERSION,
                 theme,
                 route.canonical_path(),
-                cache_variant(st, route)
+                cache_variant(st, route),
+                qv
             );
             let st2 = st.clone();
             let route2 = route.clone();
@@ -634,7 +638,27 @@ async fn render_uncached(
     } else {
         None
     };
-    let c = render_uncached_core(st, route, rc).await?;
+    let mut c = render_uncached_core(st, route, rc).await?;
+    // filter.page：整页 HTML 渲染后、进缓存与静态落盘之前的统一出口（仅 text/html 公开页）
+    if c.content_type.starts_with("text/html") && st.plugins.has_hook("filter.page") {
+        let page_type = page_type_for(st, route).await;
+        let html = String::from_utf8_lossy(&c.body_raw).to_string();
+        let input = json!({
+            "page_type": page_type,
+            "url": route.canonical_path(),
+            "status": c.status,
+            "html": html,
+        })
+        .to_string();
+        let out = st.plugins.run_filter("filter.page", &st.db, &input).await;
+        if out != input {
+            if let Some(new_html) = pagella_plugin::filter_field(&out, "html") {
+                if new_html != html && new_html.len() <= 2 * 1024 * 1024 {
+                    c = CachedResponse::new(c.status, &c.content_type, new_html, c.headers.clone(), rc.br && st.cfg.cache.static_br);
+                }
+            }
+        }
+    }
     let probe = route.canonical_path();
     if rc.count_view
         && c.status == 200
@@ -691,7 +715,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
     st.stats
         .render_count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let per_page = site.int("posts_per_page", 10).max(1);
+    let per_page_base = site.int("posts_per_page", 10).max(1);
 
     // 插件注入点：filter.head / filter.footer（每次未命中渲染求值一次）。
     let route_kind = match route {
@@ -754,11 +778,13 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
     };
 
     match route {
-        Route::Home { page } => {
-            let page_no = (*page).max(1);
-            let total = repo::count_published(&st.db, "post").await?;
+        Route::Home { page: _ } => {
+            let qf = query_filter_for(st, route, per_page_base).await;
+            let page_no = qf.page;
+            let per_page = qf.per_page;
+            let total = repo::count_published_q(&st.db, "post", &qf.args).await?;
             let offset = (page_no as i64 - 1) * per_page;
-            let posts = repo::list_published(&st.db, "post", per_page, offset).await?;
+            let posts = repo::list_published_q(&st.db, "post", &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
             let cards: Vec<Value> = posts
@@ -821,18 +847,20 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             }
             render_content(st, &found, route, rc, &site, &rt, tz, &csp, &base_ctx).await
         }
-        Route::Category { slug, page } | Route::Tag { slug, page } => {
+        Route::Category { slug, page: _ } | Route::Tag { slug, page: _ } => {
             let (mtype, kind) = match route {
                 Route::Category { .. } => ("category", "category"),
                 _ => ("tag", "tag"),
             };
-            let page_no = (*page).max(1);
             let Some(meta) = repo::meta_by_slug(&st.db, mtype, slug).await? else {
                 return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;
             };
-            let total = repo::count_by_meta(&st.db, meta.id).await?;
+            let qf = query_filter_for(st, route, per_page_base).await;
+            let page_no = qf.page;
+            let per_page = qf.per_page;
+            let total = repo::count_by_meta_q(&st.db, meta.id, &qf.args).await?;
             let offset = (page_no as i64 - 1) * per_page;
-            let posts = repo::list_by_meta(&st.db, meta.id, per_page, offset).await?;
+            let posts = repo::list_by_meta_q(&st.db, meta.id, &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
             let cards: Vec<Value> = posts
@@ -873,7 +901,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             "/archives/",
             None,
             (*page).max(1),
-            per_page,
+            per_page_base,
         )
         .await,
         Route::Year { year, page } => {
@@ -895,7 +923,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 &base,
                 Some((start, end)),
                 (*page).max(1),
-                per_page,
+                per_page_base,
             )
             .await
         }
@@ -918,12 +946,14 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 &base,
                 Some((start, end)),
                 (*page).max(1),
-                per_page,
+                per_page_base,
             )
             .await
         }
-        Route::Search { q, page } => {
-            let page_no = (*page).max(1);
+        Route::Search { q, page: _ } => {
+            let qf = query_filter_for(st, route, per_page_base).await;
+            let page_no = qf.page;
+            let per_page = qf.per_page;
             let min_len = site.int("search_min_len", 2).max(1) as usize;
             let q_trim = q.trim().to_string();
             let mut posts: Vec<Value> = Vec::new();
@@ -934,7 +964,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                     too_short = true;
                 } else {
                     let offset = (page_no as i64 - 1) * per_page;
-                    let (hits, cnt) = repo::search(&st.db, &q_trim, per_page, offset).await?;
+                    let (hits, cnt) = repo::search_args(&st.db, &q_trim, &qf.args, per_page, offset).await?;
                     total = cnt;
                     let hit_ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
                     let hit_cats = repo::first_category_slugs(&st.db, &hit_ids).await.unwrap_or_default();
@@ -968,6 +998,191 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         }
         Route::NotFound => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
     }
+}
+
+
+/// `filter.query_args` 生效后的分页与过滤参数。
+struct QFilter {
+    page: u32,
+    per_page: i64,
+    args: repo::QueryArgs,
+}
+
+impl QFilter {
+    fn variant(&self) -> String {
+        let raw = serde_json::to_string(&(&self.page, &self.per_page, &self.args)).unwrap_or_default();
+        pagella_core::util::sha256_hex(raw.as_bytes())[..12].to_string()
+    }
+}
+
+/// 路由 → (kind, page, category_id/tag_id/year/month/q)，仅用于构造 filter.query_args 入参。
+async fn query_filter_for(st: &Arc<AppState>, route: &Route, per_page: i64) -> QFilter {
+    let base = QFilter { page: 1, per_page: per_page.max(1), args: repo::QueryArgs::default() };
+    if !st.plugins.has_hook("filter.query_args") {
+        return match route {
+            Route::Home { page } | Route::Category { page, .. } | Route::Tag { page, .. }
+            | Route::Archives { page } | Route::Year { page, .. } | Route::Month { page, .. }
+            | Route::Search { page, .. } => QFilter { page: (*page).max(1), ..base },
+            _ => base,
+        };
+    }
+    let (kind, page, cat_id, tag_id, year, month, q) = match route {
+        Route::Home { page } => ("home", (*page).max(1), 0, 0, 0, 0, String::new()),
+        Route::Category { slug, page } => {
+            let id = repo::meta_by_slug(&st.db, "category", slug).await.ok().flatten().map(|m| m.id).unwrap_or(0);
+            ("category", (*page).max(1), id, 0, 0, 0, String::new())
+        }
+        Route::Tag { slug, page } => {
+            let id = repo::meta_by_slug(&st.db, "tag", slug).await.ok().flatten().map(|m| m.id).unwrap_or(0);
+            ("tag", (*page).max(1), 0, id, 0, 0, String::new())
+        }
+        Route::Archives { page } => ("archive", (*page).max(1), 0, 0, 0, 0, String::new()),
+        Route::Year { year, page } => ("archive", (*page).max(1), 0, 0, *year, 0, String::new()),
+        Route::Month { year, month, page } => ("archive", (*page).max(1), 0, 0, *year, *month as i32, String::new()),
+        Route::Search { q, page } => ("search", (*page).max(1), 0, 0, 0, 0, q.trim().to_string()),
+        _ => return base,
+    };
+    let input = json!({
+        "kind": kind, "page": page, "per_page": base.per_page, "sort": "newest",
+        "include_ids": [], "exclude_ids": [],
+        "category_id": cat_id, "tag_id": tag_id, "year": year, "month": month, "q": q,
+    })
+    .to_string();
+    let out = st.plugins.run_filter("filter.query_args", &st.db, &input).await;
+    let mut qf = QFilter { page, per_page: base.per_page, args: repo::QueryArgs::default() };
+    let Ok(v) = serde_json::from_str::<Value>(&out) else { return qf };
+    let Some(o) = v.as_object() else { return qf };
+    if let Some(p) = o.get("page").and_then(|x| x.as_i64()) {
+        if p >= 1 {
+            qf.page = p.min(1_000_000) as u32;
+        }
+    }
+    if let Some(pp) = o.get("per_page").and_then(|x| x.as_i64()) {
+        qf.per_page = pp.clamp(1, 50);
+    }
+    if let Some(s) = o.get("sort").and_then(|x| x.as_str()) {
+        if matches!(s, "newest" | "oldest" | "views") {
+            qf.args.sort = if s == "newest" { String::new() } else { s.to_string() };
+        }
+    }
+    for (key, dst) in [("include_ids", 0), ("exclude_ids", 1)] {
+        let Some(arr) = o.get(key).and_then(|x| x.as_array()) else { continue };
+        let mut list: Vec<i64> = Vec::new();
+        for id in arr.iter().filter_map(|x| x.as_i64()) {
+            if id > 0 && !list.contains(&id) {
+                list.push(id);
+            }
+            if list.len() >= 200 {
+                break;
+            }
+        }
+        if dst == 0 {
+            qf.args.include_ids = list;
+        } else {
+            qf.args.exclude_ids = list;
+        }
+    }
+    // exclude 优先：同一 id 在两边出现时按排除处理
+    qf.args.include_ids.retain(|i| !qf.args.exclude_ids.contains(i));
+    qf
+}
+
+/// 缓存键中的查询参数变体（未挂载钩子时返回空串，键与历史完全一致）。
+async fn query_variant(st: &Arc<AppState>, route: &Route) -> String {
+    if !st.plugins.has_hook("filter.query_args") {
+        return String::new();
+    }
+    let per = st.site_opts().int("posts_per_page", 10).max(1);
+    let qf = query_filter_for(st, route, per).await;
+    format!("|q{}", qf.variant())
+}
+
+/// filter.page 的 `page_type`：内容页区分 post / page（仅在钩子挂载时查库）。
+async fn page_type_for(st: &Arc<AppState>, route: &Route) -> &'static str {
+    match route {
+        Route::Home { .. } => "home",
+        Route::Category { .. } => "category",
+        Route::Tag { .. } => "tag",
+        Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
+        Route::Search { .. } => "search",
+        Route::NotFound => "404",
+        Route::BySlug { slug } => {
+            if repo::content_by_slug(&st.db, "post", slug).await.ok().flatten().is_some() {
+                "post"
+            } else if repo::content_by_slug(&st.db, "page", slug).await.ok().flatten().is_some() {
+                "page"
+            } else {
+                "404"
+            }
+        }
+        Route::ByPath { id, .. } | Route::PostById { id, .. } => {
+            if *id > 0 {
+                match repo::content_by_id(&st.db, *id).await.ok().flatten() {
+                    Some(c) if c.r#type == "page" => "page",
+                    _ => "post",
+                }
+            } else {
+                "post"
+            }
+        }
+    }
+}
+
+/// filter.comment_list：渲染前的评论列表过滤（只采纳原列表内的 id，可调序/删减/改 author/url/text/parent）。
+async fn filter_comment_list(st: &Arc<AppState>, post_id: i64, comments: Vec<Value>) -> Vec<Value> {
+    if !st.plugins.has_hook("filter.comment_list") {
+        return comments;
+    }
+    let input = json!({"post_id": post_id, "comments": comments}).to_string();
+    let out = st.plugins.run_filter("filter.comment_list", &st.db, &input).await;
+    if out == input {
+        return comments;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(&out) else { return comments };
+    let Some(arr) = v.get("comments").and_then(|x| x.as_array()) else { return comments };
+    let orig: HashMap<i64, &Value> = comments
+        .iter()
+        .filter_map(|c| Some((c.get("id")?.as_i64()?, c)))
+        .collect();
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut result: Vec<Value> = Vec::with_capacity(arr.len().min(500));
+    for item in arr.iter().take(500) {
+        let Some(id) = item.get("id").and_then(|x| x.as_i64()) else { continue };
+        let Some(base) = orig.get(&id) else { continue };
+        if !seen.insert(id) {
+            continue;
+        }
+        let orig_parent = base.get("parent").and_then(|x| x.as_i64()).unwrap_or(0);
+        let parent = match item.get("parent").and_then(|x| x.as_i64()) {
+            Some(p) if p == 0 || orig.contains_key(&p) => p,
+            _ => orig_parent,
+        };
+        let orig_author = base.get("author").and_then(|x| x.as_str()).unwrap_or("");
+        let author = item.get("author").and_then(|x| x.as_str()).unwrap_or(orig_author);
+        let url = item
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or(base.get("url").and_then(|x| x.as_str()).unwrap_or(""));
+        let text = item
+            .get("text")
+            .and_then(|x| x.as_str())
+            .unwrap_or(base.get("text").and_then(|x| x.as_str()).unwrap_or(""));
+        let initial = if author == orig_author {
+            base.get("initial").cloned().unwrap_or_else(|| json!(initial_of(author, "客")))
+        } else {
+            json!(initial_of(author, "客"))
+        };
+        let mut c = (*base).clone();
+        if let Some(o) = c.as_object_mut() {
+            o.insert("parent".into(), json!(parent));
+            o.insert("author".into(), json!(author));
+            o.insert("initial".into(), initial);
+            o.insert("url".into(), json!(url));
+            o.insert("text".into(), json!(text));
+        }
+        result.push(c);
+    }
+    result
 }
 
 fn pagination_search(page: u32, per_page: i64, total: i64, q: &str) -> Value {
@@ -1046,18 +1261,21 @@ async fn render_listing(
     title: &str,
     base: &str,
     range: Option<(i64, i64)>,
-    page_no: u32,
+    _page_no: u32,
     per_page: i64,
 ) -> Result<CachedResponse> {
+    let qf = query_filter_for(st, route, per_page).await;
+    let page_no = qf.page;
+    let per_page = qf.per_page;
     let offset = (page_no as i64 - 1) * per_page;
     let (posts, total) = match range {
         Some((start, end)) => (
-            repo::list_by_range(&st.db, start, end, per_page, offset).await?,
-            repo::count_by_range(&st.db, start, end).await?,
+            repo::list_by_range_q(&st.db, start, end, &qf.args, per_page, offset).await?,
+            repo::count_by_range_q(&st.db, start, end, &qf.args).await?,
         ),
         None => (
-            repo::list_published(&st.db, "post", per_page, offset).await?,
-            repo::count_published(&st.db, "post").await?,
+            repo::list_published_q(&st.db, "post", &qf.args, per_page, offset).await?,
+            repo::count_published_q(&st.db, "post", &qf.args).await?,
         ),
     };
     let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
@@ -1162,7 +1380,7 @@ async fn render_content(
     let t_comments = std::time::Instant::now();
     let comments_limit = 200i64;
     let comments_raw = repo::comments_approved(&st.db, c.id, comments_limit, 0).await?;
-    let comments = flatten_comments(comments_raw, c.author_id);
+    let comments = filter_comment_list(st, c.id, flatten_comments(comments_raw, c.author_id)).await;
     let d_comments = t_comments.elapsed();
     let allow_comment = c.allow_comment != 0;
     let comment_open = allow_comment && c.password.is_empty();
@@ -1407,20 +1625,68 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
     let posts = repo::list_published(&st.db, "post", n, 0).await?;
     let post_ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
     let post_cats = repo::first_category_slugs(&st.db, &post_ids).await.unwrap_or_default();
-    let items: Vec<Value> = posts
-        .iter()
-        .map(|p| {
-            json!({
-                "title": p.title,
-                "url": format!("{}{}", site.get("site_url").trim_end_matches('/'), permalink(p, &site, post_cats.get(&p.id).map(String::as_str).unwrap_or(""))),
-                "pub_rfc2822": fmt_rss(p.created_at, tz),
-                "updated_rfc3339": fmt_rfc3339(p.modified_at.max(p.created_at), tz),
-                "excerpt": p.excerpt,
-                "html": p.html,
-            })
-        })
-        .collect();
     let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let feed_kind = if atom { "atom" } else { "rss" };
+    let hook_feed_item = st.plugins.has_hook("filter.feed_item");
+    let mut items: Vec<Value> = Vec::with_capacity(posts.len());
+    for p in &posts {
+        let rel = permalink(p, &site, post_cats.get(&p.id).map(String::as_str).unwrap_or(""));
+        let mut title = p.title.clone();
+        let mut url = format!("{site_url}{rel}");
+        let mut excerpt = p.excerpt.clone();
+        let mut published = p.created_at;
+        let mut updated = p.modified_at.max(p.created_at);
+        let mut author = String::new();
+        if hook_feed_item {
+            let input = json!({
+                "feed": feed_kind,
+                "kind": "post",
+                "item": {
+                    "title": title, "url": url, "published": published,
+                    "updated": updated, "author": author, "summary": excerpt,
+                },
+            })
+            .to_string();
+            let out = st.plugins.run_filter("filter.feed_item", &st.db, &input).await;
+            if out != input {
+                if let Ok(v) = serde_json::from_str::<Value>(&out) {
+                    if let Some(it) = v.get("item") {
+                        if let Some(x) = it.get("title").and_then(|x| x.as_str()) {
+                            title = x.chars().take(500).collect();
+                        }
+                        if let Some(x) = it.get("url").and_then(|x| x.as_str()) {
+                            if x.starts_with('/') {
+                                url = format!("{site_url}{x}");
+                            } else if x.starts_with("http://") || x.starts_with("https://") {
+                                url = x.to_string();
+                            }
+                        }
+                        if let Some(n) = it.get("published").and_then(|x| x.as_i64()) {
+                            published = n;
+                        }
+                        if let Some(n) = it.get("updated").and_then(|x| x.as_i64()) {
+                            updated = n;
+                        }
+                        if let Some(x) = it.get("author").and_then(|x| x.as_str()) {
+                            author = x.chars().take(100).collect();
+                        }
+                        if let Some(x) = it.get("summary").and_then(|x| x.as_str()) {
+                            excerpt = x.chars().take(20000).collect();
+                        }
+                    }
+                }
+            }
+        }
+        items.push(json!({
+            "title": title,
+            "url": url,
+            "pub_rfc2822": fmt_rss(published, tz),
+            "updated_rfc3339": fmt_rfc3339(updated, tz),
+            "excerpt": excerpt,
+            "author": author,
+            "html": p.html,
+        }));
+    }
     let ctx = json!({
         "site": site_json(&site),
         "site_url": site_url,

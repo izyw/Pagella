@@ -750,11 +750,20 @@ async fn metas_create(c: &Ctx) -> Response {
     if name.chars().count() > 64 {
         return api_err(StatusCode::BAD_REQUEST, "invalid_field", "name 过长（最多 64 字）");
     }
-    match repo::meta_find_or_create(&c.st.db, &mtype, &name).await {
-        Ok(id) => {
+    match repo::meta_find_or_create_ex(&c.st.db, &mtype, &name).await {
+        Ok((id, created)) => {
             let _ = repo::meta_recount(&c.st.db, id).await;
             let m = repo::meta_by_id(&c.st.db, id).await.ok().flatten();
-            let item = match m {
+            if created && c.st.plugins.has_hook("action.meta.created") {
+                let ev = json!({
+                    "type": mtype, "id": id,
+                    "name": m.as_ref().map(|x| x.name.clone()).unwrap_or_else(|| name.clone()),
+                    "slug": m.as_ref().map(|x| x.slug.clone()).unwrap_or_default(),
+                    "parent_id": 0,
+                });
+                c.st.plugins.run_action("action.meta.created", &c.st.db, &ev.to_string()).await;
+            }
+            let item = match &m {
                 Some(x) => json!({"id": x.id, "type": x.r#type, "name": x.name, "slug": x.slug, "count": x.count}),
                 None => json!({"id": id}),
             };
