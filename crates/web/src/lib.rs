@@ -658,9 +658,9 @@ impl AppState {
             return false;
         }
         v.push(t);
-        if g.events.len() > 4096 {
-            g.events.retain(|_, ev| ev.last().map(|ts| t - *ts < 3600).unwrap_or(false));
-        }
+        // 过期键清理由后台维护任务 `prune_mem_state`（每 5 秒）统一负责；
+        // 这里不能再按表大小做全表 retain：随机 IP 一多（events 超 4096）会变成
+        // 每个请求持锁扫全表，搜索延迟从 26ms 恶化到 76ms（0.7.0 压测已复现）。
         true
     }
 
