@@ -16,6 +16,9 @@ pub const HOOK_FILTER_CONTENT: &str = "filter.content";
 pub const HOOK_FILTER_TITLE: &str = "filter.title";
 pub const HOOK_FILTER_EXCERPT: &str = "filter.excerpt";
 pub const HOOK_FILTER_COMMENT_TEXT: &str = "filter.comment_text";
+/// 评论提交前整条判定（反垃圾/反广告）：input 含作者、邮箱、网址、正文、IP 前缀与 UA；
+/// 输出可含 `action`（allow / review / reject）、`reason` 与改写后的 `text`。
+pub const HOOK_FILTER_COMMENT: &str = "filter.comment";
 pub const HOOK_FILTER_HEAD: &str = "filter.head";
 pub const HOOK_FILTER_FOOTER: &str = "filter.footer";
 pub const HOOK_FILTER_FEED: &str = "filter.feed";
@@ -39,6 +42,7 @@ pub const HOOKS: &[&str] = &[
     HOOK_FILTER_TITLE,
     HOOK_FILTER_EXCERPT,
     HOOK_FILTER_COMMENT_TEXT,
+    HOOK_FILTER_COMMENT,
     HOOK_FILTER_HEAD,
     HOOK_FILTER_FOOTER,
     HOOK_FILTER_FEED,

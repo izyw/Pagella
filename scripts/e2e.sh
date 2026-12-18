@@ -296,6 +296,100 @@ else
   fi
 fi
 
+# ---------- 0.7.2：评论广告过滤插件 comment-guard（filter.comment / admin.page） ----------
+echo "[3/3+++] 评论广告过滤插件 comment-guard"
+if [ -n "$PYEXE" ] && pack_zip "$TMP/plugin-comment-guard.zip" "$ROOT/examples/plugin-comment-guard"; then
+  # 一次测试内要连发多条评论：临时把评论间隔设为 0（其余站点设置保持默认值）
+  C=$(api POST /admin/options/save -b "$JAR" \
+    --data-urlencode "csrf_token=$TOK" --data-urlencode "site_name=端到端测试" --data-urlencode "site_url=$BASE" \
+    --data-urlencode "site_description=" --data-urlencode "site_keywords=" --data-urlencode "site_timezone=Asia/Shanghai" \
+    --data-urlencode "locale=zh-CN" --data-urlencode "permalink_pattern=/{slug}/" \
+    --data-urlencode "posts_per_page=10" --data-urlencode "comments_per_page=20" \
+    --data-urlencode "comment_need_review=0" --data-urlencode "comment_interval_sec=0" \
+    --data-urlencode "comment_link_limit=5" --data-urlencode "search_min_len=2" \
+    --data-urlencode "rss_items=20" --data-urlencode "sitemap_enabled=1" --data-urlencode "maintenance_mode=0")
+  need "关闭评论间隔（测试用）→ 303" "$C" "303"
+
+  C=$(api POST /admin/plugins/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/plugin-comment-guard.zip")
+  need "上传 comment-guard → 303" "$C" "303"
+  C=$(api GET /admin/plugins -b "$JAR")
+  need "插件列表出现 comment-guard" "$(body)" "comment-guard"
+  C=$(api POST /admin/plugins/comment-guard/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "启用 comment-guard → 303" "$C" "303"
+
+  # 公开页评论表单：无状态 CSRF 令牌 + 时间戳（须早于当前 3 秒以上）
+  C=$(api GET /plugin-test/)
+  CT=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
+  TS=$(( $(date +%s) - 10 ))
+  [ -n "$CT" ] && ok "取到公开页评论表单 csrf_token" || bad "未取到公开页评论表单 csrf_token"
+  comment_post() { # comment_post <author> <mail> <url> <text> → 打印状态码
+    api POST "/comment/$PID" \
+      --data-urlencode "csrf_token=$CT" --data-urlencode "parent=0" --data-urlencode "_ts=$TS" --data-urlencode "_hp=" \
+      --data-urlencode "author=$1" --data-urlencode "mail=$2" --data-urlencode "url=$3" --data-urlencode "text=$4"
+  }
+
+  # 1) 正常评论：放行并直接通过
+  C=$(comment_post "读者甲" "reader@example.com" "" "写得很清楚，收藏了。")
+  need "正常评论 → 303" "$C" "303"
+  need "正常评论直接通过（跳转锚点 #comment-）" "$(hdr location)" "#comment-"
+
+  # 2) 广告关键词：拒绝提交（400，带原因，不入库）
+  C=$(comment_post "广告号" "ad@example.com" "" "加我微信 abc888 领取福利")
+  need "广告关键词评论 → 400" "$C" "400"
+  need "拒绝提示带原因" "$(body)" "评论未能提交："
+  need "提示原因写明命中关键词" "$(body)" "含广告关键词"
+  C=$(api GET "/admin/comments?status=approved" -b "$JAR")
+  need "正常评论已入库（已通过列表）" "$(body)" "写得很清楚，收藏了。"
+  C=$(api GET "/admin/comments?status=waiting" -b "$JAR")
+  if printf '%s' "$(body)" | grep -qF "加我微信"; then bad "被拒评论不应入库（待审列表出现广告内容）"; else ok "被拒评论未入库"; fi
+
+  # 3) 外链数量超限：拒绝
+  C=$(comment_post "广告号2" "ad2@example.com" "" "好物推荐 https://a.example/x https://b.example/y")
+  need "多条外链评论 → 400" "$C" "400"
+  need "提示链接超过上限" "$(body)" "超过上限 1"
+
+  # 4) 网址栏短链域名：拒绝
+  C=$(comment_post "短链客" "short@example.com" "https://t.cn/abc" "看这里")
+  need "网址栏短链 → 400" "$C" "400"
+  need "提示命中黑名单域名" "$(body)" "含黑名单域名 t.cn"
+
+  # 5) 插件扩展页：拦截统计（3 条拒绝）
+  C=$(api GET /admin/ext/comment-guard/ -b "$JAR")
+  need "comment-guard 扩展页 → 200" "$C" "200"
+  need "扩展页含拦截统计标题" "$(body)" "评论广告过滤 · 拦截统计"
+  need "扩展页已拦截 3 条" "$(body)" "已拦截 <b>3</b> 条"
+  need "扩展页列出最近被拦评论" "$(body)" "含广告关键词"
+
+  # 6) 切换为「转入待审」模式（全量提交设置字段：缺失字段会被存为空串）
+  C=$(api POST /admin/plugins/comment-guard/settings/save -b "$JAR" \
+    --data-urlencode "csrf_token=$TOK" --data-urlencode "s_action=review" --data-urlencode "s_max_links=1" \
+    --data-urlencode "s_keywords=加微信" --data-urlencode "s_blocked_domains=t.cn" --data-urlencode "s_check_author=1")
+  need "插件设置切换为 review → 303" "$C" "303"
+  C=$(comment_post "待审广告" "wait@example.com" "" "加微信领红包")
+  need "review 模式广告评论 → 303" "$C" "303"
+  need "review 模式跳转待审提示（comment=waiting）" "$(hdr location)" "comment=waiting"
+  C=$(api GET "/admin/comments?status=waiting" -b "$JAR")
+  need "review 模式评论进入后台待审列表" "$(body)" "待审广告"
+  C=$(api GET /admin/ext/comment-guard/ -b "$JAR")
+  need "扩展页累计拦截 4 条" "$(body)" "已拦截 <b>4</b> 条"
+  need "扩展页统计转入待审 1 条" "$(body)" "其中转入待审 1 条"
+
+  # 7) 停用后不再拦截（还原验证）
+  C=$(api POST /admin/plugins/comment-guard/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "停用 comment-guard → 303" "$C" "303"
+  C=$(comment_post "停用后读者" "ok@example.com" "" "加微信 但插件已停用")
+  need "停用后同样内容 → 303 放行" "$C" "303"
+  need "停用后直接通过（不再转待审）" "$(hdr location)" "#comment-"
+
+  # 8) 删除插件
+  C=$(api POST /admin/plugins/comment-guard/delete -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除 comment-guard → 303" "$C" "303"
+  C=$(api GET /admin/plugins -b "$JAR")
+  if printf '%s' "$(body)" | grep -q 'comment-guard'; then bad "删除后插件列表仍出现 comment-guard"; else ok "删除后插件列表不含 comment-guard"; fi
+else
+  skip "无 python/zip，跳过评论广告过滤插件断言"
+fi
+
 if pack_zip "$TMP/theme-mini.zip" "$ROOT/examples/theme-mini"; then
   C=$(api POST /admin/themes/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/theme-mini.zip")
   need "上传示例主题 zip → 303" "$C" "303"

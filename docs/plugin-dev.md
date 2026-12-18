@@ -1,6 +1,6 @@
 # 插件开发与 WordPress / Typecho 插件移植指南
 
-适用版本：Pagella 0.1.4（插件 API `api = 1`）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
+适用版本：Pagella 0.7.2（插件 API `api = 1`）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
 
 ## 1. 两种执行后端
 
@@ -109,9 +109,12 @@ description = "演示 settings 如何传给插件"
 | `filter.title` | `{"post_id": 1, "title": "…"}` | `{"title": "…"}` |
 | `filter.excerpt` | `{"post_id": 1, "excerpt": "…"}` | `{"excerpt": "…"}` |
 | `filter.comment_text` | `{"post_id": 1, "comment_id": 0, "text": "…"}` | `{"text": "…"}` |
+| `filter.comment` | `{"post_id": 1, "comment_id": 0, "author": "…", "mail": "…", "url": "…", "text": "…", "ip_prefix": "…", "user_agent": "…"}` | `{"action": "allow\|review\|reject", "reason": "…", "text": "改写后的正文（可选）"}`（字段都可省略；`review` 转待审、`reject` 拒绝提交并返回 400、缺省按 `allow`） |
 | `filter.head` | `{"page_type": "home\|post\|page\|category\|tag\|archive\|search\|404", "url": "/…"}` | `{"html": "…"}`（注入 `<head>`） |
 | `filter.footer` | `{}` | `{"html": "…"}`（注入页脚） |
 | `filter.feed` | `{"xml": "…"}` | `{"xml": "…"}` |
+
+`filter.comment`（反垃圾 / 反广告判定，0.7.2 起）：公开评论提交时在写库前调用，入参含评论者与正文的全部可见信息。插件返回 `allow` 不改行为、`review` 把评论置为待审（等同后台「待审」）、`reject` 直接拒绝提交（评论者收到 400 与 `reason`，最多展示 100 字符；不入库）；可选 `text` 字段可顺带改写正文（改写后会重新校验 1–5000 字符并重新统计链接数）。无插件挂载该钩子时零开销跳过；插件超时/出错/输出非法 JSON 一律按放行处理（与其它过滤钩子一致，不阻断评论）。`filter.comment_text` 与 `filter.comment` 同时存在时先跑 `filter.comment_text`。完整示例：`examples/plugin-comment-guard/`（评论广告过滤）。
 
 动作钩子（`action.*`）：忽略返回值，失败只记日志与熔断。
 
@@ -138,6 +141,8 @@ description = "演示 settings 如何传给插件"
 ## 5. 示例
 
 完整可运行示例：`examples/plugin-demo/`（Python 3 标准库，无第三方依赖）。它演示三件事：
+
+（评论广告过滤的完整插件见 `examples/plugin-comment-guard/`：`filter.comment` + `admin.page` + `kv` + 5 个设置项，一个 `plugin.toml` 加一个 `plugin.py`，无第三方依赖，可直接打 zip 上传。）
 
 1. `filter.content`：给正文里的外部链接 `<a href="https://…">` 补 `target="_blank"`；
 2. `action.post.view`：读取 `kv` 快照计数并通过 `kv_set` 写回；
@@ -180,6 +185,7 @@ Python 3 最小骨架与上面示例同构：`json.load(sys.stdin)` 读请求，
 | `add_filter('the_title', …)` | `hooks = ["filter.title"]`；读 `input.title`，返回 `{"output": {"title": …}}` |
 | `add_filter('the_excerpt', …)` | `hooks = ["filter.excerpt"]` |
 | `add_filter('comment_text', …)` | `hooks = ["filter.comment_text"]` |
+| `add_filter('pre_comment_approved', …)`（Akismet 判定垃圾评论 / SmartSpam 拦截广告） | `hooks = ["filter.comment"]`，返回 `{"action":"reject"\|"review","reason":"…"}` |
 | `add_action('wp_head', …)` | `hooks = ["filter.head"]`，返回 `{"output": {"html": "<style>…"}}`（主题需在 `<head>` 输出 `plugin_head`） |
 | `add_action('wp_footer', …)` | `hooks = ["filter.footer"]`（主题需输出 `plugin_footer`） |
 | `add_filter('bloginfo_rss' / 'the_content_feed')` | `hooks = ["filter.feed"]`，读 `input.xml`，返回 `{"output": {"xml": …}}` |

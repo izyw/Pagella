@@ -655,6 +655,31 @@ async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) ->
     resp
 }
 
+/// `filter.comment` 插件的判定结果（字段都可省略）。
+#[derive(Debug, Default, PartialEq)]
+pub struct CommentVerdict {
+    /// `allow`（默认）/ `review`（转待审）/ `reject`（拒绝提交）。
+    pub action: Option<String>,
+    /// 拒绝时展示给评论者的原因（最多 100 字符）。
+    pub reason: Option<String>,
+    /// 改写后的正文（可选）。
+    pub text: Option<String>,
+}
+
+/// 解析 `filter.comment` 链的最终输出。约定为 JSON 对象：
+/// `{"action": "allow|review|reject", "reason": "…", "text": "改写后的正文"}`；
+/// 非对象或解析失败（如插件输出裸文本）按「不改写、放行」处理。
+/// 无插件改写时 `out` 为原始入参 JSON（含 `text`，无 `action`/`reason`），
+/// 取回的 `text` 即原文，语义等价于未修改。
+pub fn comment_verdict(out: &str) -> CommentVerdict {
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(out) else {
+        return CommentVerdict::default();
+    };
+    let field = |k: &str| map.get(k).and_then(|v| v.as_str()).map(|v| v.to_string());
+    let action = field("action").map(|a| a.trim().to_ascii_lowercase());
+    CommentVerdict { action, reason: field("reason"), text: field("text") }
+}
+
 /// 统计文本中的链接数。
 fn count_links(text: &str) -> usize {
     let lower = text.to_ascii_lowercase();
@@ -808,8 +833,13 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     if text_len == 0 || text_len > 5000 {
         return text_response(StatusCode::BAD_REQUEST, "评论内容需为 1–5000 个字符");
     }
-    let links = count_links(&text);
-    let link_limit = site.int("comment_link_limit", 5).max(0) as usize;
+    let agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(200)
+        .collect::<String>();
 
     // 6) 插件过滤评论文本（无插件挂该钩子时直接跳过，省一次插件引擎调度）
     if st.plugins.has_hook("filter.comment_text") {
@@ -818,7 +848,53 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         text = pagella_plugin::filter_field(&ct_out, "text").unwrap_or(text);
     }
 
-    // 7) 父评论
+    // 7) 插件整条判定（filter.comment：反广告/反垃圾）：可改写 text，并可返回
+    //    action = allow（默认）/ review（转待审）/ reject（拒绝提交，返回 400）。
+    let mut plugin_review = false;
+    if st.plugins.has_hook("filter.comment") {
+        let arg = serde_json::json!({
+            "post_id": cid,
+            "comment_id": 0,
+            "author": author,
+            "mail": mail,
+            "url": url,
+            "text": text,
+            "ip_prefix": ip,
+            "user_agent": agent,
+        })
+        .to_string();
+        let out = st.plugins.run_filter("filter.comment", &st.db, &arg).await;
+        let verdict = comment_verdict(&out);
+        if let Some(t) = verdict.text {
+            text = t.trim().to_string();
+        }
+        match verdict.action.as_deref() {
+            Some("reject") => {
+                let reason = verdict
+                    .reason
+                    .as_deref()
+                    .map(|r| r.replace(['\r', '\n'], " ").trim().chars().take(100).collect::<String>())
+                    .unwrap_or_default();
+                let msg = if reason.is_empty() {
+                    "评论未能提交：疑似广告或垃圾内容".to_string()
+                } else {
+                    format!("评论未能提交：{reason}")
+                };
+                return text_response(StatusCode::BAD_REQUEST, &msg);
+            }
+            Some("review") => plugin_review = true,
+            _ => {}
+        }
+    }
+    // 插件改写/过滤后的正文重新校验并统计链接数
+    let text_len = text.chars().count();
+    if text_len == 0 || text_len > 5000 {
+        return text_response(StatusCode::BAD_REQUEST, "评论内容需为 1–5000 个字符");
+    }
+    let links = count_links(&text);
+    let link_limit = site.int("comment_link_limit", 5).max(0) as usize;
+
+    // 8) 父评论
     let mut parent_id = form.get("parent").and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
     if parent_id > 0 {
         match repo::comment_by_id(&st.db, parent_id).await {
@@ -827,16 +903,9 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         }
     }
 
-    // 8) 审核状态
+    // 9) 审核状态
     let need_review = site.bool("comment_need_review", false);
-    let status = if need_review || links > link_limit { "waiting" } else { "approved" };
-    let agent = headers
-        .get(header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .chars()
-        .take(200)
-        .collect::<String>();
+    let status = if need_review || plugin_review || links > link_limit { "waiting" } else { "approved" };
     let input = repo::CommentInput {
         cid,
         parent_id,
@@ -911,5 +980,30 @@ mod tests {
         assert_eq!(count_links("hello"), 0);
         assert_eq!(count_links("http://a.com https://b.com HTTP://C.COM"), 3);
         assert_eq!(count_links("httpfoo bar"), 0);
+    }
+
+    #[test]
+    fn comment_verdict_parsing() {
+        // 未命中插件：out 为原始入参 JSON → text 取回原文、无动作
+        let raw = r#"{"post_id":1,"author":"a","mail":"a@b.c","url":"","text":"原文","ip_prefix":"0.0.0","user_agent":""}"#;
+        let v = comment_verdict(raw);
+        assert_eq!(v.action, None);
+        assert_eq!(v.reason, None);
+        assert_eq!(v.text.as_deref(), Some("原文"));
+
+        // 拒绝 + 原因
+        let v = comment_verdict(r#"{"action":" REJECT ","reason":"含广告链接","text":""}"#);
+        assert_eq!(v.action.as_deref(), Some("reject"));
+        assert_eq!(v.reason.as_deref(), Some("含广告链接"));
+        assert_eq!(v.text.as_deref(), Some(""));
+
+        // 转待审、仅改写文本、空对象、裸文本、非 JSON 均不误判
+        assert_eq!(comment_verdict(r#"{"action":"review"}"#).action.as_deref(), Some("review"));
+        let v = comment_verdict(r#"{"text":"改写后"}"#);
+        assert_eq!((v.action, v.text.as_deref()), (None, Some("改写后")));
+        assert_eq!(comment_verdict("{}"), CommentVerdict::default());
+        assert_eq!(comment_verdict("纯文本回复"), CommentVerdict::default());
+        assert_eq!(comment_verdict(""), CommentVerdict::default());
+        assert_eq!(comment_verdict("[1,2]"), CommentVerdict::default());
     }
 }
