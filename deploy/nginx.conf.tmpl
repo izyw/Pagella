@@ -127,7 +127,7 @@ server {
         internal;
         charset utf-8;
         root /opt/pagella/var;
-        add_header Cache-Control "public, max-age=0, must-revalidate" always;
+        add_header Cache-Control "public, max-age=60, stale-while-revalidate=600" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         add_header X-Content-Type-Options "nosniff" always;
     }

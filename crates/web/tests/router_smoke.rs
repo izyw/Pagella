@@ -88,7 +88,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert_eq!(h.get(header::VARY).and_then(|v| v.to_str().ok()), Some("Accept-Encoding"));
     assert_eq!(
         h.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
-        Some("public, max-age=0, must-revalidate")
+        Some("public, max-age=60, stale-while-revalidate=600")
     );
     assert_eq!(h.get("x-content-type-options").and_then(|v| v.to_str().ok()), Some("nosniff"));
     let csp = h.get(header::CONTENT_SECURITY_POLICY).and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -106,6 +106,11 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     let resp = send(&app, req).await;
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()), Some(etag.as_str()));
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        Some("public, max-age=60, stale-while-revalidate=600"),
+        "304 必须保留页面缓存头"
+    );
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(bytes.is_empty(), "304 不应带正文");
 

@@ -1,6 +1,6 @@
 # 插件开发与 WordPress / Typecho 插件移植指南
 
-适用版本：Pagella 0.9.1（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
+适用版本：Pagella 0.9.2（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
 
 ## 1. 执行后端
 
@@ -83,7 +83,7 @@ description = "演示 settings 如何传给插件"
   "hook": "filter.content",
   "input": { "post_id": 1, "html": "<p><a href=\"https://a.example\">x</a></p>" },
   "settings": { "note": "示例插件已启用" },
-  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.9.1", "theme": "default", "timezone": "Asia/Shanghai" },
+  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.9.2", "theme": "default", "timezone": "Asia/Shanghai" },
   "kv": { "views:1": "7" },
   "stream": true
 }

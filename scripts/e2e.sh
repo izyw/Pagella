@@ -103,7 +103,7 @@ need "healthz 含 schema/theme/cache_entries/uptime_sec" "$B" '"schema":'
 C=$(api GET /); need "GET / → 200" "$C" "200"
 H_ETAG=$(hdr etag); H_CC=$(hdr cache-control); H_VARY=$(hdr vary)
 [ -n "$H_ETAG" ] && ok "首页带 ETag（$H_ETAG）" || bad "首页缺 ETag"
-need "首页 Cache-Control" "$H_CC" "public, max-age=0, must-revalidate"
+need "首页 Cache-Control" "$H_CC" "public, max-age=60, stale-while-revalidate=600"
 need "首页 Vary" "$H_VARY" "Accept-Encoding"
 need "安全头 nosniff" "$(hdr x-content-type-options)" "nosniff"
 need "安全头 CSP" "$(hdr content-security-policy)" "default-src 'self'"
@@ -111,6 +111,7 @@ need "安全头 HSTS" "$(hdr strict-transport-security)" "max-age=31536000"
 need "首页是 HTML" "$(body)" "<!DOCTYPE html>"
 
 C=$(api GET / -H "If-None-Match: $H_ETAG"); need "If-None-Match → 304" "$C" "304"
+need "304 保留页面缓存头" "$(hdr cache-control)" "public, max-age=60, stale-while-revalidate=600"
 [ ! -s "$TMP/body" ] && ok "304 无正文" || bad "304 带正文"
 
 C=$(api GET / -H "Accept-Encoding: br"); need "Accept-Encoding: br → 200" "$C" "200"

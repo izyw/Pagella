@@ -17,7 +17,9 @@ use crate::http_util::csp_with_nonce;
 use crate::site_ext;
 use crate::AppState;
 
-pub const CC_PAGE: &str = "public, max-age=0, must-revalidate";
+// 公开 HTML 页（含 Tier 0 静态页，Nginx 模板需与此保持一致）：
+// 60 秒内直接复用本地缓存（回访零请求）；过期后 600 秒内先用旧副本秒开、后台带 ETag 条件请求刷新。
+pub const CC_PAGE: &str = "public, max-age=60, stale-while-revalidate=600";
 pub const CC_FEED: &str = "public, max-age=300";
 /// 搜索词最大长度（字符）：超过直接 400 快速失败，不进渲染队列、不做 FTS/LIKE 查询。
 pub const SEARCH_Q_MAX_CHARS: usize = 64;

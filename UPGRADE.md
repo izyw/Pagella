@@ -30,6 +30,18 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.1 → 0.9.2：公开页面短缓存 + stale-while-revalidate（无数据库迁移 / 配置完全兼容）
+
+`pagella --version` 为 `0.9.2`；数据库 schema 仍为 **7**，主题接口 1 / 插件接口 1 不变，无需迁移。属于普通 PATCH 升级。
+
+- **改了什么**：公开 HTML 页（含 Nginx 直出的 Tier 0 静态页）的 `Cache-Control` 从 `public, max-age=0, must-revalidate` 改为 `public, max-age=60, stale-while-revalidate=600`。访客 60 秒内回访不再发条件请求；60 秒后 10 分钟内先用本地旧副本秒开、后台自动校验刷新。发布新文章后，已缓存访客最迟约 1 分钟后（后台刷新完成的下一次访问）看到新版。搜索页、404、后台仍为 `no-store`。
+- **Docker 部署升级**：
+  1. 在安装目录（默认 `/opt/pagella-docker`）把 `.env` 的 `PAGELLA_IMAGE` 或 `docker-compose.yml` 的镜像标签改为 `izyw/pagella:0.9.2`，执行 `docker compose pull app && docker compose up -d app`。保留现有 `.env`（自定义 `HTTP_PORT`、`HTTPS_PORT`、`PUBLIC_URL` 等）。
+  2. 新镜像自带更新后的 Nginx 模板（容器启动时重新渲染 `/etc/nginx/conf.d/default.conf`），静态页直出的缓存头随镜像生效，无需手工改服务器上的 Nginx / OpenResty 配置；外层反代默认透传上游 `Cache-Control`。
+  3. `curl -fsS http://127.0.0.1:8787/healthz` 确认 `version` 为 `0.9.2`、`status=ok`；再对首页执行 `curl -sI https://你的域名/` 确认 `Cache-Control` 含 `max-age=60, stale-while-revalidate=600`。
+- **裸机升级**：解包 0.9.2 原生包执行 `sudo bash install.sh`（保留 `/opt/pagella` 下 `config/`、`usr/`、`var/`），并用新包里的 `etc/nginx.conf.example` 同步 `/etc/nginx/conf.d/pagella.conf` 中 `location ^~ /static/` 的 `Cache-Control` 后 `nginx -t && nginx -s reload`。
+- **回滚**：换回 0.9.1 二进制/镜像即可（无数据结构变化）。已带 60 秒缓存的访客浏览器最多 1 分钟后自然回到旧策略；如需立即失效可让访客强刷。
+
 ## 0.9.0 → 0.9.1：Docker 一键部署与反代端口可配（无数据库迁移 / 配置完全兼容）
 
 `pagella --version` 为 `0.9.1`；数据库 schema 仍为 **7**，主题接口 1 / 插件接口 1 不变，应用二进制功能与 0.9.0 相同（变化在 `deploy/` 脚本、Nginx 模板与容器入口脚本）。属于普通 PATCH 升级，无需重新初始化或迁移。

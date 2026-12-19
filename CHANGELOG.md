@@ -2,6 +2,14 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.2] - 2026-12-19
+
+**公开页面短缓存 + stale-while-revalidate（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变）**
+
+- **公开 HTML 页缓存头调整**：首页、文章页、独立页面、分类/标签/归档/作者/自定义类型列表页等公开页面（含 Tier 0 直出静态页）的 `Cache-Control` 由 `public, max-age=0, must-revalidate` 改为 `public, max-age=60, stale-while-revalidate=600`。60 秒内回访直接命中本地缓存、不发条件请求；60 秒后到 660 秒内先用旧副本立即打开，同时后台带 `If-None-Match` 校验，内容未变回 304、有更新则下次访问即为新版。搜索页、404、后台与健康检查仍为 `no-store`，feed/sitemap 仍为 `public, max-age=300`，资源指纹与媒体缓存策略不变。
+- **同步范围**：`crates/web/src/render_public.rs` 的 `CC_PAGE` 常量、4 份 Nginx 模板（`deploy/nginx.conf.tmpl`、`deploy/nginx-https.conf.tmpl`、`deploy/nginx-native.conf.tmpl`、`deploy/nginx-native-https.conf.tmpl`）与 `etc/nginx.conf.example` 的 `/static/` 块缓存头、冒烟与端到端测试断言（含 304 响应保留页面缓存头的校验）。
+- **同时包含 0.9.1 之后主线的后台体验修复**：导航菜单与小工具改为勾选式交互并合并入口、工具页「导入内容」支持上传备份文件、侧边栏移除「内容类型」与「扩展市场」、首页「由 Pagella 驱动」链接指向 <https://github.com/izyw/Pagella>。
+
 ## [0.9.1] - 2026-12-19
 
 **Docker 一键部署与反代端口可配版（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变，应用二进制功能与 0.9.0 相同）**
