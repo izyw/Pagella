@@ -2484,11 +2484,12 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
         names.join("、")
     };
     let body = format!(
-        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入内容</h2><p class=\"muted small\">把内容粘贴到这里，系统会自动识别来源：<b>Pagella 导出 JSON</b>、<b>WordPress WXR（.xml）</b>、<b>Typecho .dat 备份（文本）</b>或 <b>Markdown（带 front-matter）</b>。内容按 (类型, slug) 去重跳过；正文用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章映射并保留回复层级。命令行批量导入（目录/文件）请用 <code>pagella import &lt;路径&gt;</code>。</p><form method=\"post\" action=\"/admin/tools/import\" class=\"stack\">{csrf}<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"粘贴 Pagella JSON / WordPress WXR / Typecho .dat / Markdown 文本\" required></textarea><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
+        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入内容</h2><p class=\"muted small\">上传文件或粘贴文本，系统会自动识别来源：<b>Pagella 导出 JSON</b>、<b>WordPress WXR（.xml）</b>、<b>Typecho .dat 备份</b>或 <b>Markdown（带 front-matter）</b>。内容按 (类型, slug) 去重跳过；正文用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章映射并保留回复层级。单次上限 {maxmb} MB；命令行批量导入（目录/文件）请用 <code>pagella import &lt;路径&gt;</code>。</p><form method=\"post\" action=\"/admin/tools/import\" enctype=\"multipart/form-data\" class=\"stack\">{csrf}<label>选择文件（.json / .xml / .dat / .md / .txt）<input type=\"file\" name=\"file\" accept=\".json,.xml,.dat,.md,.markdown,.txt,application/json,text/xml,text/markdown\"></label><label>或粘贴文本（选了文件时以文件为准）<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"粘贴 Pagella JSON / WordPress WXR / Typecho .dat / Markdown 文本\"></textarea></label><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
         csrf = a.form_hidden(),
         rows = rows,
         si = esc(&static_info),
         forms = forms,
+        maxmb = a.st.cfg.server.max_body_mb,
     );
     a.admin_page("工具", "tools", &body)
 }
@@ -2724,13 +2725,50 @@ pub(super) async fn tools_import(a: &mut Actx) -> Response {
     if !a.can("tools") {
         return a.forbidden("当前角色无权导入");
     }
-    let form = a.form();
-    let data = a.f(&form, "data");
-    if data.trim().is_empty() {
-        return a.message_page("导入失败", "请粘贴要导入的内容（Pagella JSON 导出 / WordPress WXR / Typecho .dat 备份文本 / Markdown）。");
+    // 输入来源：multipart 上传的 file 优先；没有文件时取表单里的 data 文本（粘贴或纯 urlencoded 提交）。
+    let is_multipart = a
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("multipart/form-data"));
+    let mut upload_name: Option<String> = None;
+    let data: Vec<u8> = if is_multipart {
+        match parse_multipart(&a.headers, &a.body) {
+            Ok(parts) => {
+                let mut picked: Option<MpPart> = None;
+                for p in parts {
+                    if p.name == "file" && p.filename.is_some() && !p.data.is_empty() {
+                        picked = Some(p);
+                        break;
+                    }
+                }
+                match picked {
+                    Some(f) => {
+                        upload_name = f.filename;
+                        f.data
+                    }
+                    None => a.f(&a.form(), "data").into_bytes(),
+                }
+            }
+            Err(e) => return a.message_page("导入失败", &format!("上传内容解析失败：{e}")),
+        }
+    } else {
+        a.f(&a.form(), "data").into_bytes()
+    };
+    if data.iter().all(|b| b.is_ascii_whitespace()) {
+        return a.message_page(
+            "导入失败",
+            "请选择要导入的文件，或粘贴要导入的内容（Pagella JSON 导出 / WordPress WXR / Typecho .dat 备份 / Markdown）。",
+        );
     }
+    // Markdown 上传时用文件名（去扩展名）作 slug 回退；其它格式不看 stem。
+    let stem = upload_name
+        .as_deref()
+        .map(|n| n.rsplit(['/', '\\']).next().unwrap_or(n))
+        .and_then(|n| n.rsplit_once('.').map(|(s, _)| s.to_string()))
+        .unwrap_or_default();
     let tz = tz_parse(&a.tz()).unwrap_or(chrono_tz::UTC);
-    let bundle = match crate::import::parse_bytes(data.as_bytes(), "", tz) {
+    let bundle = match crate::import::parse_bytes(&data, &stem, tz) {
         Ok(b) => b,
         Err(e) => return a.message_page("导入失败", &format!("{e:#}")),
     };

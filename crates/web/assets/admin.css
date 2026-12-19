@@ -2096,3 +2096,66 @@ body.admin.auth {
     color: #000;
   }
 }
+
+/* ---------- 导航与小工具（原菜单 + 小工具合并页） ---------- */
+
+.nav-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+
+.nav-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.nav-row input {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.nav-row input[name^="ml_"] {
+  flex: 0 0 180px;
+}
+
+.nav-add {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  margin-top: var(--s-3);
+}
+
+.nav-add select {
+  min-width: 220px;
+  max-width: 100%;
+}
+
+.widget-area {
+  padding: var(--s-4) 0;
+  border-top: 1px solid var(--rule);
+}
+
+.widget-area:first-of-type {
+  border-top: 0;
+  padding-top: var(--s-2);
+}
+
+.widget-area h3 {
+  margin: 0 0 var(--s-2);
+  font-size: 1rem;
+}
+
+@media (max-width: 640px) {
+  .nav-row {
+    flex-wrap: wrap;
+  }
+  .nav-row input[name^="ml_"] {
+    flex: 1 1 100%;
+  }
+  .nav-row input[name^="mu_"] {
+    flex: 1 1 auto;
+  }
+}

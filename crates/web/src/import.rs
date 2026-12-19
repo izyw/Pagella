@@ -130,7 +130,12 @@ pub fn parse_bytes(data: &[u8], stem_hint: &str, tz: Tz) -> Result<ImportBundle>
     if trimmed.contains("<rss") || trimmed.contains("<channel") || trimmed.contains("wp:post_id") {
         return parse_wxr_str(trimmed, tz);
     }
-    if !stem_hint.is_empty() && (trimmed.contains("\n---\n") || trimmed.starts_with("---")) {
+    // Markdown：上传 .md 文件（有 stem）看 front-matter 或 `---` 分隔；纯粘贴文本没有文件名，
+    // 只认以 front-matter（`---` 开头）的内容，避免把任意文本误判成文章。
+    let has_fm_start = trimmed.starts_with("---");
+    if (!stem_hint.is_empty() && (trimmed.contains("\n---\n") || has_fm_start))
+        || (stem_hint.is_empty() && has_fm_start && trimmed[3..].contains("\n---"))
+    {
         let mut b = ImportBundle { source: "markdown".into(), ..Default::default() };
         push_markdown_article(&mut b, text, stem_hint, None, tz)?;
         return Ok(b);

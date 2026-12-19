@@ -489,6 +489,58 @@
     });
   }
 
+  /* ---------- 3.6 页头导航：下拉添加链接行 / 删除行（外观 → 导航与小工具） ---------- */
+
+  var navRows = $("#nav-rows");
+  if (navRows) {
+    var nextNav = parseInt(navRows.getAttribute("data-next") || "0", 10) || 0;
+    var navSel = $("[data-add-nav]");
+    var navAddBtn = $("[data-add-nav-btn]");
+    var addNavRow = function (label, url) {
+      var i = nextNav++;
+      var row = document.createElement("div");
+      row.className = "nav-row";
+      var a = document.createElement("input");
+      a.name = "ml_" + i;
+      a.value = label || "";
+      a.placeholder = "显示文字";
+      a.maxLength = 60;
+      a.setAttribute("aria-label", "链接文字");
+      var b = document.createElement("input");
+      b.name = "mu_" + i;
+      b.value = url || "";
+      b.placeholder = "/path/ 或 https://…";
+      b.maxLength = 500;
+      b.setAttribute("aria-label", "链接地址");
+      var del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn ghost btn--sm";
+      del.setAttribute("data-del-nav", "");
+      del.title = "删除这一项";
+      del.setAttribute("aria-label", "删除这一项");
+      del.textContent = "×";
+      row.appendChild(a);
+      row.appendChild(b);
+      row.appendChild(del);
+      navRows.appendChild(row);
+      a.focus();
+    };
+    if (navSel && navAddBtn) {
+      navAddBtn.addEventListener("click", function () {
+        var opt = navSel.options[navSel.selectedIndex];
+        if (!opt || !opt.value) return;
+        addNavRow(opt.getAttribute("data-label") || "", opt.getAttribute("data-url") || "");
+        navSel.value = "";
+      });
+    }
+    navRows.addEventListener("click", function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest("[data-del-nav]") : null;
+      if (!btn || !navRows.contains(btn)) return;
+      var row = btn.closest(".nav-row");
+      if (row) row.parentNode.removeChild(row);
+    });
+  }
+
   /* ---------- 4. 登录页等：聚焦首个空输入框（服务端已有 autofocus，这里兜底） ---------- */
 
   var authCard = $(".auth-card");
