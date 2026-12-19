@@ -30,6 +30,18 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.0 → 0.9.1：Docker 一键部署与反代端口可配（无数据库迁移 / 配置完全兼容）
+
+`pagella --version` 为 `0.9.1`；数据库 schema 仍为 **7**，主题接口 1 / 插件接口 1 不变，应用二进制功能与 0.9.0 相同（变化在 `deploy/` 脚本、Nginx 模板与容器入口脚本）。属于普通 PATCH 升级，无需重新初始化或迁移。
+
+- **Docker 部署升级**：
+  1. 在安装目录（默认 `/opt/pagella-docker`）把 `.env` 的 `PAGELLA_IMAGE` 或 `docker-compose.yml` 的镜像标签改为 `izyw/pagella:0.9.1`，执行 `docker compose pull app && docker compose up -d app`。
+  2. 仅当需要自定义端口或重新配置时再执行 `sudo bash deploy/setup.sh --reconfigure`（沿用已有数据卷；新增 `HTTP_PORT` / `HTTPS_PORT`，未写时默认 80 / 443）。
+  3. `curl -fsS http://127.0.0.1:8787/healthz` 确认 `version` 为 `0.9.1`、`status=ok`。
+- **自定义端口**：在 `.env` 设置 `HTTP_PORT=8080`、`HTTPS_PORT=8443` 后 `docker compose up -d app`，容器内 Nginx 即监听 8080 / 8443，可配外部反代（如 1Panel OpenResty）转发。注意：容器为 `network_mode: host`，端口直接占宿主机端口；申请 Let's Encrypt 证书时 HTTP-01 仍要求公网 80 可达，请用外部反代把域名 80 的 `/.well-known/acme-challenge/` 转到 `HTTP_PORT`，无需证书时加 `--no-cert`。
+- **旧镜像留存**：Docker Hub 只保留最新版本标签，发布 0.9.1 后 `0.9.0` 标签会被清理；如需留用 0.9.0 镜像请提前 `docker pull izyw/pagella:0.9.0`。
+- **裸机安装**：`install.sh` / `get-native.sh` 仅更新版本号，二进制功能未变，无需强制升级。
+
 ## 0.8.2 → 0.9.0：Hugo 借鉴能力版（数据库迁移 schema 6 → 7 / 新增配置 / 插件环境变量默认隔离）
 
 `pagella --version` 为 `0.9.0`，数据库 schema 升为 **7**（主题接口 1、插件接口 1 不变）。首次启动（`serve` / `migrate`）会自动先把 `blog.db` 备份为同目录 `blog.db.bak`，再在一个事务内执行 `migrations/0007_hugo_features.sql`：为 `contents` 增加 `lang`/`translation_key`、为 `media` 增加 `owner_content_id`，新增 `content_links`、`content_redirects`、`page_deps`、`content_related`、`content_sections` 与 `section_fts`，并重建 `post_fts`（增加 `excerpt` 列，保留原有数据回填）。

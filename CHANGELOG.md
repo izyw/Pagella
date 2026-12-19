@@ -2,6 +2,24 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.1] - 2026-12-19
+
+**Docker 一键部署与反代端口可配版（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变，应用二进制功能与 0.9.0 相同）**
+
+### 一键脚本（deploy/get.sh、deploy/setup.sh）
+- **填错/中断后原样重跑**：`get.sh` 检测到安装目录已有 Pagella 安装文件时不再报错退出，而是跳过下载，直接进入该目录执行 `deploy/setup.sh` 续做或重新配置。交互模式已有 `.env` 时询问沿用 / 备份后覆盖 / 退出；`--yes` 且显式带了参数时先备份旧 `.env`（`.env.bak.<时间戳>`）再重写；未指定 `--admin-pass` 时沿用旧密码。
+- **系统支持**：白名单新增 Debian 13（现为 Ubuntu 24.04 / Debian 12 / Debian 13）；白名单外系统在交互模式仍可确认继续。
+- **端口可选**：新增 `--http-port <端口>`、`--https-port <端口>`（默认 80 / 443；拒绝内部回环端口 8787，也拒绝两者相同）。交互模式逐项询问，填写的端口先用 `ss` 检查占用，被占用时打印占用进程并重新询问，直接回车取默认值；80 被其他程序占用不再直接退出。
+- **证书可选**：新增 `--cert` / `--no-cert`（`--http-only` 保留为同义词）。交互模式询问是否申请 Let's Encrypt 证书；选不申请则只起 HTTP，`PUBLIC_URL` 自动带端口写成 `http://域名[:端口]`。新增 `--public-url <地址>` 覆盖站点对外地址。证书开启且 HTTP 端口不是 80 时明确提醒：HTTP-01 验证仍要求公网 80 能访问 `/.well-known/acme-challenge/`，需要外部反代把域名 80 转到该端口。
+
+### 反代模板与镜像
+- `deploy/nginx.conf.tmpl` / `deploy/nginx-https.conf.tmpl` 的 `listen` 端口、HTTPS 301 跳转目标与 `Alt-Svc` 全部参数化（`${HTTP_PORT}` / `${HTTPS_PORT}` / `${HTTPS_PORT_SUFFIX}`）；`deploy/docker-entrypoint.sh` 渲染时替换 `DOMAIN`、`HTTP_PORT`、`HTTPS_PORT`、`HTTPS_PORT_SUFFIX`，并校验端口范围与互斥。
+- `docker-compose.yml` 向容器传递 `HTTP_PORT` / `HTTPS_PORT`；`deploy/.env.example` 新增 `HTTP_PORT=80`、`HTTPS_PORT=443`；`Dockerfile` 与 `scripts/docker-build.sh` 的构建期模板渲染断言同步支持自定义端口。
+- `deploy/get.sh` 帮助与提示文本同步（续跑说明、端口与证书选项）。
+
+### 文档
+- `README.md` 更新安装前提（Docker 方式支持 Debian 13、自定义端口）、重跑续做说明、端口/证书选项表与外部反代说明。
+
 ## [0.9.0] - 2026-12-19
 
 **Hugo 借鉴能力版（数据库迁移 schema 6 → 7，含 0.8.3 基础扩展与 0.9 内容能力；主题接口 1 / 插件接口 1 兼容）**：按《Hugo 源码借鉴调研》A/B/C 清单落地短代码、渲染钩子、内部引用、别名 301、资源指纹与依赖增量重建、按需派生图与 EXIF 旋转、搜索分面/权重/片段/分节定位、i18n 文案与译文关联、附件归属、相关内容、模板查找链与数据文件、默认字段与 archetype、`index.md`/`index.json`/`llms.txt` 等能力。
