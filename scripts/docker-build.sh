@@ -101,7 +101,7 @@ case "$APP_OUT" in
 esac
 # 镜像内置主配置 + 已渲染的默认模板（构建期断言留下的临时产物已删除，这里手工渲染 HTTP 模板再测）
 docker run --rm --entrypoint sh "pagella:$VERSION" -c \
-  'DOMAIN=example.com envsubst "\${DOMAIN}" < /etc/nginx/templates/nginx.conf.tmpl > /etc/nginx/conf.d/default.conf && nginx -t && rm -f /etc/nginx/conf.d/default.conf' >/dev/null 2>&1 \
+  'DOMAIN=example.com HTTP_PORT=80 HTTPS_PORT=443 HTTPS_PORT_SUFFIX= envsubst "\${DOMAIN} \${HTTP_PORT} \${HTTPS_PORT} \${HTTPS_PORT_SUFFIX}" < /etc/nginx/templates/nginx.conf.tmpl > /etc/nginx/conf.d/default.conf && nginx -t && rm -f /etc/nginx/conf.d/default.conf' >/dev/null 2>&1 \
   || die "镜像内 nginx -t 失败（主配置或模板无法加载）"
 log "  nginx -t 通过"
 LBL="$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.version"}}' "pagella:$VERSION" 2>/dev/null || true)"

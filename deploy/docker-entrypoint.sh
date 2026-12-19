@@ -4,8 +4,8 @@
 # 容器以 root 启动（nginx master 需要绑 80/443）；Pagella 子进程一律降权到 uid 1000（pagella）运行。
 # 顺序固定、整体幂等：
 #   0) 非 serve 子命令（如 docker compose run --rm app pagella backup）降权后直接透传；
-#   1) 按 NGINX_CONF 选模板（nginx.conf.tmpl / nginx-https.conf.tmpl），envsubst 只替换 ${DOMAIN}，
-#      渲染到 /etc/nginx/conf.d/default.conf；nginx -t 预检，失败即退出并打印原因；
+#   1) 按 NGINX_CONF 选模板（nginx.conf.tmpl / nginx-https.conf.tmpl），envsubst 只替换
+#      DOMAIN / HTTP_PORT / HTTPS_PORT / HTTPS_PORT_SUFFIX，渲染到 /etc/nginx/conf.d/default.conf；nginx -t 预检，失败即退出并打印原因；
 #   2) /opt/pagella/config/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install（pagella 用户执行），否则提示并 exit 1；
 #   3) pagella migrate（幂等；schema 低于代码则升级，高于代码 exit 1 并打印降级提示）；
 #   4) 后台启动 pagella serve（uid 1000），等健康检查通过后启动 nginx（root master，daemon off）；
@@ -17,11 +17,24 @@ CONFIG_PATH="${PAGELLA_CONFIG:-/opt/pagella/config/config.toml}"
 NGINX_CONF="${NGINX_CONF:-nginx.conf.tmpl}"
 NGINX_TMPL_DIR="${NGINX_TMPL_DIR:-/etc/nginx/templates}"
 DOMAIN="${DOMAIN:-localhost}"
+HTTP_PORT="${HTTP_PORT:-80}"
+HTTPS_PORT="${HTTPS_PORT:-443}"
 PAGELLA_UID="${PAGELLA_UID:-1000}"
 PAGELLA_GID="${PAGELLA_GID:-1000}"
 
+# 端口校验（防止 .env 写错导致 nginx -t 报含糊错误）
+case "$HTTP_PORT" in ''|*[!0-9]*) echo "[pagella] HTTP_PORT 不合法：${HTTP_PORT}" >&2; exit 1 ;; esac
+case "$HTTPS_PORT" in ''|*[!0-9]*) echo "[pagella] HTTPS_PORT 不合法：${HTTPS_PORT}" >&2; exit 1 ;; esac
+if [ "$HTTP_PORT" -lt 1 ] || [ "$HTTP_PORT" -gt 65535 ] || [ "$HTTPS_PORT" -lt 1 ] || [ "$HTTPS_PORT" -gt 65535 ]; then
+    echo "[pagella] HTTP_PORT=${HTTP_PORT} / HTTPS_PORT=${HTTPS_PORT} 超出 1-65535" >&2
+    exit 1
+fi
+# HTTPS 模板里 80→HTTPS 的 301 跳转要带上自定义 HTTPS 端口；默认 443 时留空不加端口
+HTTPS_PORT_SUFFIX=""
+[ "$HTTPS_PORT" != "443" ] && HTTPS_PORT_SUFFIX=":${HTTPS_PORT}"
+
 export PAGELLA_CONFIG="$CONFIG_PATH"
-export DOMAIN
+export DOMAIN HTTP_PORT HTTPS_PORT HTTPS_PORT_SUFFIX
 
 # 以 pagella 用户跑一条命令（已是非 root 时直接执行，便于本地调试）
 as_pagella() {
@@ -59,8 +72,8 @@ if [ ! -f "$TMPL" ]; then
     echo "[pagella] 找不到 nginx 模板：${TMPL}（NGINX_CONF 可选 nginx.conf.tmpl / nginx-https.conf.tmpl）" >&2
     exit 1
 fi
-# 仅替换 ${DOMAIN}，$host / $scheme 等 nginx 变量原样保留（等价原官方入口的 NGINX_ENVSUBST_FILTER）
-envsubst '${DOMAIN}' < "$TMPL" > /etc/nginx/conf.d/default.conf
+# 仅替换部署变量，$host / $scheme 等 nginx 变量原样保留（等价原官方入口的 NGINX_ENVSUBST_FILTER）
+envsubst '${DOMAIN} ${HTTP_PORT} ${HTTPS_PORT} ${HTTPS_PORT_SUFFIX}' < "$TMPL" > /etc/nginx/conf.d/default.conf
 
 # tmpfs 挂载的 /var/cache/nginx 属主为 root，nginx worker（nginx 用户）需要读写权限
 mkdir -p /var/cache/nginx/client_temp /var/cache/nginx/proxy_temp /var/cache/nginx/fastcgi_temp \

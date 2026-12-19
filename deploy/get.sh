@@ -6,11 +6,12 @@
 #
 # 说明：
 #   - 自动完成：下载发布包（优先体积更小的 .tar.xz，无 xz 或旧版本回退 .tar.gz）→ 校验 SHA256 → 解压到安装目录 → 执行 deploy/setup.sh。
-#   - 未提供的项由 deploy/setup.sh 在终端逐项询问（站点域名、证书邮箱、站点名、管理员用户名与密码、时区），
-#     直接回车使用方括号内的默认值；无需手动编辑脚本或修改命令。
+#   - 未提供的项由 deploy/setup.sh 在终端逐项询问（站点域名、是否申请证书、HTTP/HTTPS 端口、证书邮箱、
+#     站点名、管理员用户名与密码、时区），直接回车使用方括号内的默认值；无需手动编辑脚本或修改命令。
 #   - 需要预填或无人值守时，可在命令末尾追加 -- 后跟 setup.sh 选项（--domain / --email / --yes /
-#     --site-name / --admin-pass / --http-only / --acme-staging / --mirror cn / --reconfigure 等，
-#     见 setup.sh -h）。
+#     --site-name / --admin-pass / --no-cert / --http-only / --http-port 8080 / --https-port 8443 /
+#     --public-url / --acme-staging / --mirror cn / --reconfigure 等，见 setup.sh -h）。
+#   - 中途失败或填错后，原样重跑同一条命令即可：检测到已有安装目录会跳过下载，直接进入目录续做/重配。
 #   - 安装脚本会装 Docker、拉取 Docker Hub 单镜像 izyw/pagella:<ver>（应用 + Nginx 反代合一）并启动，
 #     无需手动下载、解压或上传任何文件。
 #
@@ -44,9 +45,9 @@ Pagella Docker 一键安装脚本（自动安装 Docker）
 不用 Docker 的裸机一键安装见 deploy/get-native.sh：
   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
 
-不带参数运行即可：下载并校验发布包后，脚本会在终端逐项询问站点域名、ACME 证书邮箱、站点名称、
-管理员用户名与密码、时区（直接回车取默认值），随后自动完成部署（安装 Docker、拉镜像、起服务、
-申请证书、定时备份）。
+不带参数运行即可：下载并校验发布包后，脚本会在终端逐项询问站点域名、是否申请证书、HTTP/HTTPS 端口、
+ACME 证书邮箱、站点名称、管理员用户名与密码、时区（直接回车取默认值），随后自动完成部署（安装 Docker、
+拉镜像、起服务、申请证书、定时备份）。中途失败或填错后，原样重跑本命令即可续做（不会重新下载）。
 
 需要预填或无人值守时，在命令末尾加「--」后跟选项：
   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
@@ -58,7 +59,11 @@ Pagella Docker 一键安装脚本（自动安装 Docker）
   --site-name <name>     站点名
   --admin-user <name>    管理员用户名（默认 admin）
   --admin-pass <pass>    管理员密码（缺省自动生成并打印一次）
-  --http-only            先只部署 HTTP，不申请证书
+  --no-cert / --http-only 不申请证书，只部署 HTTP（之后再重跑可补证书）
+  --cert                 申请 Let's Encrypt 证书并启用 HTTPS（默认）
+  --http-port <port>     Nginx HTTP 端口（默认 80；被占用时可改 8080 等，由外部反代转发）
+  --https-port <port>    Nginx HTTPS 端口（默认 443；申请证书时监听）
+  --public-url <url>     站点对外地址 PUBLIC_URL（做外部反代时填外部地址）
   --mirror cn            安装 Docker / 拉镜像走国内镜像
   --reconfigure          对已有安装目录重跑配置（不动数据卷）
   -h, --help             显示本帮助并退出
@@ -142,6 +147,30 @@ if [ -z "$VERSION" ]; then
 fi
 log "目标版本：$VERSION"
 
+INSTALL_DIR="${PAGELLA_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+
+# 已有安装目录（上次安装中途失败、或重复执行一键命令）：不重新下载，直接进入已有目录执行 setup.sh 续做/重配。
+# 这样某一步填错或中途报错后，原样重跑同一条命令即可，不需要手动换命令进目录。
+if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ] && [ "${PAGELLA_DRY_RUN:-0}" != "1" ]; then
+    if [ -f "$INSTALL_DIR/deploy/setup.sh" ] && [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
+        log "检测到已有安装目录：$INSTALL_DIR（沿用已有文件续做，不重新下载）"
+        if [ "$(id -u)" -ne 0 ]; then
+            die "请以 root 运行：curl -fsSL ... | sudo bash"
+        fi
+        cd "$INSTALL_DIR"
+        if [ -r /dev/tty ] && [ -t 0 ] 2>/dev/null; then
+            bash ./deploy/setup.sh "$@"
+        elif [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
+            bash ./deploy/setup.sh "$@" < /dev/tty
+        else
+            bash ./deploy/setup.sh "$@"
+        fi
+        exit $?
+    fi
+    die "安装目录已存在且非空，但不是 Pagella Docker 安装目录（缺少 deploy/setup.sh 或 docker-compose.yml）：$INSTALL_DIR
+  请换一个安装目录：sudo PAGELLA_INSTALL_DIR=/opt/pagella-docker-2 bash ...；或确认后清空该目录再重跑。"
+fi
+
 # 无参数且没有可交互终端时，提前给出明确的非交互用法（避免下载完才在 setup.sh 报缺域名）
 INTERACTIVE=0
 if [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
@@ -166,7 +195,6 @@ else
     TAR_EXTRACT="-xzf"
     TARBALL_FALLBACK=""
 fi
-INSTALL_DIR="${PAGELLA_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
 
 # ---------------------------------------------------------------------------
 # 2) 下载到临时目录
@@ -249,10 +277,8 @@ if [ "$(id -u)" -ne 0 ]; then
     die "请以 root 运行：curl -fsSL ... | sudo bash -s -- ..."
 fi
 if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
-    die "安装目录已存在且非空：$INSTALL_DIR
-  升级或重新配置请进入该目录执行：
-    cd $INSTALL_DIR && sudo bash deploy/setup.sh $*
-  如需换一个安装目录，先删除或移走旧目录，或设置环境变量 PAGELLA_INSTALL_DIR 后重跑本脚本。"
+    die "安装目录已存在且非空：$INSTALL_DIR（不是 Pagella Docker 安装目录）
+  请换一个安装目录（PAGELLA_INSTALL_DIR），或确认后清空该目录再重跑。"
 fi
 mkdir -p "$(dirname "$INSTALL_DIR")"
 mv "$PKG_DIR" "$INSTALL_DIR"

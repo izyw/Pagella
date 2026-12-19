@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Pagella 一键部署脚本（版本 0.9.0，规格见设计方案 v11 第 23.7 / 23.8 节）
 #
-# 在全新 Ubuntu 24.04（Debian 12 次要支持）上把「装 Docker → 生成配置 → 取镜像（单镜像：应用 + Nginx 反代合一）→
-# 起应用与反代 → 证书与 HTTPS → 安全加固 → cron → 收尾」压成一条命令。
+# 在全新 Ubuntu 24.04 / Debian 12 / Debian 13 上把「装 Docker → 生成配置 → 取镜像（单镜像：应用 + Nginx 反代合一）→
+# 起应用与反代（默认 80/443，可用 --http-port / --https-port 改成其他端口）→ 证书与 HTTPS（--no-cert 可跳过）→ 安全加固 → cron → 收尾」压成一条命令。
 #
 # 退出码：0 成功；1 环境/参数/应用未起来；2 站点已起但证书或 HTTPS 验证失败（HTTP 仍可用）；
 #         3 镜像拉取（且本地构建）失败。任何失败都不删除已生成的 .env、卷与数据，重跑可续做。
@@ -29,10 +29,28 @@ MIRROR=""
 SKIP_DOCKER_INSTALL=0
 RECONFIGURE=0
 TEST_MODE="${PAGELLA_TEST:-0}"
+HTTP_PORT=80
+HTTPS_PORT=443
+PUBLIC_URL_OVERRIDE=""
+PORT_FLAG_SET=0
+CERT_FLAG_SET=0
+EXPLICIT_FLAGS=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${APP_DIR}/.env"
+
+# 已有 .env 时沿用其中的端口作为默认值（--reconfigure/重跑时不悄悄改回 80/443）
+ENV_HTTP_PORT=""
+ENV_HTTPS_PORT=""
+if [ -f "$ENV_FILE" ]; then
+    ENV_HTTP_PORT="$(grep -m1 '^HTTP_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+    ENV_HTTPS_PORT="$(grep -m1 '^HTTPS_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+    case "$ENV_HTTP_PORT" in ''|*[!0-9]*) ENV_HTTP_PORT="" ;; esac
+    case "$ENV_HTTPS_PORT" in ''|*[!0-9]*) ENV_HTTPS_PORT="" ;; esac
+    [ -n "$ENV_HTTP_PORT" ] && HTTP_PORT="$ENV_HTTP_PORT"
+    [ -n "$ENV_HTTPS_PORT" ] && HTTPS_PORT="$ENV_HTTPS_PORT"
+fi
 
 log()  { printf '[pagella] %s\n' "$*"; }
 warn() { printf '[pagella][WARN] %s\n' "$*" >&2; }
@@ -54,7 +72,12 @@ Pagella ${VERSION} 一键部署脚本
   --admin-user <name>    管理员用户名（默认 admin）
   --admin-pass <pass>    管理员密码（缺省自动生成 24 位；<12 位或弱密码拒绝）
   --timezone <iana>      站点时区（默认 Asia/Shanghai）
+  --cert                 申请 Let's Encrypt 证书并启用 HTTPS（默认行为，交互模式下会询问）
+  --no-cert              不申请证书，只起 HTTP（同 --http-only）
   --http-only            只起 HTTP、不申请证书（内网/无域名/先验证）
+  --http-port <port>     Nginx HTTP 监听端口（默认 80；80 被占用时可改 8080 等，由外部反代转发）
+  --https-port <port>    Nginx HTTPS 监听端口（默认 443；申请证书时才会监听）
+  --public-url <url>     站点对外地址 PUBLIC_URL（默认按域名与端口拼接；做外部反代时可填 https://域名）
   --acme-staging         用 Let's Encrypt staging 试跑证书流程
   --mirror cn            安装 Docker / 拉镜像走国内镜像（需同时提供环境变量
                          DOCKER_APT_MIRROR 与/或 DOCKER_REGISTRY_MIRROR，未提供则报错退出，脚本不猜来源）
@@ -64,7 +87,7 @@ Pagella ${VERSION} 一键部署脚本
 
 脚本不做的事：
   - 不修改 DNS 解析、不修改云安全组（请自行放行 80/443，且不要放行 8787）
-  - 不接管已被其他进程占用的 80/443（会报错并打印占用进程）
+  - 不取 80/443：默认占用 80/443，被占用会报错并打印占用进程；可用 --http-port / --https-port 换空闲端口
   - 不删除任何 Docker 卷或数据（不使用 down -v）
   - 不替你设置 ufw 开机自启（仅在 ufw 已激活时追加放行规则）
   - 不安装 fail2ban、不做 SSH 加固与宿主机补丁
@@ -81,14 +104,19 @@ EOF
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --yes) ASSUME_YES=1 ;;
-        --domain) DOMAIN="${2:-}"; shift ;;
-        --email) EMAIL="${2:-}"; shift ;;
-        --site-name) SITE_NAME="${2:-}"; shift ;;
-        --admin-user) ADMIN_USER="${2:-}"; shift ;;
-        --admin-pass) ADMIN_PASS="${2:-}"; shift ;;
-        --timezone) TZ_NAME="${2:-}"; shift ;;
-        --http-only) HTTP_ONLY=1 ;;
-        --acme-staging) ACME_STAGING=1 ;;
+        --domain) DOMAIN="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --email) EMAIL="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --site-name) SITE_NAME="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --admin-user) ADMIN_USER="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --admin-pass) ADMIN_PASS="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --timezone) TZ_NAME="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --cert) HTTP_ONLY=0; CERT_FLAG_SET=1; EXPLICIT_FLAGS=1 ;;
+        --no-cert) HTTP_ONLY=1; CERT_FLAG_SET=1; EXPLICIT_FLAGS=1 ;;
+        --http-only) HTTP_ONLY=1; CERT_FLAG_SET=1; EXPLICIT_FLAGS=1 ;;
+        --http-port) HTTP_PORT="${2:-}"; PORT_FLAG_SET=1; EXPLICIT_FLAGS=1; shift ;;
+        --https-port) HTTPS_PORT="${2:-}"; PORT_FLAG_SET=1; EXPLICIT_FLAGS=1; shift ;;
+        --public-url) PUBLIC_URL_OVERRIDE="${2:-}"; EXPLICIT_FLAGS=1; shift ;;
+        --acme-staging) ACME_STAGING=1; EXPLICIT_FLAGS=1 ;;
         --mirror) MIRROR="${2:-}"; shift ;;
         --skip-docker-install) SKIP_DOCKER_INSTALL=1 ;;
         --reconfigure) RECONFIGURE=1 ;;
@@ -109,7 +137,7 @@ if [ "$ASSUME_YES" -eq 1 ]; then
         exit 1
     fi
     if [ "$HTTP_ONLY" -eq 0 ] && [ -z "$EMAIL" ] && [ "$RECONFIGURE" -eq 0 ]; then
-        err "非交互模式（--yes）申请证书时必须提供 --email"
+        err "非交互模式（--yes）申请证书时必须提供 --email（不需要证书请加 --no-cert / --http-only）"
         exit 1
     fi
 fi
@@ -126,8 +154,71 @@ ask() {
     fi
 }
 
+valid_port() {
+    case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+# 该端口是否被「非本项目」的进程占用（本项目已运行的 app 容器占着旧端口时可用于沿用）
+port_used_by_other() {
+    local port="$1" holders="" cur_http cur_https
+    command -v ss >/dev/null 2>&1 || return 1
+    holders="$(ss -ltnpH "sport = :${port}" 2>/dev/null || true)"
+    [ -n "$holders" ] || return 1
+    cur_http="${ENV_HTTP_PORT:-80}"
+    cur_https="${ENV_HTTPS_PORT:-443}"
+    if [ -f "$ENV_FILE" ] && command -v docker >/dev/null 2>&1 \
+        && (cd "$APP_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx app) \
+        && { [ "$port" = "$cur_http" ] || [ "$port" = "$cur_https" ]; }; then
+        return 1
+    fi
+    return 0
+}
+
+ask_port() {
+    local label="$1" def="${2:-80}" cur=""
+    while :; do
+        cur="$(ask "${label}（1-65535，回车用 ${def}）" "$def")"
+        if ! valid_port "$cur"; then
+            warn "端口必须是 1-65535 之间的整数：${cur}"
+            continue
+        fi
+        if [ "$cur" = "8787" ]; then
+            warn "8787 是 Pagella 应用内部回环端口，请换一个（如 8080 / 8443）"
+            continue
+        fi
+        if port_used_by_other "$cur"; then
+            warn "端口 ${cur} 已被占用：$(ss -ltnpH "sport = :${cur}" 2>/dev/null | head -n 2 | tr '\n' ' ')"
+            warn "请换一个空闲端口（或先停掉占用进程）"
+            def="$cur"
+            continue
+        fi
+        printf '%s' "$cur"
+        return 0
+    done
+}
+
 if [ "$ASSUME_YES" -eq 0 ]; then
     [ -z "$DOMAIN" ] && DOMAIN="$(ask '站点域名（如 blog.example.com）')"
+    if [ "$CERT_FLAG_SET" -eq 0 ]; then
+        ans="$(ask "是否申请 Let's Encrypt 证书并启用 HTTPS？（y=申请 / n=只部署 HTTP）" 'y')"
+        case "$ans" in
+            n|N|no|NO|否) HTTP_ONLY=1 ;;
+            *) HTTP_ONLY=0 ;;
+        esac
+        CERT_FLAG_SET=1
+    fi
+    if [ "$PORT_FLAG_SET" -eq 0 ]; then
+        HTTP_PORT="$(ask_port 'Nginx HTTP 访问端口' "$HTTP_PORT")"
+        if [ "$HTTP_ONLY" -eq 0 ]; then
+            HTTPS_PORT="$(ask_port 'Nginx HTTPS 访问端口' "$HTTPS_PORT")"
+            while [ "$HTTPS_PORT" = "$HTTP_PORT" ]; do
+                warn "HTTPS 端口不能与 HTTP 端口（${HTTP_PORT}）相同"
+                HTTPS_PORT="$(ask_port 'Nginx HTTPS 访问端口' "$HTTPS_PORT")"
+            done
+        fi
+        PORT_FLAG_SET=1
+    fi
     if [ -z "$EMAIL" ]; then
         if [ "$HTTP_ONLY" -eq 0 ]; then
             EMAIL="$(ask 'ACME 证书邮箱')"
@@ -148,7 +239,29 @@ if [ -z "$DOMAIN" ]; then
     exit 1
 fi
 if [ "$HTTP_ONLY" -eq 0 ] && [ -z "$EMAIL" ]; then
-    err "申请证书需要 --email；不需要 HTTPS 请加 --http-only"
+    err "申请证书需要 --email；不需要 HTTPS 请加 --no-cert（或 --http-only）"
+    exit 1
+fi
+
+# 端口合法性（交互模式已在 ask_port 里校验，这里兜底 CLI 传入与端口冲突）
+if ! valid_port "$HTTP_PORT"; then
+    err "--http-port 必须是 1-65535 的整数：${HTTP_PORT}"
+    exit 1
+fi
+if [ "$HTTP_PORT" = "8787" ]; then
+    err "HTTP 端口不能是 8787（Pagella 应用内部回环端口），请换一个（如 8080）"
+    exit 1
+fi
+if ! valid_port "$HTTPS_PORT"; then
+    err "--https-port 必须是 1-65535 的整数：${HTTPS_PORT}"
+    exit 1
+fi
+if [ "$HTTPS_PORT" = "8787" ]; then
+    err "HTTPS 端口不能是 8787（Pagella 应用内部回环端口），请换一个（如 8443）"
+    exit 1
+fi
+if [ "$HTTP_ONLY" -eq 0 ] && [ "$HTTPS_PORT" = "$HTTP_PORT" ]; then
+    err "HTTP 端口与 HTTPS 端口不能相同（都是 ${HTTP_PORT}）"
     exit 1
 fi
 
@@ -160,11 +273,15 @@ case "$DOMAIN" in
         ;;
 esac
 if [ "$DOMAIN" = "localhost" ] && [ "$TEST_MODE" != "1" ] && [ "$HTTP_ONLY" -eq 0 ]; then
-    err "localhost 无法申请证书，请加 --http-only"
+    err "localhost 无法申请证书，请加 --no-cert / --http-only"
     exit 1
 fi
 
-# 密码：缺省自动生成 24 位（只含字母数字，避免 shell 特殊字符），最后只打印一次
+# 密码：已有 .env 且本次没给 --admin-pass 时沿用旧密码（避免重配后打印出实际未生效的新密码）
+if [ -z "$ADMIN_PASS" ] && [ -f "$ENV_FILE" ]; then
+    ADMIN_PASS="$(grep -m1 '^PAGELLA_INIT_ADMIN_PASS=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+fi
+# 缺省自动生成 24 位（只含字母数字，避免 shell 特殊字符），最后只打印一次
 if [ -z "$ADMIN_PASS" ]; then
     ADMIN_PASS="$(openssl rand -base64 48 | tr -dc 'A-Za-z0-9' | head -c 24)"
     ADMIN_PASS_GENERATED=1
@@ -175,11 +292,21 @@ if [ "${#ADMIN_PASS}" -lt 12 ]; then
 fi
 SITE_NAME="${SITE_NAME:-我的博客}"
 
+# 对外地址：默认按协议 + 域名 + 非默认端口拼接；自定义外部反代可用 --public-url 覆盖
 if [ "$HTTP_ONLY" -eq 1 ]; then
-    PUBLIC_URL="http://${DOMAIN}"
+    DEFAULT_SCHEME="http"
+    DEFAULT_PORT_SUFFIX=""
+    [ "$HTTP_PORT" != "80" ] && DEFAULT_PORT_SUFFIX=":${HTTP_PORT}"
 else
-    PUBLIC_URL="https://${DOMAIN}"
+    DEFAULT_SCHEME="https"
+    DEFAULT_PORT_SUFFIX=""
+    [ "$HTTPS_PORT" != "443" ] && DEFAULT_PORT_SUFFIX=":${HTTPS_PORT}"
 fi
+PUBLIC_URL="${PUBLIC_URL_OVERRIDE:-${DEFAULT_SCHEME}://${DOMAIN}${DEFAULT_PORT_SUFFIX}}"
+case "$PUBLIC_URL" in
+    http://*|https://*) ;;
+    *) err "--public-url 必须是 http:// 或 https:// 开头的完整地址：${PUBLIC_URL}"; exit 1 ;;
+esac
 
 if [ "$MIRROR" = "cn" ]; then
     if [ -z "${DOCKER_APT_MIRROR:-}" ] && [ -z "${DOCKER_REGISTRY_MIRROR:-}" ]; then
@@ -207,12 +334,12 @@ if [ -r /etc/os-release ]; then
     OS_PRETTY="$(. /etc/os-release >/dev/null 2>&1; printf '%s' "${PRETTY_NAME:-unknown}")"
 fi
 case "${OS_ID}:${OS_VER}" in
-    ubuntu:24.04|debian:12) log "系统：${OS_PRETTY}（受支持）" ;;
+    ubuntu:24.04|debian:12|debian:13) log "系统：${OS_PRETTY}（受支持）" ;;
     *)
         if [ "$ASSUME_YES" -eq 1 ] || [ "$TEST_MODE" = "1" ]; then
-            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（Ubuntu 24.04 / Debian 12），继续执行"
+            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（Ubuntu 24.04 / Debian 12 / Debian 13），继续执行"
         else
-            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（推荐 Ubuntu 24.04 / Debian 12）"
+            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（推荐 Ubuntu 24.04 / Debian 12 / Debian 13）"
             ans="$(ask '仍要继续？输入 yes 继续' 'no')"
             if [ "$ans" != "yes" ]; then
                 err "已取消"
@@ -262,19 +389,20 @@ if [ "$TEST_MODE" != "1" ]; then
     esac
 fi
 
-# 80/443 占用检查（非本 compose 项目占用则拒绝）
+# Nginx 监听端口占用检查（默认 80/443，或 --http-port / --https-port 指定的端口；非本 compose 项目占用则拒绝）
 if command -v ss >/dev/null 2>&1 && [ "$TEST_MODE" != "1" ]; then
-    for port in 80 443; do
+    CHECK_PORTS="${HTTP_PORT}"
+    [ "$HTTP_ONLY" -eq 0 ] && CHECK_PORTS="${HTTP_PORT} ${HTTPS_PORT}"
+    for port in $CHECK_PORTS; do
         HOLDERS="$(ss -ltnpH "sport = :${port}" 2>/dev/null || true)"
         if [ -n "$HOLDERS" ]; then
-            # 允许 nginx 由本目录的 compose 项目持有（通过 docker compose ps 粗判）
-            if [ -f "$ENV_FILE" ] && (cd "$APP_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx app); then
-                log "端口 ${port} 已由本项目的 app 容器持有，沿用"
-            else
-                err "端口 ${port} 已被占用，且不是本项目的容器："
+            if port_used_by_other "$port"; then
+                err "端口 ${port} 已被其他进程占用："
                 printf '%s\n' "$HOLDERS" >&2
-                err "请先停止占用进程（或 docker compose down）后重试"
+                err "可换空闲端口重跑（例如加 --http-port 8080 --https-port 8443），或先停止占用进程，再由外部反代转发到新端口"
                 exit 1
+            else
+                log "端口 ${port} 已由本项目的 app 容器持有，沿用"
             fi
         fi
     done
@@ -379,8 +507,13 @@ step 3 "生成配置 .env（0600）"
 ENV_WRITE=1
 if [ -f "$ENV_FILE" ] && [ "$RECONFIGURE" -eq 0 ]; then
     if [ "$ASSUME_YES" -eq 1 ]; then
-        ENV_WRITE=0
-        log ".env 已存在且指定了 --yes：沿用现有 .env（如需覆盖请加 --reconfigure 或删除后重跑）"
+        if [ "$EXPLICIT_FLAGS" -eq 1 ]; then
+            ENV_WRITE=1
+            log "已有 .env，但本次显式指定了配置参数：按新参数重写 .env（旧文件会备份为 .env.bak.<ts>）"
+        else
+            ENV_WRITE=0
+            log ".env 已存在且未指定新的配置参数：沿用现有 .env（如需覆盖请加 --reconfigure）"
+        fi
     else
         ans="$(ask '.env 已存在：沿用(k) / 覆盖旧文件并备份为 .env.bak.<ts>(o) / 退出(q)' 'k')"
         case "$ans" in
@@ -404,6 +537,8 @@ if [ "$ENV_WRITE" -eq 1 ]; then
 DOMAIN=${DOMAIN}
 PUBLIC_URL=${PUBLIC_URL}
 ACME_EMAIL=${EMAIL}
+HTTP_PORT=${HTTP_PORT}
+HTTPS_PORT=${HTTPS_PORT}
 NGINX_CONF=${NGINX_CONF_DEFAULT}
 PAGELLA_INIT=1
 PAGELLA_INIT_SITE_NAME=${SITE_NAME}
@@ -425,6 +560,14 @@ else
     if grep -q '^PAGELLA_INIT_ADMIN_USER=' "$ENV_FILE"; then
         ADMIN_USER="$(grep '^PAGELLA_INIT_ADMIN_USER=' "$ENV_FILE" | head -n1 | cut -d= -f2-)"
     fi
+    # 端口与对外地址以 .env 为准（避免界面里填的新端口实际没生效却按新端口做健康检查）
+    _env_p="$(grep -m1 '^HTTP_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+    valid_port "$_env_p" && HTTP_PORT="$_env_p"
+    _env_p="$(grep -m1 '^HTTPS_PORT=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+    valid_port "$_env_p" && HTTPS_PORT="$_env_p"
+    _env_u="$(grep -m1 '^PUBLIC_URL=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
+    [ -n "$_env_u" ] && PUBLIC_URL="$_env_u"
+    log "沿用 .env：HTTP 端口 ${HTTP_PORT}、HTTPS 端口 ${HTTPS_PORT}、对外地址 ${PUBLIC_URL}"
 fi
 
 # 后续 compose 命令统一在 APP_DIR 下执行（自动读取 .env）
@@ -479,7 +622,7 @@ if [ "$APP_READY" -ne 1 ]; then
     docker compose logs --tail=80 app >&2 || true
     exit 1
 fi
-log "容器已就绪：Pagella 127.0.0.1:8787（仅回环）+ Nginx 80"
+log "容器已就绪：Pagella 127.0.0.1:8787（仅回环）+ Nginx ${HTTP_PORT}"
 
 # ---------------------------------------------------------------------------
 # [6/8] 反代模板、证书与 HTTPS
@@ -510,20 +653,30 @@ wait_http() {
     return 1
 }
 
-# 先确保服务端模板是 HTTP 版（ACME webroot 需要 80 端口；沿用旧 .env 时可能还停在 https 模板/证书已失效）
+# 健康检查用的访问地址（自定义非默认端口时要带端口）
+HTTP_AUTHORITY="${DOMAIN}"
+[ "$HTTP_PORT" != "80" ] && HTTP_AUTHORITY="${DOMAIN}:${HTTP_PORT}"
+HTTPS_AUTHORITY="${DOMAIN}"
+[ "$HTTPS_PORT" != "443" ] && HTTPS_AUTHORITY="${DOMAIN}:${HTTPS_PORT}"
+
+# 先确保服务端模板是 HTTP 版（ACME webroot 走 ${HTTP_PORT}；沿用旧 .env 时可能还停在 https 模板/证书已失效）
 set_env_key "NGINX_CONF" "nginx.conf.tmpl"
 docker compose up -d app
 if [ "$HTTP_ONLY" -eq 1 ]; then
-    if wait_http "http://${DOMAIN}/healthz" 30; then
-        log "HTTP 站点可用：http://${DOMAIN}/healthz"
+    if wait_http "http://${HTTP_AUTHORITY}/healthz" 30; then
+        log "HTTP 站点可用：http://${HTTP_AUTHORITY}/healthz"
     else
         err "HTTP 站点在 60s 内未就绪，最近日志："
         docker compose logs --tail=80 app >&2 || true
         exit 2
     fi
 else
-    if ! wait_http "http://${DOMAIN}/healthz" 30; then
+    if ! wait_http "http://${HTTP_AUTHORITY}/healthz" 30; then
         warn "HTTP 阶段健康检查未通过，仍尝试申请证书（可能 DNS 未生效）"
+    fi
+    if [ "$HTTP_PORT" != "80" ]; then
+        warn "HTTP 端口为 ${HTTP_PORT}（非 80）：申请 Let's Encrypt 证书仍需公网 80 能访问域名的 /.well-known/acme-challenge/；"
+        warn "  请确认已有外部反代把 ${DOMAIN}:80 转发到本机 ${HTTP_PORT}，否则证书申请会失败（可先用 --no-cert 只部署 HTTP）"
     fi
     CERT_ARGS=()
     if [ "$ACME_STAGING" -eq 1 ]; then
@@ -538,20 +691,21 @@ else
     CERT_RC=$?
     set -e
     if [ "$CERT_RC" -ne 0 ]; then
-        err "证书申请失败（站点仍保持 HTTP 可用，可用 http://${DOMAIN}/ 验证）"
+        err "证书申请失败（站点仍保持 HTTP 可用，可用 http://${HTTP_AUTHORITY}/ 验证）"
         err "排查要点：域名 DNS 是否已指向本机；云安全组与防火墙是否放行 80；域名是否被拦截；"
-        err "也可加 --acme-staging 先试跑，或先用 --http-only 只部署 HTTP"
+        err "若用了自定义 --http-port，外部 80 是否已转发到 ${HTTP_PORT}；"
+        err "也可加 --acme-staging 先试跑，或先用 --no-cert / --http-only 只部署 HTTP"
         exit 2
     fi
     set_env_key "NGINX_CONF" "nginx-https.conf.tmpl"
     docker compose up -d app
-    if wait_http "https://${DOMAIN}/healthz" 15; then
-        log "HTTPS 站点可用：https://${DOMAIN}/healthz"
+    if wait_http "https://${HTTPS_AUTHORITY}/healthz" 15; then
+        log "HTTPS 站点可用：https://${HTTPS_AUTHORITY}/healthz"
     else
         warn "HTTPS 验证未通过，回滚到 HTTP 模板"
         set_env_key "NGINX_CONF" "nginx.conf.tmpl"
         docker compose up -d app
-        err "HTTPS 未在 30s 内就绪（证书可能尚未生效），已回滚为 HTTP 模板；请检查 certbot 日志后重跑"
+        err "HTTPS 未在 30s 内就绪（证书可能尚未生效或 ${HTTPS_PORT} 端口未放行），已回滚为 HTTP 模板；请检查 certbot 日志后重跑"
         exit 2
     fi
 fi
@@ -650,8 +804,11 @@ SCHEME="https"
 # --http-only 或尚未切到 https 模板时是纯 HTTP
 if [ "$HTTP_ONLY" -eq 1 ] || ! grep -q '^NGINX_CONF=nginx-https.conf.tmpl' "$ENV_FILE"; then
     SCHEME="http"
+    BASE_URL="http://${HTTP_AUTHORITY}"
+else
+    SCHEME="https"
+    BASE_URL="https://${HTTPS_AUTHORITY}"
 fi
-BASE_URL="${SCHEME}://${DOMAIN}"
 check_header "${BASE_URL}/healthz" "x-content-type-options" "nosniff"
 check_header "${BASE_URL}/healthz" "content-security-policy" "default-src"
 # CSP 由应用生成（带逐请求 nonce），Tier 0 静态首页由 Nginx 直出不经过应用、本身没有 CSP，
@@ -687,6 +844,7 @@ EOF
 fi
 cat <<EOF
   配置文件：${ENV_FILE}（0600）
+  Nginx 端口：HTTP ${HTTP_PORT}$([ "$HTTP_ONLY" -eq 0 ] && echo " / HTTPS ${HTTPS_PORT}")
   部署形态：单镜像单容器（Pagella 应用 + Nginx 反代）$([ "$HTTP_ONLY" -eq 1 ] && echo '，仅 HTTP（未申请证书）')
 --------------------------------------------------------------------
   常用命令（在 ${APP_DIR} 下执行）：

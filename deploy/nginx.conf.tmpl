@@ -1,7 +1,7 @@
 # Pagella HTTP 版 server 模板（内置在镜像 /etc/nginx/templates/）
 # 容器入口脚本（deploy/docker-entrypoint.sh）按 .env 的 NGINX_CONF 选中本文件，用
-# `envsubst '${DOMAIN}'` 只替换 ${DOMAIN}（$host 等 nginx 变量不受影响），渲染到 /etc/nginx/conf.d/default.conf。
-# 本模板只监听 80，用于 ACME 签发与 HTTP 阶段验证；
+# `envsubst` 只替换 ${DOMAIN} ${HTTP_PORT} ${HTTPS_PORT} ${HTTPS_PORT_SUFFIX}（$host 等 nginx 变量不受影响），渲染到 /etc/nginx/conf.d/default.conf。
+# 本模板只监听 ${HTTP_PORT}（默认 80），用于 ACME 签发与 HTTP 阶段验证；
 # 证书就绪后由 setup.sh 把 .env 的 NGINX_CONF 改为 nginx-https.conf.tmpl 并重启 app。
 
 upstream pagella {
@@ -10,7 +10,7 @@ upstream pagella {
 }
 
 server {
-    listen 80 default_server backlog=4096 fastopen=256;
+    listen ${HTTP_PORT} default_server backlog=4096 fastopen=256;
     server_name ${DOMAIN};
 
     root /opt/pagella/var;

@@ -132,7 +132,7 @@ RUN set -eux; \
     grep -q -- '--with-http_v3_module' /tmp/nginx-V.txt; \
     printf 'load_module modules/ngx_http_brotli_filter_module.so;\nload_module modules/ngx_http_brotli_static_module.so;\nevents {}\nhttp {}\n' > /tmp/load-test.conf; \
     nginx -t -c /tmp/load-test.conf; \
-    DOMAIN=example.com envsubst '${DOMAIN}' < /etc/nginx/templates/nginx.conf.tmpl > /etc/nginx/conf.d/default.conf; \
+    DOMAIN=example.com HTTP_PORT=80 HTTPS_PORT=443 HTTPS_PORT_SUFFIX= envsubst '${DOMAIN} ${HTTP_PORT} ${HTTPS_PORT} ${HTTPS_PORT_SUFFIX}' < /etc/nginx/templates/nginx.conf.tmpl > /etc/nginx/conf.d/default.conf; \
     nginx -t; \
     rm -f /tmp/load-test.conf /tmp/nginx-v.txt /tmp/nginx-V.txt /etc/nginx/conf.d/default.conf
 

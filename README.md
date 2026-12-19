@@ -37,7 +37,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 
 ### 安装
 
-动手之前要准备好：一台 x86_64 的 Linux VPS（支持 Ubuntu 24.04 和 Debian 12），域名已经解析到这台机器，放行 80 和 443 端口（8787 不要对外开放）。三种方式任选其一：
+动手之前要准备好：一台 x86_64 的 Linux VPS（Docker 方式支持 Ubuntu 24.04、Debian 12 / 13），域名已经解析到这台机器，默认要放行 80 和 443 端口（8787 不要对外开放；80/443 已被其他程序占用时可改用自定义端口，见方式二）。三种方式任选其一：
 
 | 方式 | 需要 Docker？ | 一条命令入口 | 适合谁 |
 | --- | --- | --- | --- |
@@ -79,13 +79,23 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native
 
 **方式二：Docker 一键安装（脚本会自动装 Docker）**
 
-同样是一条命令，终端逐项询问域名、ACME 证书邮箱、站点名、管理员账号密码、时区：
+同样是一条命令，终端逐项询问站点域名、是否申请证书、HTTP/HTTPS 端口、ACME 证书邮箱、站点名、管理员账号密码、时区（每项都有方括号默认值，直接回车即可）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
 ```
 
-脚本会依次：查最新的 Release → 下载发布包（优先 `.tar.xz`，无 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 问站点域名、ACME 证书邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS → 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。中途某一步失败了可以重跑，已经生成的东西不会丢。
+脚本会依次：查最新的 Release → 下载发布包（优先 `.tar.xz`，无 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 询问站点域名、是否申请证书、端口、邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS（选 `n` 不申请证书则只起 HTTP）→ 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。
+
+中途某一步填错或失败了，**原样重跑同一条命令**即可：脚本检测到已有 `/opt/pagella-docker` 会跳过下载，直接进入续做/重新配置（已有 `.env` 会问沿用还是备份后覆盖，数据卷不动）。
+
+**80/443 已被占用（例如机器上已有 1Panel 的 OpenResty）**：交互询问端口时直接填空闲端口，或在命令行指定：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --http-port 8080 --https-port 8443 --no-cert
+```
+
+之后由你自己的外部反代转发到 `127.0.0.1:8080`。若要申请 Let's Encrypt 证书，HTTP-01 验证仍要求公网 80 能访问 `/.well-known/acme-challenge/`，即外部反代需把域名 80 的 ACME 路径转到 `HTTP_PORT`，并在申请成功时把 HTTPS 转发到 `HTTPS_PORT`；做外部反代时可用 `--public-url https://你的域名` 覆盖站点对外地址。
 
 想提前填好，或者完全无人值守，就在 `--` 后面加上选项：
 
@@ -94,7 +104,9 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 | `--domain` / `--email` | 域名与 ACME 证书邮箱 |
 | `--yes` | 非交互，没指定的项用默认值 |
 | `--site-name` / `--admin-user` / `--admin-pass` / `--timezone` | 站点名、管理员账号密码、时区 |
-| `--http-only` | 只部署 HTTP，之后再补证书 |
+| `--cert` / `--no-cert`（同 `--http-only`） | 申请证书启用 HTTPS（默认）/ 不申请证书只部署 HTTP |
+| `--http-port` / `--https-port` | Nginx 监听端口，默认 80 / 443；可改 8080 / 8443 配合外部反代 |
+| `--public-url` | 站点对外地址 `PUBLIC_URL`（外部反代时填 `https://域名`，默认按域名与端口拼接） |
 | `--acme-staging` | 用 Let's Encrypt 的测试环境演练，免得触发签发频率限制 |
 | `--mirror cn` | 走国内源，必须同时提供 `DOCKER_APT_MIRROR` / `DOCKER_REGISTRY_MIRROR` |
 | `--skip-docker-install` | 机器上已有 docker 和 compose v2，跳过装 Docker |
