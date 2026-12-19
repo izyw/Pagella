@@ -183,6 +183,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         "/feed/atom" | "/feed/atom/" | "/atom/" | "/atom" => return serve_feed(&st, true, req.headers()).await,
         "/sitemap.xml" => return serve_sitemap(&st, req.headers()).await,
         "/robots.txt" => return serve_robots(&st, req.headers()).await,
+        "/sw.js" => return serve_theme_sw(&st, req.headers()).await,
         _ => {}
     }
 
@@ -555,6 +556,44 @@ fn share_cache() -> &'static moka::future::Cache<String, Arc<ShareAsset>> {
 /// 推进静态资源缓存的异步维护（容量淘汰 / 过期回收），由全局维护任务周期调用。
 pub async fn maintain_share_cache() {
     share_cache().run_pending_tasks().await;
+}
+
+/// 活动主题提供的 Service Worker 脚本（`/sw.js`，作用域为站点根）。
+/// 读 `usr/themes/<活动主题>/sw.js`；主题不提供则 404（页面里的注册调用静默失败，不影响浏览）。
+/// 用 `no-cache` + ETag：浏览器每次 SW 更新检查都向源站确认，拿到最新脚本或 304。
+async fn serve_theme_sw(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
+    let slug = st.themes.runtime().slug.clone();
+    let Some(p) = pagella_core::util::safe_join(&st.themes_dir, &format!("{slug}/sw.js")) else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    let Ok(bytes) = tokio::fs::read(&p).await else {
+        return text_response(StatusCode::NOT_FOUND, "404");
+    };
+    let etag = crate::cache::etag_of(&bytes);
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.split(',').any(|part| {
+            let v = part.trim().trim_start_matches("W/").trim_matches('"');
+            v == "*" || v == etag.trim_matches('"')
+        }) {
+            let b = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, "no-cache")
+                .header("x-content-type-options", "nosniff");
+            let mut resp = b.body(Body::empty()).unwrap_or_else(|_| Response::new(Body::empty()));
+            resp.extensions_mut().insert(CacheStatus("bypass"));
+            return resp;
+        }
+    }
+    let b = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .header(header::ETAG, &etag)
+        .header("x-content-type-options", "nosniff");
+    let mut resp = b.body(Body::from(bytes)).unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.extensions_mut().insert(CacheStatus("bypass"));
+    resp
 }
 
 async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap, query: &str) -> Response {

@@ -30,6 +30,20 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.2 → 0.9.3：默认主题 Service Worker + 非阻塞插件样式（无数据库迁移 / 配置完全兼容）
+
+`pagella --version` 为 `0.9.3`；数据库 schema 仍为 **7**，主题接口 1 / 插件接口 1 不变，无需迁移。属于普通 PATCH 升级。
+
+- **改了什么**：默认主题「纸墨」新增 `sw.js` 并在页面 `load` 后注册 `/sw.js`，回访时公开页面与静态资源先取浏览器本地副本、后台静默刷新（后台、API、评论、搜索、Feed、媒体与 Range 请求不接管）；公开分发新增 `/sw.js`（取活动主题目录下 `sw.js`，`no-cache` + ETag，缺失 404）。内置 `code-copy` 插件注入的样式表链接改为非阻塞（`media="print" onload="this.media='all'"`），首屏少等一次往返。HTTP/2 与 HTTP/1.1 访客同样生效，不依赖 HTTP/3。
+- **默认主题自动更新**：`usr/themes/default/` 下未被你改过的文件在启动时自动覆盖为新版（`layout.html` 增加注册脚本、新增 `sw.js`）；若你改过默认主题的 `layout.html`，它会被保留，此时 `sw.js` 会释放但不被注册，页面照常工作（想启用可手动在 `layout.html` 的 `</body>` 前加入：`<script nonce="{{ csp_nonce }}">if("serviceWorker"in navigator)window.addEventListener("load",function(){navigator.serviceWorker.register("/sw.js").catch(function(){})});</script>`）。第三方主题不受影响。
+- **Docker 部署升级**：把 `.env` 的 `PAGELLA_IMAGE` 或 `docker-compose.yml` 的镜像标签改为 `izyw/pagella:0.9.3`，执行 `docker compose pull app && docker compose up -d app`。保留现有 `.env`；容器内 Nginx 模板本次无改动，无需调整反代。
+- **外层 OpenResty / Nginx 可选加固（HTTP/3 + 0-RTT）**：
+  - 确认 `http { http3 on; ... }`（OpenResty 1.21+ / Nginx 1.25+ 开启 HTTP/3 需要；主配置里没有且 `listen 443 quic` 已在站点配置时补上，`openresty -t && openresty -s reload` 或面板重载）。站点 `server` 块保持 `listen 443 ssl;` + `listen 443 quic;`、`ssl_protocols TLSv1.3;`、`add_header Alt-Svc 'h3=":443"; ma=2592000';`。
+  - 在站点 `server` 块加一行 `ssl_early_data on;` 开启 TLS 1.3 早数据（0-RTT / QUIC 0-RTT），回访客户端握手与首个请求可并行；纯静态只读站无重放风险，若后方有会改状态的 POST 接入可再按需加 `proxy_set_header Early-Data $ssl_early_data;`。
+  - 验证：`curl -sI https://你的域名/ | grep -i alt-svc` 应见 `h3=":443"`；`nginx -V 2>&1 | grep -o with-http_v3_module` 或 `openresty -V` 应有 http_v3；支持 HTTP/3 的客户端（如 `curl --http3-only`、Chrome DevTools Protocol 列）访问协议应为 h3。
+- **验证**：`curl -fsS http://127.0.0.1:8787/healthz` 确认 `version` 为 `0.9.3`、`status=ok`；`curl -sI https://你的域名/sw.js` 应 200、`Content-Type: text/javascript; charset=utf-8`、`Cache-Control: no-cache`；首页 HTML 含 `navigator.serviceWorker.register("/sw.js")`。
+- **回滚**：换回 0.9.2 二进制/镜像即可（无数据结构变化）。已注册的 `/sw.js` 在 0.9.2 下返回 404，浏览器按规范自动注销该注册，无残留影响。
+
 ## 0.9.1 → 0.9.2：公开页面短缓存 + stale-while-revalidate（无数据库迁移 / 配置完全兼容）
 
 `pagella --version` 为 `0.9.2`；数据库 schema 仍为 **7**，主题接口 1 / 插件接口 1 不变，无需迁移。属于普通 PATCH 升级。

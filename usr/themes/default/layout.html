@@ -14,6 +14,7 @@
 </main>
 {% include "partials/footer.html" %}
 {% block scripts %}{% endblock %}
+<script nonce="{{ csp_nonce }}">if("serviceWorker"in navigator)window.addEventListener("load",function(){navigator.serviceWorker.register("/sw.js").catch(function(){})});</script>
 {% if settings('dark_mode') != '0' %}<script src="{{ 'theme.js'|asset }}" defer></script>{% endif %}
 </body>
 </html>

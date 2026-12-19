@@ -96,6 +96,36 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert!(h.get("strict-transport-security").is_some(), "缺少 HSTS");
     let html = body_text(resp).await;
     assert!(html.contains("<!DOCTYPE html>") && html.contains("<html"), "首页不是 HTML");
+    assert!(
+        html.contains("navigator.serviceWorker.register(\"/sw.js\")"),
+        "首页未注册默认主题 Service Worker"
+    );
+
+    // 2.5) 默认主题 Service Worker：/sw.js 根路径可取、禁 HTTP 缓存、带 ETag 且条件请求 304
+    let req = Request::builder().uri("/sw.js").body(Body::empty()).unwrap();
+    let resp = send(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        Some("text/javascript; charset=utf-8")
+    );
+    assert_eq!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-cache"));
+    let sw_etag = resp
+        .headers()
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("/sw.js 必须带 ETag")
+        .to_string();
+    let sw = body_text(resp).await;
+    assert!(sw.contains("pagella-shell-v1") && sw.contains("addEventListener(\"fetch\""), "/sw.js 内容异常");
+    let req = Request::builder()
+        .uri("/sw.js")
+        .header(header::IF_NONE_MATCH, &sw_etag)
+        .body(Body::empty())
+        .unwrap();
+    let resp = send(&app, req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()), Some("no-cache"));
 
     // 3) If-None-Match → 304 且无正文
     let req = Request::builder()

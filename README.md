@@ -7,8 +7,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.9.2`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.9.2`（数据库 schema 7 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.9.3`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
+| 版本 | `0.9.3`（数据库 schema 7 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -23,7 +23,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 
 **普通访客来了，根本不用惊动 Pagella。** Nginx 的 `location /` 按固定顺序做三件事：请求带了 `__Host-sid` Cookie，转给 Pagella；带了查询参数（`?` 后面有东西），转给 Pagella；剩下的先看 `static$uri/index.html` 有没有，没有再看 `static$uri` 本身，有就直接内部重写，把这个文件返回去，压缩文件交给 `brotli_static` / `gzip_static` 发送。所以只要命中静态页，请求就不会进 Pagella 进程，不花压缩的 CPU，也不会出现在 Pagella 的访问日志里。能写成静态页的是那些谁来看都一样的页面：文章页、独立页面、首页、分类页、标签页、归档第一页。带查询参数的请求、搜索、feed、翻页第 2 页以后（`n ≥ 2`）以及后台，仍然交给 Pagella 处理。
 
-**进了 Pagella 也不慢。** 落到 Pagella 的请求，先查进程内的 moka 缓存（进程活着期间一直在内存里的缓存）。缓存里同时放 HTML 原文和 br 压缩后的字节，按真实字节数算容量，默认最多 64MB；响应带一个由内容哈希算出的强 ETag，访客带着 `If-None-Match` 来问，内容没变就回 304，省掉重新传。公开页面（包括 Nginx 直出的静态页）统一带 `Cache-Control: public, max-age=60, stale-while-revalidate=600`：访客 60 秒内回访直接用本地缓存、一个请求都不发；过了 60 秒到 10 分钟内先用本地旧副本立即打开，同时后台带 ETag 条件请求校验，内容没变就续期、有更新则下次访问拿到新版。搜索页、404 和后台仍是 `no-store`。静态资源和 8MB 以内的媒体文件另外有内存缓存（16MB 和 64MB），命中后直接共享内存里的那段字节，不用拷贝。万一缓存里也没有，那就只剩两件事：从 SQLite 读，用常驻内存的模板字节码渲染。
+**进了 Pagella 也不慢。** 落到 Pagella 的请求，先查进程内的 moka 缓存（进程活着期间一直在内存里的缓存）。缓存里同时放 HTML 原文和 br 压缩后的字节，按真实字节数算容量，默认最多 64MB；响应带一个由内容哈希算出的强 ETag，访客带着 `If-None-Match` 来问，内容没变就回 304，省掉重新传。公开页面（包括 Nginx 直出的静态页）统一带 `Cache-Control: public, max-age=60, stale-while-revalidate=600`：访客 60 秒内回访直接用本地缓存、一个请求都不发；过了 60 秒到 10 分钟内先用本地旧副本立即打开，同时后台带 ETag 条件请求校验，内容没变就续期、有更新则下次访问拿到新版。搜索页、404 和后台仍是 `no-store`。默认主题还带一个 Service Worker（`/sw.js`）：访客第二次访问起，公开页面与静态资源直接从浏览器本地副本出（同时后台静默刷新），不用等任何网络往返，离线也能打开看过的页面；后台、搜索、评论、Feed 与媒体不在它的接管范围。静态资源和 8MB 以内的媒体文件另外有内存缓存（16MB 和 64MB），命中后直接共享内存里的那段字节，不用拷贝。万一缓存里也没有，那就只剩两件事：从 SQLite 读，用常驻内存的模板字节码渲染。
 
 **静态页只是顺手生成的副本。** 真正算数的数据在数据库里，静态页丢了、旧了都不怕。只改了文章内容、链接没变的时候，后台只重建这篇文章的页面和受影响的列表页（最多 6 页）。要是链接变了（改 slug、改自定义链接、切换永久链接模板）、发布状态变了，或者删掉了已发布的内容，就走全站级流程：先把 `static/` 整个改名挪走，后台重建好新目录后再把旧的删掉，这样旧链接的静态页（连同 `.br`）不会留在那儿。评论变动会攒 5 秒再处理，避免每来一条评论就重建一次。换主题、改设置、开关插件、执行 `cache rebuild` 也都算全站级。单个静态页没了，或者某一页生成失败，顶多是这次请求回源，不会给访客 404 或 500。`pagella backup` 只备份 `blog.db`。
 
@@ -128,7 +128,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.9.2
+  izyw/pagella:0.9.3
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -136,8 +136,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.2/pagella-0.9.2-linux-x86_64.tar.xz
-tar xJf pagella-0.9.2-linux-x86_64.tar.xz && cd pagella-0.9.2-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.3/pagella-0.9.3-linux-x86_64.tar.xz
+tar xJf pagella-0.9.3-linux-x86_64.tar.xz && cd pagella-0.9.3-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务

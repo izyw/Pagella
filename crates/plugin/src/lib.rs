@@ -455,8 +455,10 @@ impl NativePlugin for CodeCopy {
                     if !host.has_cap("assets") {
                         return Ok(None);
                     }
+                    // 非阻塞加载：media=print 先不挡首屏渲染，load 后切回 all（与主题 async_css 同一写法，
+                    // 该内联处理器已在 CSP 的 'unsafe-hashes' 白名单中）。正文页首屏按钮样式由主题内联 critical 兜底。
                     Ok(Some(
-                        "<link rel=\"stylesheet\" href=\"/assets/plugins/code-copy/code-copy.css\">".to_string(),
+                        "<link rel=\"stylesheet\" href=\"/assets/plugins/code-copy/code-copy.css\" media=\"print\" onload=\"this.media='all'\">".to_string(),
                     ))
                 }
                 sdk::HOOK_FILTER_FOOTER => {

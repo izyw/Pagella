@@ -2,6 +2,16 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.3] - 2026-12-19
+
+**回访秒开版：默认主题 Service Worker + 消除首屏阻塞样式往返（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变）**
+
+- **默认主题 Service Worker（回访秒开）**：新增 `usr/themes/default/sw.js`，`layout.html` 在页面 `load` 后注册根作用域 `/sw.js`（失败静默）。同源 GET 的公开页面与静态资源改为「先回本地副本、同时后台发真实请求刷新副本」（cache-first + 后台更新）：访客第二次访问起，首页/文章页打开不再等服务器 RTT；发布新文章后后台刷新完成的下一次访问即为新版。后台、API、评论、搜索、Feed、`/sitemap.xml`、`/robots.txt`、`/healthz`、`/media/`、`/assets/admin/`、跨域与带 `Range` 的请求一律不接管；缓存仓名为 `pagella-shell-v1`，最多保留 120 条、激活时清理旧 `pagella-` 仓并 `clients.claim()`。
+- **`/sw.js` 路由**：公开分发新增固定路径 `/sw.js`，读取活动主题目录下的 `sw.js` 原样返回（`text/javascript; charset=utf-8`、`Cache-Control: no-cache` + ETag，条件请求回 304）；活动主题不提供该文件时返回 404，前端注册静默失败，不影响页面。Nginx 模板无需改动：`/sw.js` 无静态页产物，按现有 `location /` 回源到应用。
+- **`code-copy` 内置插件样式改非阻塞**：`filter.head` 输出的样式表链接由阻塞式改为 `media="print" onload="this.media='all'"`（与主题异步样式同一写法，复用 CSP `'unsafe-hashes'` 已放行的内联处理器哈希，CSP 无需放宽）。文章页复制按钮的首屏样式由 `post-critical.css` 内联承担；首页/列表页首屏不再为一个 349B 的阻塞样式表多等一次往返。
+- **HTTP/3 与 0-RTT**：`UPGRADE.md` 补充外层 OpenResty / Nginx 开启 TLS 1.3 早数据（`ssl_early_data on;`）的配置说明与验证方法；程序与模板不默认写入该指令（未编 QUIC 的 Nginx 会因未知指令拒启）。
+- **测试**：`crates/web/tests/router_smoke.rs` 增加 `/sw.js`（200、`text/javascript`、`no-cache`、ETag → 304）与首页注册脚本断言；`scripts/e2e.sh` 增加 `/sw.js` 全链路断言，以及临时启用内置 `code-copy` 插件验证 `head` 仅含非阻塞样式链接、随后停用恢复。
+
 ## [0.9.2] - 2026-12-19
 
 **公开页面短缓存 + stale-while-revalidate（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变）**

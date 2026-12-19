@@ -109,6 +109,13 @@ need "安全头 nosniff" "$(hdr x-content-type-options)" "nosniff"
 need "安全头 CSP" "$(hdr content-security-policy)" "default-src 'self'"
 need "安全头 HSTS" "$(hdr strict-transport-security)" "max-age=31536000"
 need "首页是 HTML" "$(body)" "<!DOCTYPE html>"
+need "首页注册 Service Worker（/sw.js）" "$(body)" 'navigator.serviceWorker.register("/sw.js")'
+C=$(api GET /sw.js); need "GET /sw.js → 200" "$C" "200"
+need "/sw.js content-type javascript" "$(hdr content-type)" "text/javascript"
+need "/sw.js Cache-Control no-cache" "$(hdr cache-control)" "no-cache"
+need "/sw.js 内容含缓存仓名 pagella-shell-v1" "$(body)" "pagella-shell-v1"
+SW_ETAG=$(hdr etag)
+C=$(api GET /sw.js -H "If-None-Match: $SW_ETAG"); need "/sw.js 条件请求 → 304" "$C" "304"
 
 C=$(api GET / -H "If-None-Match: $H_ETAG"); need "If-None-Match → 304" "$C" "304"
 need "304 保留页面缓存头" "$(hdr cache-control)" "public, max-age=60, stale-while-revalidate=600"
@@ -208,6 +215,16 @@ echo "[3/3++] 第三方主题与插件接入"
 C=$(api GET /admin -b "$JAR"); need "取后台 csrf_token（接入测试）" "$C" "200"
 TOK=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
 [ -n "$TOK" ] && ok "取到后台表单 csrf_token" || bad "未取到后台表单 csrf_token"
+
+# 0.9.3：启用内置 code-copy 插件后，head 中的插件样式应为非阻塞加载（media=print + onload），随后停用恢复
+C=$(api POST /admin/plugins/code-copy/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+need "启用内置 code-copy 插件 → 303" "$C" "303"
+C=$(api GET /); need "启用 code-copy 后首页 → 200" "$C" "200"
+need "code-copy.css 非阻塞加载（media=print onload）" "$(body)" "href=\"/assets/plugins/code-copy/code-copy.css\" media=\"print\" onload=\"this.media='all'\""
+if printf '%s' "$(body)" | grep -q 'code-copy.css">'; then bad "head 仍存在阻塞式 code-copy.css link"; else ok "head 无阻塞式 code-copy.css link"; fi
+C=$(api GET /assets/plugins/code-copy/code-copy.css); need "code-copy.css → 200" "$C" "200"
+C=$(api POST /admin/plugins/code-copy/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+need "停用内置 code-copy 插件 → 303" "$C" "303"
 
 # 建一篇含外链与图片的文章
 C=$(api POST /admin/posts/save -b "$JAR" \
