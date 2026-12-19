@@ -38,6 +38,25 @@ enum Cmd {
         /// 额外监听地址（覆盖 config.server.bind）
         #[arg(long)]
         bind: Option<String>,
+        /// A5：监听 usr/ 主题模板与资源变化，按依赖局部重建静态页并刷新主题
+        #[arg(long)]
+        watch: bool,
+    },
+    /// 查看生效配置（脱敏，标注来源：default / file / env）
+    Config {
+        #[command(subcommand)]
+        op: ConfigCmd,
+    },
+    /// 检查已发布正文与站内链接（404 / 301 报表）
+    CheckLinks {
+        /// 以 JSON 输出
+        #[arg(long)]
+        json: bool,
+    },
+    /// 文章管理
+    Post {
+        #[command(subcommand)]
+        op: PostCmd,
     },
     /// 立即备份数据库（VACUUM INTO）
     Backup,
@@ -123,6 +142,8 @@ enum ThemeCmd {
     Check { slug: String },
     /// 激活主题（并递增 content_epoch）
     Activate { slug: String },
+    /// 新建主题骨架（复制默认主题并改名，可直接激活后修改）
+    New { slug: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -186,8 +207,31 @@ struct ImportArgs {
 enum CacheCmd {
     /// 清空内存缓存并递增 content_epoch
     Flush,
-    /// 全站级重建静态页（Tier 0）+ 预热
-    Rebuild,
+    /// 全站级重建静态页（Tier 0）+ 预热；--stats 输出 C3 构建清单与指标
+    Rebuild {
+        #[arg(long)]
+        stats: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum ConfigCmd {
+    /// 展示脱敏后的生效配置（--json 机器可读）
+    Show {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum PostCmd {
+    /// 列出内容（可按状态/类型过滤）
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        r#type: Option<String>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -554,7 +598,7 @@ async fn cmd_migrate(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_serve(cfg: Config, bind: Option<String>) -> Result<()> {
+async fn cmd_serve(cfg: Config, bind: Option<String>, watch: bool) -> Result<()> {
     if cfg.security.secret_key.trim().is_empty() {
         bail!("config.security.secret_key 缺失：拒绝启动（请先运行 `pagella install`）");
     }
@@ -587,7 +631,87 @@ async fn cmd_serve(cfg: Config, bind: Option<String>) -> Result<()> {
         static_dir,
         state.cfg.cache.static_pages
     );
+    if watch {
+        spawn_theme_watcher(state.clone());
+        println!("✓ --watch 已开启：监听 {} 的模板/资源变化并按依赖局部重建", state.usr_dir.display());
+    }
     pagella_web::serve(state).await
+}
+
+/// A5：轮询 usr/ 目录 mtime，变化时刷新主题并触发按依赖局部重建（2s 一次，轻量）。
+fn spawn_theme_watcher(state: std::sync::Arc<pagella_web::AppState>) {
+    fn snapshot(root: &Path) -> std::collections::HashMap<String, u64> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::HashMap<String, u64>) {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        walk(root, &p, out);
+                    } else if let Ok(m) = ent.metadata() {
+                        if let Ok(rel) = p.strip_prefix(root) {
+                            let mt = m
+                                .modified()
+                                .ok()
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_nanos() as u64)
+                                .unwrap_or(0);
+                            out.insert(rel.to_string_lossy().replace('\\', "/"), mt);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+    tokio::spawn(async move {
+        let mut prev = snapshot(&state.usr_dir);
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tick.tick().await;
+            let cur = snapshot(&state.usr_dir);
+            if cur == prev {
+                continue;
+            }
+            let mut changed: Vec<String> = Vec::new();
+            for (k, v) in &cur {
+                if prev.get(k) != Some(v) {
+                    changed.push(k.clone());
+                }
+            }
+            for k in prev.keys() {
+                if !cur.contains_key(k.as_str()) {
+                    changed.push(k.clone());
+                }
+            }
+            prev = cur;
+            let active = state.site_opts().theme().to_string();
+            let mut touched_theme = false;
+            for rel in changed {
+                // 路径形如 themes/<slug>/<rel> 或 plugins/<id>/...
+                let parts: Vec<&str> = rel.splitn(3, '/').collect();
+                if parts.len() == 3 && parts[0] == "themes" && parts[1] == active {
+                    let inner = parts[2];
+                    if !inner.starts_with("i18n/") && !inner.starts_with("data/") {
+                        touched_theme = true;
+                    }
+                    let dep = if let Some(rest) = inner.strip_prefix("data/") {
+                        format!("data:{rest}")
+                    } else if let Some(rest) = inner.strip_prefix("i18n/") {
+                        format!("i18n:{}", rest.trim_end_matches(".toml"))
+                    } else {
+                        format!("template:{inner}")
+                    };
+                    pagella_web::static_pages::notify_dep_changed(&state, &dep);
+                }
+            }
+            if touched_theme {
+                let _ = state.reload_theme();
+                let _ = state.bump_epoch().await;
+            }
+        }
+    });
 }
 
 async fn cmd_backup(cfg: &Config) -> Result<()> {
@@ -618,14 +742,184 @@ async fn cmd_cache(cfg: &Config, op: CacheCmd) -> Result<()> {
             println!("✓ 已清空缓存并递增 content_epoch → {e}");
             Ok(())
         }
-        CacheCmd::Rebuild => {
+        CacheCmd::Rebuild { stats } => {
+            let t0 = std::time::Instant::now();
             let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
             state.cache.clear();
             let n = pagella_web::static_pages::rebuild_all(&state).await?;
-            println!("✓ 已重建静态页：{n} 个");
+            let elapsed = t0.elapsed();
+            if stats {
+                let deps = repo::page_deps_count(&state.db).await.unwrap_or(0);
+                let secs = repo::sections_count(&state.db).await.unwrap_or(0);
+                let redirects = repo::redirects_all(&state.db).await.map(|v| v.len()).unwrap_or(0);
+                let mut files = 0usize;
+                let mut bytes = 0u64;
+                fn walk(d: &Path, files: &mut usize, bytes: &mut u64) {
+                    if let Ok(rd) = std::fs::read_dir(d) {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if p.is_dir() {
+                                walk(&p, files, bytes);
+                            } else if let Ok(m) = ent.metadata() {
+                                *files += 1;
+                                *bytes += m.len();
+                            }
+                        }
+                    }
+                }
+                walk(&state.static_dir, &mut files, &mut bytes);
+                println!(
+                    "✓ 构建完成：写入 {n} 页，耗时 {:.1}ms，静态文件 {files} 个 / {bytes} 字节，依赖行 {deps}，分节 {secs}，跳转页 {redirects}",
+                    elapsed.as_secs_f64() * 1000.0
+                );
+            } else {
+                println!("✓ 已重建静态页：{n} 个");
+            }
             Ok(())
         }
     }
+}
+
+fn cmd_config(cfg: &Config, cfg_path: &Path, op: ConfigCmd) -> Result<()> {
+    let ConfigCmd::Show { json } = op;
+    let mut v = serde_json::to_value(cfg).context("配置序列化失败")?;
+    // 敏感字段脱敏
+    fn mask(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, val) in m.iter_mut() {
+                    let lk = k.to_ascii_lowercase();
+                    if (lk.contains("secret") || lk.contains("password") || lk == "pass") && val.is_string() {
+                        let s = val.as_str().unwrap_or("");
+                        *val = serde_json::Value::String(pagella_core::config::mask_secret(s));
+                    } else {
+                        mask(val);
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(mask),
+            _ => {}
+        }
+    }
+    mask(&mut v);
+    // 来源判定：env 覆盖 > config.toml 显式键 > default
+    let file_txt = std::fs::read_to_string(cfg_path).unwrap_or_default();
+    let mut sources: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    fn collect(prefix: &str, v: &serde_json::Value, out: &mut serde_json::Map<String, serde_json::Value>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, val) in m {
+                    let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                    collect(&key, val, out);
+                }
+            }
+            other => {
+                out.insert(prefix.to_string(), other.clone());
+            }
+        }
+    }
+    let mut flat: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+    collect("", &v, &mut flat);
+    for key in flat.keys() {
+        let env_key = format!("PAGELLA__{}", key.replace('.', "__").to_ascii_uppercase());
+        let src = if std::env::var(&env_key).map(|x| !x.is_empty()).unwrap_or(false) {
+            "env"
+        } else if file_txt.contains(&format!("{} ", key.rsplit('.').next().unwrap_or(""))) {
+            "file"
+        } else {
+            "default"
+        };
+        sources.insert(key.clone(), serde_json::Value::String(src.to_string()));
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"config": v, "source": sources, "path": cfg_path.display().to_string()}))?);
+    } else {
+        println!("配置文件：{}", cfg_path.display());
+        let mut keys: Vec<&String> = flat.keys().collect();
+        keys.sort();
+        for k in keys {
+            let src = sources.get(k).and_then(|x| x.as_str()).unwrap_or("default");
+            println!("{:<44} = {:<40} [{}]", k, flat.get(k).map(|x| x.to_string()).unwrap_or_default(), src);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_post(cfg: &Config, op: PostCmd) -> Result<()> {
+    let PostCmd::List { status, r#type } = op;
+    let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+    let rows = repo::list_contents_brief(&db, status.as_deref(), r#type.as_deref()).await?;
+    for (id, ty, st, slug, title) in rows {
+        println!("{:<6} {:<8} {:<10} {:<36} {}", id, ty, st, slug, title);
+    }
+    Ok(())
+}
+
+async fn cmd_check_links(cfg: &Config, json: bool) -> Result<()> {
+    let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
+    let site = state.site_opts();
+    let contents = repo::all_published_for_static(&state.db).await?;
+    let cids: Vec<i64> = contents.iter().map(|c| c.id).collect();
+    let cats = repo::first_category_slugs(&state.db, &cids).await.unwrap_or_default();
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for c in &contents {
+        let cat = cats.get(&c.id).map(String::as_str).unwrap_or("");
+        known.insert(pagella_web::render_public::permalink(c, &site, cat));
+    }
+    for p in ["/", "/search/", "/archives/", "/feed/", "/feed/atom/", "/sitemap.xml", "/robots.txt", "/llms.txt"] {
+        known.insert(p.to_string());
+    }
+    let redirects: std::collections::HashMap<String, i64> = repo::redirects_all(&state.db).await.unwrap_or_default().into_iter().collect();
+    let mut broken: Vec<serde_json::Value> = Vec::new();
+    let mut moved: Vec<serde_json::Value> = Vec::new();
+    let mut checked = 0usize;
+    for c in &contents {
+        let mut i = 0usize;
+        let html = &c.html;
+        while let Some(rel) = html[i..].find("href=\"") {
+            let start = i + rel + 6;
+            let Some(end_rel) = html[start..].find('"') else { break };
+            let href = &html[start..start + end_rel];
+            i = start + end_rel + 1;
+            if !href.starts_with('/') || href.starts_with("//") {
+                continue;
+            }
+            let path_only = href.split(['#', '?']).next().unwrap_or("").to_string();
+            if path_only.is_empty() || path_only.starts_with("/assets/") || path_only.starts_with("/media/") || path_only.starts_with("/admin") {
+                continue;
+            }
+            checked += 1;
+            let norm = if path_only.ends_with('/') || path_only.rsplit('/').next().unwrap_or("").contains('.') {
+                path_only.clone()
+            } else {
+                format!("{path_only}/")
+            };
+            if known.contains(&norm) || known.contains(&path_only) {
+                continue;
+            }
+            if let Some(cid) = redirects.get(&path_only).or_else(|| redirects.get(&norm)) {
+                moved.push(serde_json::json!({"source_id": c.id, "source": c.slug, "link": href, "target_id": cid}));
+                continue;
+            }
+            // 归档/分类/标签等动态路由视为有效（粗略白名单）
+            if norm.starts_with("/archives/") || norm.starts_with("/category/") || norm.starts_with("/tag/") || norm.starts_with("/page/") || norm.starts_with("/author/") {
+                continue;
+            }
+            broken.push(serde_json::json!({"source_id": c.id, "source_slug": c.slug, "source_title": c.title, "link": href}));
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"checked": checked, "broken": broken, "redirects": moved}))?);
+    } else {
+        println!("已检查 {checked} 个站内链接：疑似 404 {} 个，命中旧链接 301 {} 个", broken.len(), moved.len());
+        for b in &broken {
+            println!("  404? 《{}》 → {}", b["source_title"].as_str().unwrap_or(""), b["link"].as_str().unwrap_or(""));
+        }
+        for m in &moved {
+            println!("  301  《{}》 中的 {} 已登记跳转 → 内容 id {}", m["source"].as_str().unwrap_or(""), m["link"].as_str().unwrap_or(""), m["target_id"]);
+        }
+    }
+    Ok(())
 }
 
 fn cmd_health(cfg: &Config) -> Result<()> {
@@ -768,6 +1062,8 @@ async fn cmd_seed(cfg: &Config, args: SeedArgs) -> Result<()> {
         let hh = pagella_render::html_hash(&text, &[]);
         let created = base + (i as i64) * 7200 + (rng.below(3600) as i64);
         let input = repo::ContentInput {
+            lang: String::new(),
+            translation_key: String::new(),
             title: title.clone(),
             title_raw: title.clone(),
             slug: format!("seed-{i:04}"),
@@ -953,6 +1249,45 @@ async fn cmd_theme(cfg: &Config, op: ThemeCmd) -> Result<()> {
             repo::opt_set(&state.db, "theme", &slug).await?;
             let e = repo::opt_incr_epoch(&state.db).await?;
             println!("✓ 已激活主题 {slug}（content_epoch → {e}）；重启服务或执行 `pagella cache rebuild` 后生效");
+            Ok(())
+        }
+        ThemeCmd::New { slug } => {
+            let slug = pagella_theme::theme_slug_from_name(&slug);
+            let dst = state.usr_dir.join("themes").join(&slug);
+            if dst.exists() {
+                bail!("主题目录已存在：{}", dst.display());
+            }
+            let src = state.usr_dir.join("themes").join("default");
+            fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+                std::fs::create_dir_all(dst)?;
+                for ent in std::fs::read_dir(src)?.flatten() {
+                    let from = ent.path();
+                    let to = dst.join(ent.file_name());
+                    if from.is_dir() {
+                        copy_dir(&from, &to)?;
+                    } else {
+                        std::fs::copy(&from, &to)?;
+                    }
+                }
+                Ok(())
+            }
+            copy_dir(&src, &dst)?;
+            let manifest = dst.join("theme.toml");
+            if let Ok(txt) = std::fs::read_to_string(&manifest) {
+                let mut out = String::new();
+                for line in txt.lines() {
+                    if line.trim_start().starts_with("name") && line.contains('=') {
+                        out.push_str(&format!("name = \"{slug}\"\n"));
+                    } else if line.trim_start().starts_with("description") && line.contains('=') {
+                        out.push_str("description = \"基于默认主题创建的自定义主题\"\n");
+                    } else {
+                        out.push_str(line);
+                        out.push('\n');
+                    }
+                }
+                let _ = std::fs::write(&manifest, out);
+            }
+            println!("✓ 已创建主题 {slug}：{}（复制自默认主题；修改后用 `pagella theme check {slug}` / `pagella theme activate {slug}`）", dst.display());
             Ok(())
         }
     }
@@ -1214,9 +1549,21 @@ fn main() {
                 let cfg = Config::load_lenient(&cfg_path)?;
                 cmd_migrate(&cfg).await
             }
-            Cmd::Serve { bind } => {
+            Cmd::Serve { bind, watch } => {
                 let cfg = Config::load(&cfg_path)?;
-                cmd_serve(cfg, bind).await
+                cmd_serve(cfg, bind, watch).await
+            }
+            Cmd::Config { op } => {
+                let cfg = Config::load_lenient(&cfg_path)?;
+                cmd_config(&cfg, &cfg_path, op)
+            }
+            Cmd::CheckLinks { json } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_check_links(&cfg, json).await
+            }
+            Cmd::Post { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_post(&cfg, op).await
             }
             Cmd::Backup => {
                 let cfg = Config::load(&cfg_path)?;

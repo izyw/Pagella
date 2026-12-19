@@ -22,7 +22,7 @@
 ARG NGINX_VERSION=1.28.0
 ARG NGINX_SHA256=c6b5c6b086c0df9d3ca3ff5e084c1d0ef909e6038279c71c1c3e985f576ff76a
 ARG NGX_BROTLI_COMMIT=53e0fb55f250f48fe80c0ddbf6c0f7103cdbaae1
-ARG APP_VERSION=0.8.2
+ARG APP_VERSION=0.9.0
 ARG GIT_SHA=unknown
 
 # ---------------------------------------------------------------------------

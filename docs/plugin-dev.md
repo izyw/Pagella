@@ -1,6 +1,6 @@
 # 插件开发与 WordPress / Typecho 插件移植指南
 
-适用版本：Pagella 0.8.2（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
+适用版本：Pagella 0.9.0（插件 API `api = 1`，56 个钩子：23 个 filter、26 个 action、`admin.page`、`api.route` 与 5 个生命周期：activate / deactivate / install / upgrade / uninstall）。插件清单与钩子协议以 `wit/pagella-plugin.wit` 与 `crates/plugin/src/` 为准。
 
 ## 1. 执行后端
 
@@ -83,7 +83,7 @@ description = "演示 settings 如何传给插件"
   "hook": "filter.content",
   "input": { "post_id": 1, "html": "<p><a href=\"https://a.example\">x</a></p>" },
   "settings": { "note": "示例插件已启用" },
-  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.8.2", "theme": "default", "timezone": "Asia/Shanghai" },
+  "site": { "site_name": "…", "site_url": "…", "admin_mail": "…", "version": "0.9.0", "theme": "default", "timezone": "Asia/Shanghai" },
   "kv": { "views:1": "7" },
   "stream": true
 }
@@ -424,3 +424,15 @@ echo json_encode($out, JSON_UNESCAPED_UNICODE), "\n";
 | `rss2_item` / `the_content_feed` | `hooks = ["filter.feed_item"]` |
 
 移植建议：WP/Typecho 插件里的 PHP 代码不必逐行翻译，把「钩子点 + 输入输出」抽出来即可——每个钩子就是一个 `hook → 请求 → 响应` 函数，用 Python/Node/PHP 十几行即可接上。完整协议见 `crates/plugin/src/process.rs` 顶部注释。
+
+## 运行环境隔离与域名白名单（0.9 起）
+
+- **环境变量最小化**：插件子进程启动时不再继承宿主环境，仅透传 `PATH / HOME / TMPDIR / LANG / TZ / LC_ALL / USER`（Windows 额外 `SYSTEMROOT / SystemRoot / PATHEXT / TEMP / TMP / USERPROFILE / COMPUTERNAME`）与 `PAGELLA_PLUGIN_ID / PAGELLA_PLUGIN_DIR / PAGELLA_PLUGIN_STREAM`；同时强制设置 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`。插件若需要额外环境变量（如 API Key），在 `config.toml` 配置：
+  ```toml
+  [plugin]
+  env_allow = ["MY_API_KEY", "TZ_EXTRA"]
+  ```
+  变量名仅接受合法环境变量名（字母/数字/下划线，首字符非数字），其余忽略。
+- **回调外呼白名单**：常驻模式回调 `http_get` / `http_post` 的 `url` 目标主机受 `[plugin] http_allow`（默认空列表 = 不限制）约束；非空时仅允许精确匹配或子域匹配（大小写不敏感），被拒返回错误并记录日志。
+- **配置严格模式**：`PAGELLA_CONFIG_STRICT=1` 时 `config.toml` 出现未知键会拒绝启动（默认只告警并在 `pagella config show` 中可见）。
+- **调试**：`pagella config show --json` 查看每个配置项的值、来源（环境变量 `PAGELLA__SECTION__KEY` > 配置文件 > 默认值）与脱敏后的敏感字段。

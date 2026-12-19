@@ -47,6 +47,12 @@ pub struct Content {
     pub url_path: String,
     /// 置顶（1 = 首页列表优先展示）。
     pub sticky: i64,
+    /// 内容语言（空串 = 站点默认语言；schema 7 起）。
+    #[serde(default)]
+    pub lang: String,
+    /// 翻译关联键（同一键的不同语言内容互为翻译；schema 7 起）。
+    #[serde(default)]
+    pub translation_key: String,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
@@ -94,6 +100,9 @@ pub struct Media {
     pub alt: String,
     /// 说明文字（caption）。
     pub caption: String,
+    /// 归属内容 id（0 = 媒体库公共素材；>0 表示该文章的附件；schema 7 起）。
+    #[serde(default)]
+    pub owner_content_id: i64,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
@@ -169,6 +178,12 @@ pub struct SearchHit {
     pub excerpt: String,
     pub comments_num: i64,
     pub snippet: String,
+    /// 命中所在小节锚点（无小节命中时为空串；schema 7 起）。
+    #[serde(default)]
+    pub anchor: String,
+    /// 命中所在小节标题（无则空串）。
+    #[serde(default)]
+    pub section: String,
 }
 
 /// 插件任务（自定义间隔定时任务或单次任务）。

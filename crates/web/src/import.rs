@@ -1633,6 +1633,9 @@ pub async fn run_import(
         };
         // 写路径入口：filter.post_input（入库前整条改写；未挂载时零开销返回原值）
         let draft = crate::content_write::ContentDraft {
+            lang: String::new(),
+            translation_key: String::new(),
+            aliases: Vec::new(),
             id: 0,
             kind: kind.to_string(),
             title: title_in.clone(),
@@ -1692,6 +1695,8 @@ pub async fn run_import(
         let excerpt = pagella_plugin::filter_field(&ex_out, "excerpt").unwrap_or(ex_raw);
         let hh = html_hash(&draft.text, &plugin_ids);
         let input = repo::ContentInput {
+            lang: String::new(),
+            translation_key: String::new(),
             title,
             title_raw: title_in,
             slug: slug.clone(),

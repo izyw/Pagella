@@ -9,6 +9,7 @@
 <meta name="theme-color" content="#f8f5f0" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#1a150f" media="(prefers-color-scheme: dark)">
 <link rel="canonical" href="{{ site.url }}{{ page.base_url }}">
+{% if page.alternates %}{% for a in page.alternates %}<link rel="alternate" hreflang="{{ a.lang }}" href="{% if '://' in a.url %}{{ a.url }}{% else %}{{ site.url }}{{ a.url }}{% endif %}">{% endfor %}{% endif %}
 <meta property="og:site_name" content="{{ site.name }}">
 <meta property="og:title" content="{{ head_title }}">
 <meta property="og:description" content="{{ head_desc }}">
@@ -22,6 +23,6 @@
 <link rel="alternate" type="application/atom+xml" title="{{ site.name }}" href="{{ site.url }}/feed/atom/">
 <link rel="icon" type="image/svg+xml" href="{{ theme_url() }}/favicon.svg">
 <link rel="preload" href="{{ theme_url() }}/assets/fonts/fraunces-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" as="style" href="{{ theme_url() }}/paper.css">
+<link rel="preload" as="style" href="{{ 'paper.css'|asset }}">
 <script type="speculationrules" nonce="{{ csp_nonce }}">{"prerender":[{"where":{"and":[{"href_matches":"/*"},{"not":{"href_matches":["/admin/*","/comment/*","/search*","/feed/*"]}}]},"eagerness":"moderate"}]}</script>
 {% if plugin_head %}{{ plugin_head|safe }}{% endif %}

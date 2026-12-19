@@ -288,11 +288,15 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
     let csrf_static = make_csrf_stateless_day(&st.cfg.security.secret_key, now());
     let page_nonce = page_nonce_day(&st.cfg.security.secret_key, now());
     let mut written = 0usize;
+    let mut dep_rows: Vec<(String, String, String, String)> = Vec::new();
     for route in &routes {
         let p = route.canonical_path();
         let rc = RenderCtx::for_static(&p, &tz_name, &csrf_static, &page_nonce);
+        pagella_theme::clear_deps();
         match render_public::render_route(st, route, &rc, false).await {
             Ok((c, _)) => {
+                let deps = pagella_theme::take_deps();
+                dep_rows.extend(dep_rows_for(st, &p, &theme, &deps));
                 let html = String::from_utf8_lossy(&c.body_raw).to_string();
                 match write_page(&st.static_dir, &p, epoch, &theme, &html, st.cfg.cache.static_br) {
                     Ok(changed) => {
@@ -306,12 +310,197 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
             Err(e) => tracing::warn!("渲染静态页失败 {p}: {e:#}"),
         }
     }
+    // A5：记录页面 → 依赖哈希（模板 / 菜单 / 小工具 / data / i18n）
+    let _ = repo::page_deps_replace_all(&st.db, &dep_rows).await;
+    // A4：旧链接静态跳转页（canonical + meta refresh，不进 sitemap）
+    for (old_path, cid) in repo::redirects_all(&st.db).await.unwrap_or_default() {
+        let Ok(Some(c)) = repo::content_by_id(&st.db, cid).await else { continue };
+        if c.status != "publish" {
+            continue;
+        }
+        let rels = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+        let target = render_public::permalink(&c, &site, render_public::first_category_slug(&rels));
+        if target == old_path {
+            continue;
+        }
+        let html = redirect_html(&target, &c.title);
+        let old_norm = if old_path.ends_with('/') || old_path.rsplit('/').next().unwrap_or("").contains('.') {
+            old_path.clone()
+        } else {
+            format!("{old_path}/")
+        };
+        if let Err(e) = write_page(&st.static_dir, &old_norm, epoch, &theme, &html, st.cfg.cache.static_br) {
+            tracing::warn!("写入跳转页失败 {old_norm}: {e}");
+        }
+    }
+    // B8：每篇 index.md / index.json + 站点 llms.txt / llms-full.txt
+    write_llms_and_index(st, &contents, &cats, &site).await;
     Ok(written)
+}
+
+/// 把一条页面依赖列表转成 page_deps 行（跳过无法计算哈希的依赖）。
+fn dep_rows_for(st: &AppState, page: &str, theme: &str, deps: &[String]) -> Vec<(String, String, String, String)> {
+    let site = st.site_opts();
+    let mut rows = Vec::new();
+    for dep in deps {
+        let Some((kind, key)) = dep.split_once(':') else {
+            if dep == "settings" {
+                rows.push((page.to_string(), "settings".into(), "all".into(), String::new()));
+            }
+            continue;
+        };
+        let hash = match kind {
+            "template" => st.themes.read_file(theme, key).ok().map(|s| sha256_hex(s.as_bytes())),
+            "data" => st.themes.read_file(theme, &format!("data/{key}")).ok().map(|s| sha256_hex(s.as_bytes())),
+            "i18n" => st.themes.read_file(theme, &format!("i18n/{key}.toml")).ok().map(|s| sha256_hex(s.as_bytes())),
+            "menu" => Some(sha256_hex(serde_json::to_string(&site.menu_items(key)).unwrap_or_default().as_bytes())),
+            "widget" => Some(sha256_hex(
+                format!("{}|{}", site.get_or(&format!("widgets.{key}"), ""), site.get_or(&format!("widget_html.{key}"), "")).as_bytes(),
+            )),
+            _ => None,
+        };
+        if let Some(h) = hash {
+            rows.push((page.to_string(), kind.to_string(), key.to_string(), h));
+        }
+    }
+    rows
+}
+
+/// A4：静态旧链接跳转页（canonical + meta refresh + noscript 链接）。
+pub fn redirect_html(target: &str, title: &str) -> String {
+    let t = target.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let ti = title.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>{ti}</title><link rel=\"canonical\" href=\"{t}\"><meta name=\"robots\" content=\"noindex\"><meta http-equiv=\"refresh\" content=\"0; url={t}\"><script>location.replace(\"{t}\");</script></head><body><p>页面已迁移到 <a href=\"{t}\">{t}</a>。</p></body></html>"
+    )
+}
+
+/// B8：为已发布内容写 `index.md` / `index.json`（含 `.br`）与站点 `llms.txt` / `llms-full.txt`。
+async fn write_llms_and_index(
+    st: &Arc<AppState>,
+    contents: &[pagella_core::models::Content],
+    cats: &std::collections::HashMap<i64, String>,
+    site: &crate::SiteOptions,
+) {
+    let site_url = site.get_or("site_url", "").trim_end_matches('/').to_string();
+    let site_name = site.get_or("site_name", "Pagella");
+    let site_desc = site.get_or("site_desc", "");
+    let mut llms = format!("# {site_name}\n\n> {site_desc}\n\n## 文章\n\n");
+    let mut llms_full = llms.clone();
+    for c in contents {
+        if c.r#type != "post" && c.r#type != "page" {
+            continue;
+        }
+        let cat = cats.get(&c.id).map(String::as_str).unwrap_or("");
+        let url = render_public::permalink(c, site, cat);
+        let abs = if url.starts_with("http") { url.clone() } else { format!("{site_url}{url}") };
+        let target = file_for(&st.static_dir, &url);
+        let dir = target.parent().unwrap_or(&st.static_dir).to_path_buf();
+        // index.md：原始 Markdown + YAML 头
+        let md = format!(
+            "---\ntitle: {}\nurl: {}\ndate: {}\nlang: {}\n---\n\n{}\n",
+            c.title.replace('\n', " "),
+            abs,
+            c.created_at,
+            if c.lang.trim().is_empty() { "zh-CN" } else { c.lang.trim() },
+            c.text
+        );
+        let _ = atomic_write(&dir.join("index.md"), md.as_bytes());
+        let br = compress_br(md.as_bytes(), 11);
+        if !br.is_empty() {
+            let _ = atomic_write(&dir.join("index.md.br"), &br);
+        }
+        // index.json：结构化元数据 + 正文 Markdown
+        let rels = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+        let tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
+        let js = serde_json::json!({
+            "id": c.id,
+            "title": c.title,
+            "url": abs,
+            "path": url,
+            "date": c.created_at,
+            "modified": c.modified_at,
+            "lang": if c.lang.trim().is_empty() { "zh-CN" } else { c.lang.trim() },
+            "type": c.r#type,
+            "tags": tags,
+            "summary": c.excerpt,
+            "content_md": c.text,
+        })
+        .to_string();
+        let _ = atomic_write(&dir.join("index.json"), js.as_bytes());
+        let br2 = compress_br(js.as_bytes(), 11);
+        if !br2.is_empty() {
+            let _ = atomic_write(&dir.join("index.json.br"), &br2);
+        }
+        llms.push_str(&format!("- [{}]({}): {}\n", c.title, abs, c.excerpt.replace('\n', " ")));
+        llms_full.push_str(&format!("## {}\n\nURL: {}\n\n{}\n\n", c.title, abs, c.text));
+    }
+    let _ = atomic_write(&st.static_dir.join("llms.txt"), llms.as_bytes());
+    let _ = atomic_write(&st.static_dir.join("llms-full.txt"), llms_full.as_bytes());
+}
+
+/// 新哈希与已存记录不同的受影响页面（A5）。
+async fn rebuild_for_dep(st: &Arc<AppState>, dep: &str) -> Result<(usize, usize)> {
+    let Some((kind, key)) = dep.split_once(':') else {
+        return Ok((0, 0));
+    };
+    let site = st.site_opts();
+    let theme = site.theme();
+    let new_hash = match kind {
+        "template" => st.themes.read_file(&theme, key).ok().map(|s| sha256_hex(s.as_bytes())),
+        "data" => st.themes.read_file(&theme, &format!("data/{key}")).ok().map(|s| sha256_hex(s.as_bytes())),
+        "i18n" => st.themes.read_file(&theme, &format!("i18n/{key}.toml")).ok().map(|s| sha256_hex(s.as_bytes())),
+        "menu" => Some(sha256_hex(serde_json::to_string(&site.menu_items(key)).unwrap_or_default().as_bytes())),
+        "widget" => Some(sha256_hex(
+            format!("{}|{}", site.get_or(&format!("widgets.{key}"), ""), site.get_or(&format!("widget_html.{key}"), "")).as_bytes(),
+        )),
+        _ => None,
+    };
+    let Some(new_hash) = new_hash else { return Ok((0, 0)) };
+    let entries = repo::page_deps_entries(&st.db, kind, key).await.unwrap_or_default();
+    let affected: Vec<String> = entries
+        .into_iter()
+        .filter(|(_, h)| h != &new_hash)
+        .map(|(p, _)| p)
+        .collect();
+    if affected.is_empty() {
+        return Ok((0, 0));
+    }
+    let (written, seen) = rebuild_paths_deps(st, &affected).await?;
+    Ok((written, seen))
+}
+
+/// 依赖变更后的入口：能定位到受影响静态页就局部重建，定位不到（如换模板结构）回退整站轮换。
+pub fn notify_dep_changed(st: &Arc<AppState>, dep: &str) {
+    let st2 = st.clone();
+    let dep = dep.to_string();
+    tokio::spawn(async move {
+        let _ = st2.bump_epoch().await;
+        match rebuild_for_dep(&st2, &dep).await {
+            Ok((written, seen)) if seen > 0 => {
+                tracing::info!("静态落盘按依赖局部重建（{dep}）：写入 {written}/{seen} 页");
+            }
+            Ok(_) => {
+                let _ = rotate_to_old(&st2);
+                st2.spawn_static_rebuild();
+            }
+            Err(e) => {
+                tracing::warn!("依赖局部重建失败（{dep}）：{e:#}，回退整站重建");
+                let _ = rotate_to_old(&st2);
+                st2.spawn_static_rebuild();
+            }
+        }
+    });
 }
 
 /// 增量重建：只重渲染给定的规范路径（评论变动等局部写）并落盘。
 /// 内容未变的页面由 `write_page` 比对跳过（不重写、不重压缩）。返回 (实际写入数, 处理路径数)。
 pub async fn rebuild_paths(st: &Arc<AppState>, paths: &[String]) -> Result<(usize, usize)> {
+    rebuild_paths_deps(st, paths).await
+}
+
+/// 同 `rebuild_paths`，并在渲染后刷新受影响页面的依赖记录（A5）。
+async fn rebuild_paths_deps(st: &Arc<AppState>, paths: &[String]) -> Result<(usize, usize)> {
     if !st.cfg.cache.static_pages || paths.is_empty() {
         return Ok((0, 0));
     }
@@ -329,6 +518,8 @@ pub async fn rebuild_paths(st: &Arc<AppState>, paths: &[String]) -> Result<(usiz
     let idx = st.path_index().await;
     let mut written = 0usize;
     let mut seen = 0usize;
+    let mut new_deps: Vec<(String, String, String, String)> = Vec::new();
+    let mut rebuilt: Vec<String> = Vec::new();
     for p in paths {
         // 内容路径优先按索引反查成 ByPath{id}（模板渲染需要 id）；其余走路由解析（首页/分类/归档等）。
         let route = if let Some(cid) = idx.get(p) {
@@ -353,8 +544,12 @@ pub async fn rebuild_paths(st: &Arc<AppState>, paths: &[String]) -> Result<(usiz
         seen += 1;
         let canon = route.canonical_path();
         let rc = RenderCtx::for_static(&canon, &tz_name, &csrf_static, &page_nonce);
+        pagella_theme::clear_deps();
         match render_public::render_route(st, &route, &rc, false).await {
             Ok((c, _)) if c.status == 200 => {
+                let deps = pagella_theme::take_deps();
+                new_deps.extend(dep_rows_for(st, &canon, &theme, &deps));
+                rebuilt.push(canon.clone());
                 let html = String::from_utf8_lossy(&c.body_raw).to_string();
                 match write_page(&st.static_dir, &canon, epoch, &theme, &html, st.cfg.cache.static_br) {
                     Ok(true) => written += 1,
@@ -365,6 +560,9 @@ pub async fn rebuild_paths(st: &Arc<AppState>, paths: &[String]) -> Result<(usiz
             Ok(_) => {}
             Err(e) => tracing::warn!("渲染静态页失败 {canon}: {e:#}"),
         }
+    }
+    if !rebuilt.is_empty() {
+        let _ = repo::page_deps_replace_pages(&st.db, &rebuilt, &new_deps).await;
     }
     Ok((written, seen))
 }
@@ -473,7 +671,7 @@ mod tests {
         // 路径穿越段被过滤
         assert_eq!(file_for(d, "/../../etc/passwd/"), d.join("etc").join("passwd").join("index.html"));
         let b = banner(3, "default", "<html></html>");
-        assert!(b.starts_with("<!-- static:3:0.1.3:default:"));
+        assert!(b.starts_with(&format!("<!-- static:3:{}:default:", pagella_core::version::RENDERER_VERSION)));
         assert!(b.ends_with(" -->\n"));
     }
 

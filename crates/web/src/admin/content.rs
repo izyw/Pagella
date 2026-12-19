@@ -468,8 +468,16 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
             }
         }
     }
+    // B3/A4：语言 / 翻译关联键 / 旧链接
+    let lang_val = existing.as_ref().map(|c| c.lang.clone()).unwrap_or_default();
+    let tkey_val = existing.as_ref().map(|c| c.translation_key.clone()).unwrap_or_default();
+    let aliases_val = if id_val > 0 {
+        repo::redirects_for_content(&a.st.db, id_val).await.unwrap_or_default().join("\n")
+    } else {
+        String::new()
+    };
     let body = format!(
-        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label><label class=\"row\"><input type=\"checkbox\" name=\"sticky\" value=\"1\"{sticky_chk}> 置顶（首页与列表优先展示）</label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details>{type_fields}<details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details>{form_panels}<div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>语言（如 zh-CN，留空跟随站点）<input name=\"lang\" value=\"{lang}\"></label><label>翻译关联键（同键不同语言互为译文）<input name=\"translation_key\" value=\"{tkey}\"></label><label>旧链接（每行一个，301 跳到当前地址）<textarea name=\"aliases\" rows=\"2\">{aliases}</textarea></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label><label class=\"row\"><input type=\"checkbox\" name=\"sticky\" value=\"1\"{sticky_chk}> 置顶（首页与列表优先展示）</label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details>{type_fields}<details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details>{form_panels}<div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
         csrf = a.form_hidden(),
         id = id_val,
         kind = kind,
@@ -501,6 +509,9 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         form_panels = form_panels,
         sticky_chk = if sticky { " checked" } else { "" },
         type_fields = type_fields,
+        lang = esc(&lang_val),
+        tkey = esc(&tkey_val),
+        aliases = esc(&aliases_val),
     );
     a.admin_page(&heading, section, &body)
 }
@@ -604,6 +615,9 @@ pub(super) async fn post_save(a: &mut Actx) -> Response {
         fields: fields_vec,
         author_id: a.uid(),
         modified_at: now(),
+        lang: a.f(&form, "lang").trim().to_string(),
+        translation_key: a.f(&form, "translation_key").trim().to_string(),
+        aliases: a.f(&form, "aliases").lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(),
     };
     // 校验、过滤器、slug 去重、链接冲突、落库、关联、缓存与静态页失效统一在 content_write 完成（与 JSON API 共用）。
     let ok = match crate::content_write::content_write(&a.st, a.role(), a.uid(), draft).await {
@@ -1765,8 +1779,7 @@ pub(super) async fn theme_files_save(a: &mut Actx, slug: &str) -> Response {
     if slug == &*active {
         let _ = a.st.reload_theme();
         let _ = a.st.bump_epoch().await;
-        let _ = crate::static_pages::rotate_to_old(&a.st);
-        a.st.spawn_static_rebuild();
+        crate::static_pages::notify_dep_changed(&a.st, &format!("template:{path}"));
     }
     a.audit("theme.file.save", &format!("{slug}/{path}"), "在线保存模板/资源").await;
     let enc = percent_encoding::utf8_percent_encode(&path, percent_encoding::NON_ALPHANUMERIC).to_string();

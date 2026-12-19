@@ -37,6 +37,7 @@ use pagella_plugin_sdk as sdk;
 use pagella_plugin_sdk::{BoxFut, HostApi, NativePlugin};
 
 pub use manifest::{is_valid_id, PluginManifest, SettingDef};
+pub use process::set_plugin_policy;
 
 /// 单次插件调用超时（50ms）。
 pub const CALL_TIMEOUT_MS: u64 = 50;
@@ -585,6 +586,11 @@ impl PluginEngine {
             mail: RwLock::new(None),
             registry: RwLock::new(registry::Registrations::default()),
         }
+    }
+
+    /// B7：注入插件运行策略（进程环境变量白名单、外呼域名白名单）。
+    pub fn set_policy(&self, env_allow: Vec<String>, http_allow: Vec<String>) {
+        process::set_plugin_policy(env_allow, http_allow);
     }
 
     /// 注入 SMTP 配置（`Config.mail`），在启动与保存配置后调用。

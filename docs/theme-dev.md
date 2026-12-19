@@ -1,6 +1,6 @@
 # 主题开发与 WordPress / Typecho 主题移植指南
 
-适用版本：Pagella 0.8.2（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
+适用版本：Pagella 0.9.0（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
 
 ## 1. 目录结构与 `theme.toml`
 
@@ -185,3 +185,34 @@ description = "说明（可选）"
 - 完整示例主题：`examples/theme-mini/`（演示别名、条件标签、`widgets`、`theme_version` 注入点）。
 - 内置主题：`usr/themes/default/`（纸墨，展示样式与脚本接入方式）。
 - 插件注入点与钩子见 `docs/plugin-dev.md`。
+
+## 7. 0.9 模板能力（短代码 / 钩子 / 函数 / 过滤器）
+
+### 7.1 模板查找链
+单篇内容按以下顺序选模板：`content.template`（自定义字段 `template`）→ `post-<类型>.html` → `post-<首分类 slug>.html` → `single_<类型>.html` → `post.html`；`page` 类型默认 `page.html`。
+
+### 7.2 短代码
+- 语法：`{{< name arg k="v" >}}…{{< /name >}}` 原样输出 HTML；`{{% name %}}…{{% /name %}}` 输出再按 Markdown 解析；`{{</* … */>}}` 转义为字面。
+- 自定义：主题放 `shortcodes/<name>.html`，模板可用 `name / args / kwargs / inner / depth`（并继承 `site / page / post / fields` 上下文）；无同名模板时代码内置 `ref / relref / callout / details / figure / video / youtube / param`。
+- 限制：每篇最多 200 个短代码、嵌套 4 层；围栏代码块与行内代码内不展开。
+
+### 7.3 渲染钩子
+主题提供 `markup/render-<kind>.html` 即替代默认产出，未命中走默认：
+`image`（ctx：`kind/destination/src/alt/title/plain_text/is_block`）、`link`（`destination/href/text/plain_text/title`）、`heading`（`level/anchor/id/text/plain_text/html`）、`codeblock`（`lang/code/html`）、`blockquote`、`table`（`text/html`）。钩子输出仍经 HTML 清洗，请使用白名单内的标签/属性/类名（或 `mark`、`title`、`alt`、`id` 等属性）。
+
+### 7.4 内部引用
+正文链接目标写 `ref:<内容 id 或 slug>` 或 `relref:<slug>`，保存时解析为规范 URL 并记录到 `content_links`；找不到目标时输出 `<span class="missing-ref">` 并写入保存警告。
+
+### 7.5 模板函数
+- `t(key, args?)`：读取 `i18n/<lang>.toml`（键可用点号分组，如 `nav.home`），回退顺序 站点/内容语言 → `zh-CN` → `en`；支持 `{name}` 与 `{0}` 占位替换。
+- `theme_data(name)`：读取主题 `data/<name>.json` 或 `.toml`。
+- `related_posts(post)` 或 `related_posts({"id": 内容 id, "limit": 4})`：读取写路径算好的相关内容（`limit` 缺省 5，最大 20）。
+- `image(post.cover, w=640, h=480, mode="fit|fill", anchor="center|top|bottom|left|right", fm="webp|jpg|jpeg|png", q=80, alt=, class=, sizes=, loading=)`：生成签名派生图 URL（首个位置参数为 `/media/...` 路径或 `{"id": 媒体 id}`；不传宽高时返回原图 URL）。
+- `partial_cached(name, key, args?)`：按 `name + key + args` 缓存 `partials/<name>.html` 局部模板（最多 512 条）；`store_set(key, value)` / `store_get(key, default?)` 为单次页面渲染内的键值暂存（渲染开始即清空，不跨请求）。
+- 资源：`asset` / `theme_asset`（输出 `?v=<sha8>`）；`fingerprint`（输出 `{url, hash, integrity}` 对象）。带 `?v=` 的资源响应为 1 年 immutable，裸 URL 仍 1 小时回访。
+
+### 7.6 新增过滤器
+`sha256`、`base64`、`urlize`、`anchorize`、`time_format`、`truncate`、`title`、`uniq`、`merge`、`slice`、`group_by`、`where`。
+
+### 7.7 页面上下文新增
+`page.alternates`（自身与同 `translation_key` 译文的 `{lang,url}` 列表）、`page.lang`；内容顶层 `translations`、`attachments`、`related`、`toc`（h3 挂到最近 h2 的树）、`facets` / `active_filters`（搜索页）与 `highlight` / `anchor` / `section`（搜索命中卡片）。主题变更 `data/`、`i18n/`、模板或小工具后，服务端通过依赖表只重建受影响页面；`pagella serve --watch` 可自动监听 `usr/` 变化。

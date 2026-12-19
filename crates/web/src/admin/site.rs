@@ -85,8 +85,7 @@ pub(super) async fn menu_save(a: &mut Actx) -> Response {
     }
     let _ = a.st.bump_epoch().await;
     a.audit("menu.save", &format!("menu.{name}"), &format!("{} 项", content.lines().count())).await;
-    let _ = crate::static_pages::rotate_to_old(&a.st);
-    a.st.spawn_static_rebuild();
+    crate::static_pages::notify_dep_changed(&a.st, &format!("menu:{name}"));
     a.redirect("/admin/menu?m=saved")
 }
 
@@ -148,8 +147,7 @@ pub(super) async fn widgets_save(a: &mut Actx) -> Response {
     }
     let _ = a.st.bump_epoch().await;
     a.audit("widgets.save", &format!("widgets.{area}"), &format!("内置：{}", ids.join(","))).await;
-    let _ = crate::static_pages::rotate_to_old(&a.st);
-    a.st.spawn_static_rebuild();
+    crate::static_pages::notify_dep_changed(&a.st, &format!("widget:{area}"));
     a.redirect("/admin/widgets?m=saved")
 }
 

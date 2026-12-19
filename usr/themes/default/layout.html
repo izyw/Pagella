@@ -14,6 +14,6 @@
 </main>
 {% include "partials/footer.html" %}
 {% block scripts %}{% endblock %}
-{% if settings('dark_mode') != '0' %}<script src="{{ theme_url() }}/theme.js" defer></script>{% endif %}
+{% if settings('dark_mode') != '0' %}<script src="{{ 'theme.js'|asset }}" defer></script>{% endif %}
 </body>
 </html>

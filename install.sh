@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 裸机一键安装脚本（版本 0.8.2）
+# Pagella 裸机一键安装脚本（版本 0.9.0）
 #
 # 两种用法（等价，第二条是远程在线一键）：
 #   1) 在解压后的发布包根目录：sudo bash install.sh
@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-VERSION="0.8.2"
+VERSION="0.9.0"
 PREFIX="/opt/pagella"
 DATA_DIR="${PREFIX}/var"
 CONF_DIR="${PREFIX}/config"

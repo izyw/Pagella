@@ -16,6 +16,18 @@ pub struct Config {
     pub market: MarketConfig,
     pub update: UpdateConfig,
     pub log: LogConfig,
+    /// 插件沙箱相关（0.9 起：进程插件最小环境变量 + 可选域名白名单）。
+    pub plugin: PluginConfig,
+}
+
+/// 进程插件环境与宿主 HTTP 能力约束。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginConfig {
+    /// 额外放行给插件子进程的环境变量名（默认只传 PATH/HOME/TMPDIR/LANG/TZ 等最小集合）。
+    pub env_allow: Vec<String>,
+    /// 插件 `http_get/http_post` 回调允许访问的域名后缀（空 = 不限制，保持兼容）。
+    pub http_allow: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -126,6 +138,7 @@ impl Default for Config {
             market: MarketConfig::default(),
             update: UpdateConfig::default(),
             log: LogConfig::default(),
+            plugin: PluginConfig::default(),
         }
     }
 }
@@ -213,6 +226,11 @@ impl Default for UpdateConfig {
         }
     }
 }
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self { env_allow: Vec::new(), http_allow: Vec::new() }
+    }
+}
 impl Default for LogConfig {
     fn default() -> Self {
         Self { level: "info".into(), json: true, access: true }
@@ -256,6 +274,15 @@ impl Config {
     pub fn load_lenient(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path).with_context(|| format!("读取配置失败：{}", path.display()))?;
         let mut value: toml::Value = toml::from_str(&text).context("config.toml 解析失败")?;
+        // 0.9：未知配置键告警（默认只告警不阻断，`PAGELLA_CONFIG_STRICT=1` 时直接报错）。
+        let unknown = unknown_keys(&value);
+        if !unknown.is_empty() {
+            let list = unknown.join(", ");
+            if strict_config() {
+                bail!("config.toml 存在未知配置键（严格模式）：{list}");
+            }
+            tracing::warn!("config.toml 存在未知配置键（已忽略，可能是拼写错误）：{list}");
+        }
         // PAGELLA__SECTION__KEY 覆盖（文件优先于默认值，环境变量优先于文件）
         for (k, v) in std::env::vars() {
             let Some(rest) = k.strip_prefix("PAGELLA__") else { continue };
@@ -319,6 +346,78 @@ impl Config {
 
     pub fn to_toml(&self) -> Result<String> {
         Ok(toml::to_string_pretty(self)?)
+    }
+}
+
+/// 已知配置键（用于未知键诊断与 `pagella config show` 来源标注）。
+pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
+    ("server", &["bind", "workers", "public_url", "trust_proxy", "max_body_mb", "x_powered_by"]),
+    ("database", &["path", "busy_timeout_ms"]),
+    (
+        "cache",
+        &["cache_max_bytes", "html_cache", "static_br", "render_max_concurrency", "static_pages", "static_dir"],
+    ),
+    ("media", &["dir", "max_upload_mb", "sizes", "avif_quality", "webp_quality"]),
+    (
+        "security",
+        &[
+            "session_ttl_days",
+            "session_absolute_days",
+            "csrf",
+            "argon2_memory_kib",
+            "argon2_iterations",
+            "argon2_parallelism",
+            "argon2_max_concurrency",
+            "secret_key",
+        ],
+    ),
+    (
+        "mail",
+        &["smtp_host", "smtp_port", "smtp_user", "smtp_pass", "from", "tls", "notify_admin", "notify_commenter"],
+    ),
+    ("market", &["index_url", "public_key"]),
+    ("update", &["feed_url", "enabled"]),
+    ("log", &["level", "json", "access"]),
+    ("plugin", &["env_allow", "http_allow"]),
+];
+
+/// 严格模式：`PAGELLA_CONFIG_STRICT=1` 时未知键直接报错。
+pub fn strict_config() -> bool {
+    matches!(
+        std::env::var("PAGELLA_CONFIG_STRICT").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()),
+        Some(ref v) if v == "1" || v == "true" || v == "yes"
+    )
+}
+
+/// 顶层与各 section 内不在 `KNOWN_KEYS` 的键列表（形如 `server.workerz`）。
+pub fn unknown_keys(value: &toml::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = value.as_table() else { return out };
+    for (k, v) in root {
+        let Some((_, keys)) = KNOWN_KEYS.iter().find(|(s, _)| *s == k.as_str()) else {
+            out.push(k.clone());
+            continue;
+        };
+        if let Some(t) = v.as_table() {
+            for sk in t.keys() {
+                if !keys.contains(&sk.as_str()) {
+                    out.push(format!("{k}.{sk}"));
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 读取并脱敏后的配置展示用：密码/密钥只显示掩码。
+pub fn mask_secret(v: &str) -> String {
+    if v.is_empty() {
+        String::new()
+    } else if v.chars().count() <= 6 {
+        "******".to_string()
+    } else {
+        format!("{}…（{} 字符）", &v.chars().take(2).collect::<String>(), v.chars().count())
     }
 }
 

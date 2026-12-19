@@ -855,6 +855,76 @@ else
   if printf '%s' "$(body)" | grep -q 'hook-probe'; then bad "清理后插件列表仍出现 hook-probe"; else ok "清理后插件列表不含 hook-probe"; fi
 fi
 
+echo "[3/3++++] 0.9 Hugo 借鉴能力（短代码 / ref / 重定向 / 译文 / 搜索分节 / 静态产物 / 新 CLI）"
+YEAR_NOW=$(date +%Y)
+# 1) 目标文章 + 带短代码与 ref 的源文章
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+  --data-urlencode "title=引用目标" --data-urlencode "slug=ref-target-e2e" \
+  --data-urlencode "text=目标正文" --data-urlencode "status=publish")
+need "Hugo 引用目标文章新建 → 303" "$C" "303"
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+  --data-urlencode "title=Hugo 能力文章" --data-urlencode "slug=hugo-e2e" \
+  --data-urlencode "status=publish" --data-urlencode "lang=zh-CN" --data-urlencode "translation_key=hugo-e2e" \
+  --data-urlencode $'text=## 第一节\n\n{{< callout type="tip" >}}你好短代码{{< /callout >}}\n\n[去目标](ref:ref-target-e2e)\n\n## 第二节\n\n正文含关键词 龙猫观测。\n\n```\n{{< callout >}}代码块里不展开{{< /callout >}}\n```')
+need "Hugo 能力文章新建 → 303" "$C" "303"
+HID=$(hdr location | sed 's#.*/posts/##; s#?.*##')
+C=$(api GET /hugo-e2e/); need "Hugo 能力文章公开页 → 200" "$C" "200"
+HB=$(body)
+need "内置短代码 callout 输出" "$HB" 'class="callout callout-tip"'
+need "短代码正文展开" "$HB" "你好短代码"
+need "围栏代码内短代码原样保留" "$HB" "{{&lt; callout &gt;}}"
+need "ref: 解析为目标链接" "$HB" 'href="/ref-target-e2e/"'
+need "标题带中文锚点 id" "$HB" 'id="第一节"'
+need "目录含第二节" "$HB" "第二节"
+# 2) 译文关联（同 translation_key）→ hreflang
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+  --data-urlencode "title=Hugo Features" --data-urlencode "slug=hugo-e2e-en" \
+  --data-urlencode "status=publish" --data-urlencode "lang=en" --data-urlencode "translation_key=hugo-e2e" \
+  --data-urlencode "text=English body 龙猫")
+need "英文译文新建 → 303" "$C" "303"
+C=$(api GET /hugo-e2e-en/); need "英文译文公开页 → 200" "$C" "200"
+need "hreflang 指向中文页" "$(body)" 'hreflang="zh-CN"'
+need "hreflang 指向英文页" "$(body)" 'hreflang="en"'
+# 3) 改 slug → 旧地址 301；aliases → 别名 301
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=$HID" --data-urlencode "type=post" \
+  --data-urlencode "title=Hugo 能力文章" --data-urlencode "slug=hugo-e2e-new" \
+  --data-urlencode "status=publish" --data-urlencode "lang=zh-CN" --data-urlencode "translation_key=hugo-e2e" \
+  --data-urlencode "aliases=old-alias-e2e" \
+  --data-urlencode $'text=## 第一节\n\n{{< callout type="tip" >}}你好短代码{{< /callout >}}\n\n[去目标](ref:ref-target-e2e)\n\n## 第二节\n\n正文含关键词 龙猫观测。')
+need "改 slug 保存 → 303" "$C" "303"
+C=$(api GET /hugo-e2e/); need "旧 slug → 301" "$C" "301"
+need "旧 slug 301 到新地址" "$(hdr location)" "/hugo-e2e-new/"
+C=$(api GET /old-alias-e2e/); need "别名 → 301" "$C" "301"
+need "别名 301 到新地址" "$(hdr location)" "/hugo-e2e-new/"
+# 4) 搜索：关键词 + 年份分面
+C=$(api GET "/search/?q=%E9%BE%99%E7%8C%AB"); need "搜索关键词 → 200" "$C" "200"
+need "搜索结果含命中文章" "$(body)" "Hugo 能力文章"
+C=$(api GET "/search/?q=%E9%BE%99%E7%8C%AB&year=$YEAR_NOW"); need "搜索年份分面 → 200" "$C" "200"
+C=$(api GET "/search/?q=%E9%BE%99%E7%8C%AB&cat=%E6%8A%80%E6%9C%AF"); need "搜索分类过滤 → 200" "$C" "200"
+# 5) 静态产物：llms.txt / llms-full.txt / index.md / index.json（等待异步重建落盘）
+for _ in $(seq 1 40); do
+  if [ -f "$TMP/data/static/llms.txt" ] && [ -f "$TMP/data/static/hugo-e2e-new/index.json" ]; then break; fi
+  sleep 0.25
+done
+for f in "$TMP/data/static/llms.txt" "$TMP/data/static/llms-full.txt" "$TMP/data/static/hugo-e2e-new/index.md" "$TMP/data/static/hugo-e2e-new/index.json"; do
+  [ -f "$f" ] && ok "静态产物 $(basename "$(dirname "$f")")/$(basename "$f")" || bad "缺少静态产物 $f"
+done
+need "index.json 含标题" "$(cat "$TMP/data/static/hugo-e2e-new/index.json" 2>/dev/null)" '"title":"Hugo 能力文章"'
+need "llms.txt 含文章链接" "$(cat "$TMP/data/static/llms.txt" 2>/dev/null)" "/hugo-e2e-new/"
+# 6) 新 CLI 子命令
+OUT=$("$BIN" --config "$TMP/config.toml" config show --json 2>&1)
+need "config show --json 输出" "$OUT" '"config"'
+OUT=$("$BIN" --config "$TMP/config.toml" post list 2>&1)
+need "post list 列出文章" "$OUT" "hugo-e2e-new"
+OUT=$("$BIN" --config "$TMP/config.toml" check-links --json 2>&1)
+need "check-links --json 输出" "$OUT" '"checked"'
+OUT=$("$BIN" --config "$TMP/config.toml" cache rebuild --stats 2>&1)
+need "cache rebuild --stats 输出页数" "$OUT" "静态文件"
+
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1

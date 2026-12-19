@@ -30,6 +30,28 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.8.2 → 0.9.0：Hugo 借鉴能力版（数据库迁移 schema 6 → 7 / 新增配置 / 插件环境变量默认隔离）
+
+`pagella --version` 为 `0.9.0`，数据库 schema 升为 **7**（主题接口 1、插件接口 1 不变）。首次启动（`serve` / `migrate`）会自动先把 `blog.db` 备份为同目录 `blog.db.bak`，再在一个事务内执行 `migrations/0007_hugo_features.sql`：为 `contents` 增加 `lang`/`translation_key`、为 `media` 增加 `owner_content_id`，新增 `content_links`、`content_redirects`、`page_deps`、`content_related`、`content_sections` 与 `section_fts`，并重建 `post_fts`（增加 `excerpt` 列，保留原有数据回填）。
+
+- **不可降级**：迁移后 `db_schema = 7`，旧版（≤ 0.8.2）二进制会拒绝启动（`db_schema=N > 代码支持 M`）。回滚需换回旧版二进制并用升级前 `blog.db.bak`（或 `pagella backup` 产物）恢复数据库。
+- **新增可选配置**（不写即默认值，旧配置原样可用）：
+  ```toml
+  [plugin]
+  env_allow = []    # 插件子进程默认清空环境变量；这里列出需额外透传的变量名
+  http_allow = []   # 空 = 不限制；非空时插件回调 http_get/http_post 仅允许这些主机及其子域
+  ```
+  设置环境变量 `PAGELLA_CONFIG_STRICT=1` 时未知配置键直接报错（默认仅启动告警）。
+- **插件兼容性**：插件子进程环境变量改为最小集（`PATH/HOME/TMPDIR/LANG/TZ/LC_ALL/USER` + Windows 系统变量 + `PAGELLA_PLUGIN_*`，并强制 Python UTF-8）。若插件依赖自定义环境变量（如 `OPENAI_API_KEY`），请写入 `[plugin] env_allow` 后重启。
+- **默认主题**：CSS/JS 改用 `asset` 过滤器输出 `?v=<hash>`（带指纹资源长缓存 1 年 immutable，其余仍 1 小时）；新增 `i18n/zh-CN.toml` / `en.toml` 与内容页 `hreflang` 输出。基于默认主题修改的自定义主题可对照合并，不合并也能运行。
+- **静态产物**：`cache.rebuild` / 静态重建额外写每篇 `index.md` / `index.json`（含 `.br`）与站点根 `llms.txt` / `llms-full.txt`，并为主页/归档/别名生成跳转页；`static/` 体积会略有增长。
+- **HTML 清洗白名单**：正文允许 `details/summary/video/source/track/iframe` 及内置短代码所需类名；原有 XSS 清洗策略不变。
+- **升级步骤**：
+  1. 升级前照例 `pagella backup`。
+  2. 容器：把 compose 镜像改为 `izyw/pagella:0.9.0`，`docker compose pull app && docker compose up -d app`；裸机：替换 `/opt/pagella/bin/pagella` 后 `sudo systemctl restart pagella`。
+  3. 首启自动迁移并生成 `blog.db.bak`；`curl -fsS http://127.0.0.1:8787/healthz` 确认 `version` 为 `0.9.0`、`status=ok`；需静态页时执行一次 `pagella cache rebuild --stats`。
+  4. 如插件使用自定义环境变量或外呼域名，按需补 `[plugin] env_allow` / `http_allow`。
+
 ## 0.8.1 → 0.8.2：内存与缓存命中优化（无数据库迁移 / 新增一个可选配置）
 
 数据库 schema 仍为 6、主题接口 1、插件接口 1、目录结构不变；`pagella --version` 为 `0.8.2`。属于普通 PATCH 升级，替换二进制或镜像并重启即可，建议升级前照例 `pagella backup`。

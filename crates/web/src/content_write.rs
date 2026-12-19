@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use pagella_core::repo;
 use pagella_core::util::{now, slugify_ascii};
-use pagella_render::{excerpt_from_html, html_hash, render_markdown};
-use serde_json::json;
+use pagella_render::{excerpt_from_html, extract_sections, html_hash, render_markdown_hooked, RenderHooks};
+use serde_json::{json, Map, Value};
 
 use crate::{render_public, static_pages, AppState};
 
@@ -39,6 +39,12 @@ pub struct ContentDraft {
     /// 新建时的作者 id。
     pub author_id: i64,
     pub modified_at: i64,
+    /// 内容语言（空串 = 站点默认；B3 内容翻译）。
+    pub lang: String,
+    /// 翻译关联键（同键不同语言的译文互相关联；空串 = 不参与翻译组）。
+    pub translation_key: String,
+    /// 额外旧链接（A4；保存时与历史旧链接一同登记到 content_redirects）。
+    pub aliases: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -66,6 +72,8 @@ pub struct WriteOk {
     pub tags: Vec<String>,
     /// 传给 `action.post.*` 钩子的 JSON 载荷。
     pub payload: serde_json::Value,
+    /// 写路径渲染告警（未找到的内部引用/短代码超限等），回显给作者。
+    pub warnings: Vec<String>,
 }
 
 /// 保存内容时写进修订历史的备注（普通保存与回滚都为固定备注，回滚本身由修订链体现）。
@@ -186,7 +194,37 @@ pub async fn content_write(
         }
     }
     // 入库前整条改写的钩子（filter.post_input）：只对声明了该钩子的插件生效
-    let d = apply_post_input(st, d).await;
+    let mut d = apply_post_input(st, d).await;
+    // B6：新建时的默认字段-值（options.content_defaults，按类型/分类键）与正文骨架（options.archetype.<kind>）
+    if existing.is_none() {
+        if d.text.trim().is_empty() {
+            let akey = if kind == "page" { "archetype.page".to_string() } else { format!("archetype.{kind}") };
+            if let Ok(Some(tpl)) = repo::opt_get(&st.db, &akey).await {
+                d.text = tpl;
+            }
+        }
+        if let Ok(Some(raw)) = repo::opt_get(&st.db, "content_defaults").await {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let mut groups: Vec<String> = vec![kind.to_string()];
+                if kind == "post" {
+                    groups.push("post".to_string());
+                }
+                for g in groups {
+                    if let Some(serde_json::Value::Object(defs)) = map.get(&g) {
+                        for (k, v) in defs {
+                            if !d.fields.iter().any(|(n, _)| n.trim() == k.trim()) {
+                                let val = match v {
+                                    serde_json::Value::String(sv) => sv.clone(),
+                                    other => other.to_string(),
+                                };
+                                d.fields.push((k.clone(), val));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let title_in = d.title.trim().to_string();
     if title_in.is_empty() {
         return Err(WriteError::Invalid("标题不能为空".into()));
@@ -260,8 +298,70 @@ pub async fn content_write(
         return Err(WriteError::Invalid("页面不支持定时发布".into()));
     }
 
-    // 渲染（写路径）：markdown → 高亮/锚点/图片 → ammonia → filter.content → 摘要
-    let rendered = render_markdown(&text);
+    // 渲染（写路径）：短代码/渲染钩子/内部引用 → 高亮/锚点/图片 → ammonia → filter.content → 摘要
+    let site_pre = st.site_opts();
+    let mut text = text;
+    let (text_rewritten, att_ids) = rewrite_attachment_refs(st, cid_hint(existing.as_ref()), &text).await;
+    text = text_rewritten;
+    let refs = preload_refs(st, &text, &site_pre).await;
+    let (rendered, warnings, links) = {
+    let rt = st.themes.runtime();
+    let fields_obj: Map<String, Value> = fields.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+    let base_ctx = json!({
+        "site": {
+            "name": site_pre.get_or("site_name", "Pagella"),
+            "url": site_pre.get_or("site_url", ""),
+            "locale": site_pre.get_or("locale", "zh-CN"),
+        },
+        "post": {
+            "id": id,
+            "title": title,
+            "slug": slug,
+            "lang": d.lang,
+            "fields": fields_obj,
+        },
+        "page": {
+            "title": title,
+            "slug": slug,
+            "lang": d.lang,
+            "fields": fields_obj,
+        },
+        "fields": fields_obj,
+    });
+    let base_sc = base_ctx.clone();
+    let shortcode_cb = move |name: &str, args: &[String], kwargs: &Map<String, Value>, inner: &str, depth: u8| -> Option<String> {
+        let tpl = format!("shortcodes/{name}.html");
+        if !rt.has_template(&tpl) {
+            return None;
+        }
+        let mut ctx = base_sc.clone();
+        if let Some(o) = ctx.as_object_mut() {
+            o.insert("name".into(), Value::String(name.to_string()));
+            o.insert("args".into(), Value::Array(args.iter().map(|a| Value::String(a.clone())).collect()));
+            o.insert("kwargs".into(), Value::Object(kwargs.clone()));
+            o.insert("inner".into(), Value::String(inner.to_string()));
+            o.insert("depth".into(), Value::from(depth));
+        }
+        rt.render(&tpl, &ctx).ok()
+    };
+    let rt_hook = st.themes.runtime();
+    let hook_cb = move |kind: &str, ctx: &Map<String, Value>| -> Option<String> {
+        let tpl = format!("markup/render-{kind}.html");
+        if !rt_hook.has_template(&tpl) {
+            return None;
+        }
+        rt_hook.render(&tpl, &Value::Object(ctx.clone())).ok()
+    };
+    let refs_ref = &refs;
+    let resolve_cb = move |key: &str| -> Option<(i64, String)> { refs_ref.get(key.trim()).cloned() };
+    let hooks = RenderHooks {
+        base: base_ctx,
+        shortcode: Some(&shortcode_cb),
+        hook: Some(&hook_cb),
+        resolve_ref: Some(&resolve_cb),
+    };
+    render_markdown_hooked(&text, &hooks)
+    };
     let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
     let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
     let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
@@ -395,6 +495,8 @@ pub async fn content_write(
             url_path: url_path.clone(),
             created_at: c.created_at,
             modified_at: t,
+            lang: d.lang.trim().to_string(),
+            translation_key: d.translation_key.trim().to_string(),
         };
         if let Err(e) = repo::content_update(&st.db, c.id, &upd).await {
             return Err(WriteError::Db(format!("更新失败：{e:#}")));
@@ -420,6 +522,8 @@ pub async fn content_write(
             sort_order,
             cover_media_id,
             url_path: url_path.clone(),
+            lang: d.lang.trim().to_string(),
+            translation_key: d.translation_key.trim().to_string(),
         };
         match repo::content_create(&st.db, &input).await {
             Ok(c) => c,
@@ -433,6 +537,21 @@ pub async fn content_write(
     if let Err(e) = repo::content_set_sticky(&st.db, cid, sticky).await {
         return Err(WriteError::Db(format!("保存置顶状态失败：{e:#}")));
     }
+    // 附件归属（B5）：正文中改写命中的媒体与封面归属到本篇
+    for mid in att_ids {
+        let _ = repo::media_set_owner(&st.db, mid, cid).await;
+    }
+    if let Some(cmid) = cover_media_id {
+        let _ = repo::media_set_owner(&st.db, cmid, cid).await;
+    }
+    // 内部引用链接表（A3）
+    let _ = repo::links_replace(&st.db, cid, &links).await;
+    // 正文分节索引（B2 搜索定位）
+    let secs = extract_sections(&html);
+    let _ = repo::sections_replace(&st.db, cid, &secs).await;
+    // 相关内容（B4）
+    let related = compute_related(st, cid, &cat_metas, &d.tags).await;
+    let _ = repo::related_replace(&st.db, cid, &related).await;
     let _ = repo::meta_recount_all(&st.db).await;
     let _ = st.bump_epoch().await;
     let rels = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
@@ -443,6 +562,26 @@ pub async fn content_write(
         Some(c) => render_public::permalink(c, &site, render_public::first_category_slug(&rels)),
         None => cand_url.clone(),
     };
+    // 旧链接登记（A4）：链接变化时把旧的规范路径自动登记为 301 跳转，再并入作者手填的旧链接
+    {
+        let mut aliases: Vec<String> = repo::redirects_for_content(&st.db, cid).await.unwrap_or_default();
+        if let Some(old) = &old_url {
+            if old != &url_now && !aliases.iter().any(|a| a == old) {
+                aliases.push(old.clone());
+            }
+        }
+        for a in &d.aliases {
+            let a = a.trim();
+            if a.is_empty() || a == url_now {
+                continue;
+            }
+            let norm = if a.starts_with('/') { a.to_string() } else { format!("/{a}") };
+            if !aliases.iter().any(|x| x == &norm) {
+                aliases.push(norm);
+            }
+        }
+        let _ = repo::redirects_replace(&st.db, cid, &aliases).await;
+    }
     let payload = match &saved {
         Some(c) => json!({
             "id": cid, "title": title, "slug": slug, "url": url_now,
@@ -505,6 +644,7 @@ pub async fn content_write(
         categories: cats,
         tags,
         payload,
+        warnings,
     })
 }
 
@@ -547,6 +687,223 @@ pub async fn restore_revision(
         fields: repo::fields_from_json(&rev.fields_json),
         author_id: ex.author_id,
         modified_at: now(),
+        lang: ex.lang.clone(),
+        translation_key: ex.translation_key.clone(),
+        aliases: Vec::new(),
     };
     content_write(st, actor_role, actor_uid, draft).await
+}
+
+
+// ---------------------------------------------------------------------------
+// 写路径扩展辅助（A3/A4/B4/B5）
+// ---------------------------------------------------------------------------
+
+fn cid_hint(existing: Option<&pagella_core::models::Content>) -> i64 {
+    existing.map(|c| c.id).unwrap_or(0)
+}
+
+/// 预解析正文中所有 `ref:` / `relref:` / 短代码 `ref` 目标 → `(id, 规范 URL)` 映射。
+/// 闭包回调只能是同步的，所以渲染前一次性查库构建映射表。
+async fn preload_refs(
+    st: &Arc<AppState>,
+    text: &str,
+    site: &crate::SiteOptions,
+) -> std::collections::HashMap<String, (i64, String)> {
+    let mut map = std::collections::HashMap::new();
+    for key in collect_ref_keys(text) {
+        if map.contains_key(&key) {
+            continue;
+        }
+        let found: Option<pagella_core::models::Content> = match key.parse::<i64>() {
+            Ok(n) => repo::content_by_id(&st.db, n).await.ok().flatten(),
+            Err(_) => {
+                let mut f = repo::content_by_slug(&st.db, "post", &key).await.ok().flatten();
+                if f.is_none() {
+                    f = repo::content_by_slug(&st.db, "page", &key).await.ok().flatten();
+                }
+                f
+            }
+        };
+        if let Some(c) = found {
+            if c.status == "publish" || c.status == "hidden" {
+                let rels = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+                let cat = render_public::first_category_slug(&rels).to_string();
+                let url = render_public::permalink(&c, site, &cat);
+                map.insert(key, (c.id, url));
+            }
+        }
+    }
+    map
+}
+
+/// 从正文扫描所有内部引用键（`ref:x`、`relref:x`、`{{< ref "x" >}}`）。
+fn collect_ref_keys(text: &str) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let bytes = text.as_bytes();
+    let is_key_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.') || b >= 0x80;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !text.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        // 1) ref: / relref:
+        if text[i..].starts_with("ref:") || text[i..].starts_with("relref:") {
+            let start = i + if text[i..].starts_with("relref:") { 7 } else { 4 };
+            let mut j = start;
+            while j < bytes.len() && is_key_char(bytes[j]) && bytes[j] != b')' && bytes[j] != b']' {
+                j += 1;
+            }
+            // 去掉尾部的 '/' 前允许保留
+            let k = text[start..j].trim().trim_matches('/').to_string();
+            if !k.is_empty() && !keys.contains(&k) {
+                keys.push(k);
+            }
+            i = j.max(i + 1);
+            continue;
+        }
+        // 2) 短代码 {{< ref "x" >}} / {{% relref x %}}
+        for pat in ["{{< ref", "{{< relref", "{{% ref", "{{% relref"] {
+            if text[i..].starts_with(pat) {
+                let open_end = text[i..].find(if pat.starts_with("{{<") { ">}}" } else { "%}}" });
+                if let Some(rel) = open_end {
+                    let inner = &text[i + pat.len()..i + rel];
+                    let arg = inner.trim().trim_start_matches(',');
+                    let k = if let Some(q) = arg.find('"') {
+                        let rest = &arg[q + 1..];
+                        rest[..rest.find('"').unwrap_or(rest.len())].to_string()
+                    } else {
+                        arg.split_whitespace().next().unwrap_or("").to_string()
+                    };
+                    let k = k.trim().to_string();
+                    if !k.is_empty() && !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    keys
+}
+
+/// 正文中 `./file.png` 形式的相对附件引用改写为 `/media/<实际路径>`（B5），返回改写后的正文与命中的媒体 id。
+async fn rewrite_attachment_refs(st: &Arc<AppState>, cid: i64, text: &str) -> (String, Vec<i64>) {
+    let mut out = String::with_capacity(text.len());
+    let mut ids: Vec<i64> = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("](./") {
+        let after = &rest[pos + 4..];
+        let Some(end) = after.find(')') else { break };
+        let name = &after[..end];
+        if name.contains('/') || name.is_empty() {
+            out.push_str(&rest[..pos + 4]);
+            rest = after;
+            continue;
+        }
+        // 先找本篇附件，再回退到任意路径以文件名结尾的媒体
+        let mut hit: Option<(i64, String)> = None;
+        if cid > 0 {
+            if let Ok(list) = repo::media_by_owner(&st.db, cid).await {
+                for m in list {
+                    if m.path.rsplit('/').next() == Some(name) {
+                        hit = Some((m.id, m.path.clone()));
+                        break;
+                    }
+                }
+            }
+        }
+        if hit.is_none() {
+            let like = format!("%/{}", name.replace('%', "\\%").replace('_', "\\_"));
+            if let Ok(Some(row)) = sqlx::query_as::<_, pagella_core::models::Media>(
+                "SELECT * FROM media WHERE path LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&like)
+            .fetch_optional(&st.db.pool)
+            .await
+            {
+                hit = Some((row.id, row.path));
+            }
+        }
+        out.push_str(&rest[..pos]);
+        match hit {
+            Some((mid, path)) => {
+                out.push_str("](/media/");
+                out.push_str(&path);
+                out.push(')');
+                if !ids.contains(&mid) {
+                    ids.push(mid);
+                }
+            }
+            None => out.push_str("](./"),
+        }
+        rest = after[end..].strip_prefix(')').unwrap_or(&after[end..]);
+    }
+    out.push_str(rest);
+    (out, ids)
+}
+
+/// 相关内容打分（B4）：标签交集×3 + 同分类×2 + 标题/摘要 trigram 相似 + 时间衰减。
+async fn compute_related(
+    st: &Arc<AppState>,
+    cid: i64,
+    cats: &[pagella_core::models::Meta],
+    tags: &[String],
+) -> Vec<(i64, f64)> {
+    let my_tag_slugs: Vec<String> = tags.iter().filter_map(|t| {
+        // 标签 meta 刚创建，按名称查 slug 成本高：用名称小写近似
+        Some(t.trim().to_lowercase())
+    }).filter(|t| !t.is_empty()).collect();
+    let my_cat_ids: Vec<i64> = cats.iter().map(|m| m.id).collect();
+    let cur = match repo::content_by_id(&st.db, cid).await.ok().flatten() {
+        Some(c) => c,
+        None => return Vec::new(),
+    };
+    let my_text = format!("{} {} {}", cur.title, cur.excerpt, pagella_render::strip_html(&cur.html));
+    let my_tri = trigram_set(&my_text);
+    let Ok(cands) = repo::all_published_for_static(&st.db).await else { return Vec::new() };
+    let mut scored: Vec<(i64, f64)> = Vec::new();
+    let now_ts = now();
+    for c in cands.into_iter().filter(|c| c.id != cid && c.r#type == "post") {
+        let rels = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+        let c_tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.trim().to_lowercase()).collect();
+        let c_cats: Vec<i64> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.id).collect();
+        let shared_tags = my_tag_slugs.iter().filter(|t| c_tags.contains(t)).count() as f64;
+        let shared_cats = my_cat_ids.iter().filter(|id| c_cats.contains(id)).count() as f64;
+        let other_text = format!("{} {} {}", c.title, c.excerpt, pagella_render::strip_html(&c.html));
+        let other_tri = trigram_set(&other_text);
+        let sim = if my_tri.is_empty() || other_tri.is_empty() {
+            0.0
+        } else {
+            let inter = my_tri.iter().filter(|t| other_tri.contains(*t)).count() as f64;
+            let union = (my_tri.len() + other_tri.len()) as f64 - inter;
+            if union > 0.0 { inter / union } else { 0.0 }
+        };
+        let age_days = ((now_ts - c.created_at).max(0) as f64) / 86400.0;
+        let decay = 1.0 / (1.0 + age_days / 180.0);
+        let score = shared_tags * 3.0 + shared_cats * 2.0 + sim * 4.0;
+        if score > 0.2 {
+            scored.push((c.id, score * (0.5 + 0.5 * decay)));
+        }
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored.truncate(10);
+    scored
+}
+
+fn trigram_set(s: &str) -> std::collections::HashSet<String> {
+    let lower = s.to_lowercase();
+    let chars: Vec<char> = lower.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut set = std::collections::HashSet::new();
+    if chars.len() < 3 {
+        if !chars.is_empty() {
+            set.insert(chars.iter().collect::<String>());
+        }
+        return set;
+    }
+    for w in chars.windows(3) {
+        set.insert(w.iter().collect::<String>());
+    }
+    set
 }

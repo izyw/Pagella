@@ -73,7 +73,8 @@ async fn public_routes_etag_304_br_and_tier0_static() {
     assert!(resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()).unwrap_or("").contains("no-store"));
     let txt = body_text(resp).await;
     let ver_key = format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"));
-    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", "\"schema\":6", ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
+    let schema_key = format!("\"schema\":{}", pagella_core::version::SCHEMA_VERSION);
+    for key in ["\"status\":\"ok\"", "\"db\":\"ok\"", schema_key.as_str(), ver_key.as_str(), "\"theme\"", "\"cache_entries\"", "\"uptime_sec\""] {
         assert!(txt.contains(key), "healthz 缺字段 {key}：{txt}");
     }
 
@@ -149,6 +150,8 @@ async fn permalink_templates_custom_urls_and_file_style_static() {
         .unwrap();
     let created_at = 1767225600i64; // 2026-01-01T00:00:00Z
     let mk_input = |slug: &str, title: &str, url_path: &str| pagella_core::repo::ContentInput {
+            lang: String::new(),
+            translation_key: String::new(),
         title: title.to_string(),
         title_raw: title.to_string(),
         slug: slug.to_string(),

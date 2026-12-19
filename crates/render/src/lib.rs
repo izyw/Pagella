@@ -8,14 +8,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
-use pulldown_cmark::{Options, Parser};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Color, Theme, ThemeSet};
 use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
-use pagella_core::util::{sha256_hex, slugify_anchor, take_chars};
+pub(crate) use pagella_core::util::{sha256_hex, slugify_anchor, take_chars};
 use pagella_core::version::RENDERER_VERSION;
 
 /// 代码高亮主题（与 html_hash 计算口径一致）。
@@ -36,6 +35,12 @@ pub struct Rendered {
     pub toc: Vec<TocItem>,
     pub excerpt: String,
 }
+
+mod ext;
+
+pub use ext::{
+    extract_sections, RenderHooks, MAX_SHORTCODES_PER_DOC, MAX_SHORTCODE_DEPTH,
+};
 
 fn syntax_set() -> &'static SyntaxSet {
     static S: OnceLock<SyntaxSet> = OnceLock::new();
@@ -141,7 +146,7 @@ fn highlight_inner(code: &str, lang: &str) -> Option<String> {
     Some(out)
 }
 
-fn highlight_cached(code: &str, lang: &str) -> Option<String> {
+pub(crate) fn highlight_cached(code: &str, lang: &str) -> Option<String> {
     let key = sha256_hex(format!("{code}\u{0}{lang}\u{0}{HIGHLIGHT_THEME}").as_bytes());
     {
         let guard = hl_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -174,7 +179,7 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
-fn escape_attr(s: &str) -> String {
+pub(crate) fn escape_attr(s: &str) -> String {
     escape_html(s)
 }
 
@@ -223,7 +228,7 @@ pub fn unescape_html(s: &str) -> String {
     out
 }
 
-fn collapse_ws(s: &str) -> String {
+pub(crate) fn collapse_ws(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_space = false;
     for ch in s.chars() {
@@ -293,7 +298,7 @@ pub fn excerpt_from_markdown(md: &str, n: usize) -> String {
     out
 }
 
-fn extract_lang(open_tag: &str) -> String {
+pub(crate) fn extract_lang(open_tag: &str) -> String {
     // open_tag 形如 `<pre><code class="language-rust">` 或 `<pre><code class="foo language-rust">`
     if let Some(pos) = open_tag.find("class=\"") {
         let rest = &open_tag[pos + 7..];
@@ -309,7 +314,7 @@ fn extract_lang(open_tag: &str) -> String {
     String::new()
 }
 
-fn img_with_attrs<'a>(tag: &'a str, img_index: &mut usize) -> String {
+pub(crate) fn img_with_attrs<'a>(tag: &'a str, img_index: &mut usize) -> String {
     let first = *img_index == 0;
     *img_index += 1;
     let (head, tail) = if let Some(stripped) = tag.strip_suffix("/>") {
@@ -330,7 +335,7 @@ fn img_with_attrs<'a>(tag: &'a str, img_index: &mut usize) -> String {
     out
 }
 
-fn rewrite_imgs(html: &str, img_index: &mut usize) -> String {
+pub(crate) fn rewrite_imgs(html: &str, img_index: &mut usize) -> String {
     let mut out = String::with_capacity(html.len());
     let mut i = 0usize;
     while i < html.len() {
@@ -445,6 +450,7 @@ fn allowed_tags() -> HashSet<&'static str> {
         "a", "p", "br", "hr", "strong", "em", "blockquote", "ul", "ol", "li", "h1", "h2", "h3", "h4",
         "h5", "h6", "pre", "code", "span", "div", "table", "thead", "tbody", "tr", "th", "td", "del",
         "ins", "mark", "sup", "sub", "figure", "figcaption", "button", "img",
+        "details", "summary", "video", "source", "track", "iframe",
     ]
     .into_iter()
     .collect()
@@ -478,6 +484,17 @@ pub fn sanitize(html: &str) -> String {
         ]),
     );
     b.add_tag_attributes("button", hset(&["type", "data-code-copy"]));
+    b.add_tag_attributes("details", hset(&["open"]));
+    b.add_tag_attributes(
+        "video",
+        hset(&["src", "poster", "controls", "preload", "playsinline", "width", "height", "loop", "muted", "crossorigin"]),
+    );
+    b.add_tag_attributes("source", hset(&["src", "type", "media"]));
+    b.add_tag_attributes("track", hset(&["src", "kind", "srclang", "label", "default"]));
+    b.add_tag_attributes(
+        "iframe",
+        hset(&["src", "title", "width", "height", "loading", "allowfullscreen", "allow", "referrerpolicy", "frameborder"]),
+    );
     b.add_tag_attributes("th", hset(&["align"]));
     b.add_tag_attributes("td", hset(&["align"]));
     b.add_tag_attributes("ol", hset(&["start"]));
@@ -501,7 +518,16 @@ pub fn sanitize(html: &str) -> String {
     ]);
     b.add_allowed_classes("span", hl_classes.clone());
     b.add_allowed_classes("code", hl_classes);
-    b.add_allowed_classes("div", hset(&["code-block", "code-toolbar"]));
+    b.add_allowed_classes(
+        "div",
+        hset(&[
+            "code-block", "code-toolbar",
+            "callout", "callout-tip", "callout-warn", "callout-danger", "callout-info", "callout-note",
+            "callout-title", "callout-body", "details-body", "video-embed",
+        ]),
+    );
+    b.add_allowed_classes("details", hset(&["details"]));
+    b.add_allowed_classes("figure", hset(&["figure"]));
     b.add_allowed_classes("button", hset(&["code-copy"]));
     let mut langs: HashSet<&str> = HashSet::new();
     let mut search_from = 0usize;
@@ -526,25 +552,18 @@ pub fn sanitize(html: &str) -> String {
 
 /// 完整 Markdown 渲染（不含插件过滤）。
 pub fn render_markdown(md: &str) -> Rendered {
-    let mut opts = Options::empty();
-    opts.insert(
-        Options::ENABLE_TABLES
-            | Options::ENABLE_FOOTNOTES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_HEADING_ATTRIBUTES,
-    );
-    let parser = Parser::new_ext(md, opts);
-    let mut raw = String::with_capacity(md.len() * 2 + 64);
-    pulldown_cmark::html::push_html(&mut raw, parser);
-    // 任务列表复选框：ammonia 不收 input，换成字符
-    let raw = raw
-        .replace("<input disabled=\"\" type=\"checkbox\"/>", "☐ ")
-        .replace("<input disabled=\"\" type=\"checkbox\" checked=\"\"/>", "☑ ");
-    let (processed, toc) = post_process(&raw);
-    let html = sanitize(&processed);
-    let excerpt = excerpt_from_html(&html, 150);
+    let (html, toc, excerpt, _, _) = ext::finish_render(md, &RenderHooks::default());
     Rendered { html, toc, excerpt }
+}
+
+/// 带短代码/渲染钩子/内部引用的 Markdown 渲染（写路径使用）。
+/// 返回 `(渲染结果, 告警, 被引用的内容 id 列表)`。
+pub fn render_markdown_hooked(
+    md: &str,
+    hooks: &RenderHooks,
+) -> (Rendered, Vec<String>, Vec<(i64, String)>) {
+    let (html, toc, excerpt, warnings, links) = ext::finish_render(md, hooks);
+    (Rendered { html, toc, excerpt }, warnings, links)
 }
 
 /// 带 `filter.content` 插件过滤的 Markdown 渲染（插件在 ammonia 之后执行，输出即入库 html）。
@@ -685,5 +704,75 @@ mod tests {
         assert_eq!(excerpt_from_html(html, 4), "第一段 …");
         // 块级标签直接剔除（不补空格），沿用 0.6.3 的既有口径
         assert_eq!(strip_html(html), "第一段 & 第二段更多内容……");
+    }
+
+    #[test]
+    fn hugo_shortcodes_builtin_and_fence() {
+        let md = "## 第一节\n\n{{< callout type=\"tip\" >}}你好短代码{{< /callout >}}\n\n```\n{{< callout >}}代码块不展开{{< /callout >}}\n```\n";
+        let r = render_markdown(md);
+        assert!(r.html.contains("callout callout-tip"), "html={}", r.html);
+        assert!(r.html.contains("你好短代码"));
+        assert!(r.html.contains("{{&lt; callout &gt;}}"), "html={}", r.html);
+        assert!(r.html.contains("id=\"第一节\""), "html={}", r.html);
+    }
+
+    #[test]
+    fn hugo_ref_resolves_inside_markdown() {
+        use std::collections::HashMap;
+        use crate::ext::RenderHooks;
+        let mut map: HashMap<String, (i64, String)> = HashMap::new();
+        map.insert("target-slug".to_string(), (7, "/target-slug/".to_string()));
+        let f = |k: &str| -> Option<(i64, String)> { map.get(k.trim()).cloned() };
+        let hooks = RenderHooks { resolve_ref: Some(&f), ..RenderHooks::default() };
+        let (r, warns, links) = render_markdown_hooked("[去目标](ref:target-slug)\n", &hooks);
+        assert!(r.html.contains("href=\"/target-slug/\""), "html={}", r.html);
+        assert!(links.iter().any(|(id, raw)| *id == 7 && (raw == "target-slug" || raw == "ref:target-slug")), "links={:?}", links);
+        assert!(warns.is_empty(), "warns={:?}", warns);
+    }
+
+    #[test]
+    fn hugo_missing_ref_marks_and_warns() {
+        use crate::ext::RenderHooks;
+        let f = |_k: &str| -> Option<(i64, String)> { None };
+        let hooks = RenderHooks { resolve_ref: Some(&f), ..RenderHooks::default() };
+        let (r, warns, links) = render_markdown_hooked("[坏链](ref:nope)\n", &hooks);
+        assert!(r.html.contains("missing-ref"), "html={}", r.html);
+        assert_eq!(links.len(), 0);
+        assert_eq!(warns.len(), 1, "warns={:?}", warns);
+    }
+
+    #[test]
+    fn hugo_render_hooks_image_and_link() {
+        use std::cell::Cell;
+        use crate::ext::RenderHooks;
+        let seen = std::rc::Rc::new(Cell::new(0u32));
+        let seen2 = seen.clone();
+        let hf = move |kind: &str, _ctx: &serde_json::Map<String, serde_json::Value>| -> Option<String> {
+            if kind == "image" {
+                let n = seen2.get() + 1;
+                seen2.set(n);
+                return Some(format!("<img alt=\"hooked-{n}\" src=\"/x.png\">"));
+            }
+            if kind == "link" {
+                return Some("<a title=\"hooked-link\" href=\"/y/\">y</a>".to_string());
+            }
+            None
+        };
+        let hooks = RenderHooks { hook: Some(&hf), ..RenderHooks::default() };
+        let (r, _w, _l) = render_markdown_hooked("![a](/a.png)\n\n[y](/y/)\n", &hooks);
+        assert_eq!(seen.get(), 1);
+        assert!(r.html.contains("hooked-1"), "html={}", r.html);
+        assert!(r.html.contains("hooked-link"), "html={}", r.html);
+    }
+
+    #[test]
+    fn hugo_extract_sections_and_links() {
+        let r = render_markdown("## 第一节\n\n甲正文\n\n### 小节\n\n乙正文\n\n## 第二节\n\n丙正文\n");
+        let secs = crate::extract_sections(&r.html);
+        assert_eq!(secs.len(), 3, "secs={:?}", secs);
+        assert_eq!(secs[0].0, "第一节");
+        assert!(secs[0].3.contains("甲正文"));
+        assert!(secs[1].2 == "小节");
+        assert!(secs[2].3.contains("丙正文"));
     }
 }

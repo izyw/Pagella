@@ -1,4 +1,4 @@
-# Pagella 裸机 Nginx HTTPS 模板（0.8.2；由 install.sh 在证书签发后渲染到 /etc/nginx/conf.d/pagella.conf）
+# Pagella 裸机 Nginx HTTPS 模板（0.9.0；由 install.sh 在证书签发后渲染到 /etc/nginx/conf.d/pagella.conf）
 # 适用系统 Nginx（Ubuntu 24.04 / Debian 12 官方包，不含 ngx_brotli / HTTP3 模块）：
 # 只使用内建 gzip / gzip_static 与标准 ssl/http2；不使用 brotli_* / listen quic / http3 on。
 # 证书路径为 certbot 默认位置 /etc/letsencrypt/live/${DOMAIN}/（webroot = /opt/pagella/var/acme）。

@@ -427,6 +427,8 @@ mod tests {
     fn url_and_json_helpers() {
         let site = json!({"site_url": "https://e.test/", "permalink_pattern": "/{slug}/", "timezone": "UTC"}).to_string();
         let c = Content {
+            lang: String::new(),
+            translation_key: String::new(),
             id: 1,
             title: "T".into(),
             title_raw: "T".into(),

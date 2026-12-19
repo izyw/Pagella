@@ -574,6 +574,9 @@ async fn posts_create(c: &Ctx) -> Response {
         fields,
         author_id: c.actor.user.id,
         modified_at: now(),
+        lang: get_str(&v, "lang").unwrap_or_default(),
+        translation_key: get_str(&v, "translation_key").unwrap_or_default(),
+        aliases: get_str_list(&v, "aliases").ok().flatten().unwrap_or_default(),
     };
     match content_write(&c.st, role, c.actor.user.id, draft).await {
         Ok(ok) => {
@@ -681,6 +684,15 @@ async fn post_update(c: &Ctx, id: i64) -> Response {
         fields,
         author_id: ex.author_id,
         modified_at: now(),
+        lang: get_str(&v, "lang").unwrap_or_else(|| ex.lang.clone()),
+        translation_key: get_str(&v, "translation_key").unwrap_or_else(|| ex.translation_key.clone()),
+        aliases: match v.get("aliases") {
+            None => repo::redirects_for_content(&c.st.db, id).await.unwrap_or_default(),
+            Some(_) => match get_str_list(&v, "aliases") {
+                Ok(x) => x.unwrap_or_default(),
+                Err(m) => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &m),
+            },
+        },
     };
     match content_write(&c.st, role, c.actor.user.id, draft).await {
         Ok(ok) => {

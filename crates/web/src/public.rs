@@ -188,10 +188,10 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
 
     // 3) 静态资源与媒体
     if let Some(rel) = raw_path.strip_prefix("/assets/") {
-        return serve_share_file(&st, rel, req.headers()).await;
+        return serve_share_file(&st, rel, req.headers(), raw_query).await;
     }
     if let Some(rel) = raw_path.strip_prefix("/media/") {
-        return serve_media_file(&st, rel, req.headers()).await;
+        return serve_media_file(&st, rel, req.headers(), raw_query).await;
     }
 
     // 3.5) 插件路由裁决（filter.route）：非 /admin /api /assets /media /static /healthz
@@ -244,7 +244,8 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
                 &format!("搜索词过长（最多 {} 个字符）", render_public::SEARCH_Q_MAX_CHARS),
             );
         }
-        Route::Search { q, page }
+        let (cat, tag, year) = parse_search_facets(raw_query);
+        Route::Search { q, page, cat, tag, year }
     } else {
         match Route::parse_path(path) {
             // 插件注册的自定义类型/分类法路由（`/<base>/…`）在解析后统一裁决；无注册时直接跳过查表。
@@ -300,6 +301,12 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         r => r,
     };
 
+    // A4：旧链接 301 —— 路由未命中时查 content_redirects，跳到目标当前规范地址
+    if matches!(route, Route::NotFound) {
+        if let Some(target) = redirect_target(&st, path).await {
+            return redirect_301(&target);
+        }
+    }
     // 0.8.1：命中路径不提前派生 nonce/CSRF/RenderCtx（render_route_anon 仅在未命中需要渲染时构造）。
     let (cached, status) = match render_public::render_route_anon(&st, &route, true).await {
         Ok(v) => v,
@@ -311,6 +318,68 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let cc = html_cache_control(&route);
     let resp = cached_to_response_with_cc(&cached, &req, status, cc);
     resp
+}
+
+/// 解析搜索分面过滤参数（category / tag / year），未知/非法值按不过滤处理。
+fn parse_search_facets(query: &str) -> (String, String, i32) {
+    let mut cat = String::new();
+    let mut tag = String::new();
+    let mut year = 0i32;
+    for kv in query.split('&') {
+        let Some((k, v)) = kv.split_once('=') else { continue };
+        let val = percent_decode(v);
+        let val = val.trim();
+        match k {
+            "category" | "cat" => {
+                if val.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && val.len() <= 80 {
+                    cat = val.to_string();
+                }
+            }
+            "tag" => {
+                if val.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') && val.len() <= 80 {
+                    tag = val.to_string();
+                }
+            }
+            "year" => {
+                if let Ok(y) = val.parse::<i32>() {
+                    if (1970..=9999).contains(&y) {
+                        year = y;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (cat, tag, year)
+}
+
+/// 查旧链接跳转表：尝试原样 / 补尾斜杠 / 去尾斜杠三种写法，命中返回目标当前规范 URL。
+async fn redirect_target(st: &Arc<AppState>, path: &str) -> Option<String> {
+    let mut cands = vec![path.to_string()];
+    if path.ends_with('/') && path.len() > 1 {
+        cands.push(path.trim_end_matches('/').to_string());
+    } else {
+        cands.push(format!("{path}/"));
+    }
+    let mut cid: Option<i64> = None;
+    for c in &cands {
+        if let Ok(Some(id)) = repo::redirect_lookup(&st.db, c).await {
+            cid = Some(id);
+            break;
+        }
+    }
+    let cid = cid?;
+    let c = repo::content_by_id(&st.db, cid).await.ok().flatten()?;
+    if c.status != "publish" && c.status != "hidden" {
+        return None;
+    }
+    let rels = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+    let site = st.site_opts();
+    let target = render_public::permalink(&c, &site, render_public::first_category_slug(&rels));
+    if target == path {
+        return None;
+    }
+    Some(target)
 }
 
 fn cached_to_response(c: &CachedResponse, req: &Request, status: &'static str) -> Response {
@@ -488,7 +557,7 @@ pub async fn maintain_share_cache() {
     share_cache().run_pending_tasks().await;
 }
 
-async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
+async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap, query: &str) -> Response {
     let rel_raw = percent_decode(rel.trim_start_matches('/'));
     // URL → 位置映射：
     //   /assets/admin/x         → 内嵌后台静态资源（admin.css / admin.js）
@@ -566,7 +635,7 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) ->
         })
         .await;
     match asset {
-        Ok(a) => asset_response(&a, &rel_raw, headers),
+        Ok(a) => asset_response(&a, &rel_raw, headers, query.split('&').any(|p| p.starts_with("v=") && p.len() > 2)),
         Err(_) => text_response(StatusCode::NOT_FOUND, "404"),
     }
 }
@@ -606,14 +675,18 @@ async fn serve_admin_asset(name: &str, headers: &HeaderMap) -> Response {
         })
         .await;
     match asset {
-        Ok(a) => asset_response(&a, name, headers),
+        Ok(a) => asset_response(&a, name, headers, false),
         Err(_) => text_response(StatusCode::NOT_FOUND, "404"),
     }
 }
 
-fn asset_response(asset: &ShareAsset, ext_path: &str, headers: &HeaderMap) -> Response {
-    // 直连渲染进程（无 nginx 时）也能获得一周回访免校验的宽限期。
-    let cache_ctl = "public, max-age=3600, stale-while-revalidate=604800";
+fn asset_response(asset: &ShareAsset, ext_path: &str, headers: &HeaderMap, versioned: bool) -> Response {
+    // 主题/插件资源带 A5 资源指纹（?v=<sha8>）时才可安全长缓存；未带指纹的裸 URL 仍走 1 小时回访。
+    let cache_ctl = if versioned && (ext_path.starts_with("themes/") || ext_path.starts_with("plugins/")) {
+        "public, max-age=31536000, immutable"
+    } else {
+        "public, max-age=3600, stale-while-revalidate=604800"
+    };
     if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         if inm.split(',').any(|part| {
             let p = part.trim().trim_start_matches("W/").trim_matches('"');
@@ -700,6 +773,89 @@ fn media_cache() -> &'static moka::future::Cache<String, Arc<MediaAsset>> {
     })
 }
 
+/// B1：按需派生图端点 `/media/derived/<rel>?w=&h=&mode=&anchor=&fm=&q=&s=`。
+/// 必须携带宿主签名，未命中缓存时同步生成并写入 `data/derived/`。
+async fn serve_derived_file(st: &Arc<AppState>, rel: &str, query: &str, headers: &HeaderMap) -> Response {
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut mode = "fit".to_string();
+    let mut anchor = "center".to_string();
+    let mut fm = "webp".to_string();
+    let mut q = 80u32;
+    let mut sig = String::new();
+    for kv in query.split('&') {
+        let Some((k, v)) = kv.split_once('=') else { continue };
+        let v = percent_decode(v);
+        match k {
+            "w" => w = v.trim().parse::<u32>().unwrap_or(0),
+            "h" => h = v.trim().parse::<u32>().unwrap_or(0),
+            "mode" => mode = if v.trim() == "fill" { "fill".into() } else { "fit".into() },
+            "anchor" => anchor = v.trim().to_string(),
+            "fm" => fm = v.trim().to_string(),
+            "q" => q = v.trim().parse::<u32>().unwrap_or(80),
+            "s" => sig = v.trim().to_string(),
+            _ => {}
+        }
+    }
+    if w > crate::media::DERIVED_MAX_DIM || h > crate::media::DERIVED_MAX_DIM {
+        return text_response(StatusCode::BAD_REQUEST, "400");
+    }
+    if !matches!(anchor.as_str(), "center" | "top" | "bottom" | "left" | "right") {
+        anchor = "center".to_string();
+    }
+    if !matches!(fm.as_str(), "webp" | "jpg" | "jpeg" | "png") {
+        fm = "webp".to_string();
+    }
+    q = q.clamp(1, 100);
+    let expect = crate::media::derived_sig(&st.cfg.security.secret_key, rel, w, h, &mode, &anchor, &fm, q);
+    if sig != expect {
+        return text_response(StatusCode::FORBIDDEN, "403");
+    }
+    let (ext, mime) = crate::media::derived_ext_mime(&fm);
+    let cache_path = st.data_dir.join("derived").join(format!("{sig}.{ext}"));
+    let st2 = st.clone();
+    let rel2 = rel.to_string();
+    let mode2 = mode.clone();
+    let anchor2 = anchor.clone();
+    let fm2 = fm.clone();
+    let cp = cache_path.clone();
+    let generated = tokio::task::spawn_blocking(move || {
+        crate::media::render_derived(&st2, &rel2, w, h, &mode2, &anchor2, &fm2, q, &cp)
+    })
+    .await;
+    let bytes = match generated {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            tracing::warn!("派生图生成失败 {rel}：{e:#}");
+            return text_response(StatusCode::NOT_FOUND, "404");
+        }
+        Err(_) => return text_response(StatusCode::INTERNAL_SERVER_ERROR, "500"),
+    };
+    let etag = format!("\"{}\"", sig);
+    if let Some(inm) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
+        if inm.split(',').any(|x| x.trim().trim_matches('"') == sig) {
+            let mut resp = Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, &etag)
+                .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .body(Body::empty())
+                .unwrap_or_else(|_| Response::new(Body::empty()));
+            resp.extensions_mut().insert(CacheStatus("bypass"));
+            return resp;
+        }
+    }
+    let mut resp = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+        .header(header::ETAG, &etag)
+        .body(Body::from(bytes))
+        .unwrap_or_else(|_| Response::new(Body::empty()));
+    resp.extensions_mut().insert(CacheStatus("bypass"));
+    resp
+}
+
 /// 推进媒体资源缓存的异步维护（容量淘汰 / 过期回收），由全局维护任务周期调用。
 /// 旧实现漏了这一句，媒体缓存的淘汰任务长期不跑，64MB 预算只进不出。
 pub async fn maintain_media_cache() {
@@ -708,8 +864,11 @@ pub async fn maintain_media_cache() {
 
 const MEDIA_CACHE_CTL: &str = "public, max-age=2592000, immutable";
 
-async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap) -> Response {
+async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap, query: &str) -> Response {
     let rel = percent_decode(rel.trim_start_matches('/'));
+    if let Some(drest) = rel.strip_prefix("derived/") {
+        return serve_derived_file(st, drest, query, headers).await;
+    }
     let Some(p) = crate::media::media_abs(&st.media_dir, &rel) else {
         return text_response(StatusCode::NOT_FOUND, "404");
     };

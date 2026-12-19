@@ -43,7 +43,7 @@ pub enum Route {
     Archives { page: u32 },
     Year { year: i32, page: u32 },
     Month { year: i32, month: u32, page: u32 },
-    Search { q: String, page: u32 },
+    Search { q: String, page: u32, cat: String, tag: String, year: i32 },
     NotFound,
 }
 
@@ -88,6 +88,9 @@ impl Route {
             ["search"] => Route::Search {
                 q: String::new(),
                 page: 1,
+                cat: String::new(),
+                tag: String::new(),
+                year: 0,
             },
             ["category", slug] => Route::Category {
                 slug: (*slug).to_string(),
@@ -729,7 +732,7 @@ async fn render_route_inner(
         // 0.8.1：缓存键直接写入栈上 KeyBuf（常见键不分配堆内存）；先 `peek` 查一次，
         // 命中立即返回，不再克隆 Route / RenderCtx / AppState 或构造单飞闭包。
         let mut kb = KeyBuf::new();
-        if let Route::Search { q, page } = route {
+        if let Route::Search { q, page, cat, tag, year, .. } = route {
             let qn = q.trim();
             let qv = if st.plugins.has_hook("filter.query_args") {
                 query_variant(st, route).await
@@ -739,14 +742,17 @@ async fn render_route_inner(
             st.with_site(|site| {
                 let _ = write!(
                     kb,
-                    "s:{}:{}:{}:{}:{}:{}{}",
+                    "s:{}:{}:{}:{}:{}:{}{}:{}:{}:{}",
                     site.epoch(),
                     RENDERER_VERSION,
                     site.theme_str(),
                     page,
                     qn.chars().count(),
                     qn,
-                    qv
+                    qv,
+                    cat,
+                    tag,
+                    year
                 );
             });
             if let Some(res) = st.cache.peek_search(kb.as_str()).await {
@@ -1285,7 +1291,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             )
             .await
         }
-        Route::Search { q, page: _ } => {
+        Route::Search { q, cat, tag, year, .. } => {
             let qf = query_filter_for(st, route, per_page_base).await;
             let page_no = qf.page;
             let per_page = qf.per_page;
@@ -1294,17 +1300,34 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             let mut posts: Vec<Value> = Vec::new();
             let mut total = 0i64;
             let mut too_short = false;
+            let year_offset = {
+                use chrono::Offset;
+                chrono::Utc::now().with_timezone(&site.tz()).offset().fix().local_minus_utc() as i64
+            };
+            let filter = repo::SearchFilter { category: cat.clone(), tag: tag.clone(), year: *year, year_offset };
+            let mut facets = repo::SearchFacets::default();
             if !q_trim.is_empty() {
                 if q_trim.chars().count() < min_len {
                     too_short = true;
                 } else {
                     let offset = (page_no as i64 - 1) * per_page;
-                    let (hits, cnt) = repo::search_args(&st.db, &q_trim, &qf.args, per_page, offset).await?;
+                    let (hits, cnt) = repo::search_full(&st.db, &q_trim, &qf.args, &filter, per_page, offset).await?;
                     total = cnt;
+                    facets = repo::search_facets(&st.db, &q_trim, &qf.args, year_offset).await.unwrap_or_default();
                     let hit_ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
                     let hit_cats = repo::first_category_slugs(&st.db, &hit_ids).await.unwrap_or_default();
                     for h in &hits {
-                        posts.push(search_card(h, &site, hit_cats.get(&h.id).map(String::as_str).unwrap_or("")));
+                        let mut cardv = search_card(h, &site, hit_cats.get(&h.id).map(String::as_str).unwrap_or(""));
+                        if let Some(obj) = cardv.as_object_mut() {
+                            if let Some(u) = obj.get("url").and_then(|x| x.as_str()).map(|x| x.to_string()) {
+                                let with_anchor = if !h.anchor.is_empty() { format!("{u}#{}", h.anchor) } else { u };
+                                obj.insert("url".into(), json!(with_anchor));
+                                obj.insert("permalink".into(), json!(with_anchor));
+                                obj.insert("anchor".into(), json!(h.anchor));
+                                obj.insert("section".into(), json!(h.section));
+                            }
+                        }
+                        posts.push(cardv);
                     }
                 }
             }
@@ -1325,6 +1348,8 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                     "too_short": too_short,
                     "min_len": min_len,
                     "search_qs": qs,
+                    "facets": facets,
+                    "active_filters": {"category": cat, "tag": tag, "year": year},
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
@@ -1383,7 +1408,7 @@ async fn query_filter_for(st: &Arc<AppState>, route: &Route, per_page: i64) -> Q
         Route::Archives { page } => ("archive", (*page).max(1), 0, 0, 0, 0, String::new()),
         Route::Year { year, page } => ("archive", (*page).max(1), 0, 0, *year, 0, String::new()),
         Route::Month { year, month, page } => ("archive", (*page).max(1), 0, 0, *year, *month as i32, String::new()),
-        Route::Search { q, page } => ("search", (*page).max(1), 0, 0, 0, 0, q.trim().to_string()),
+        Route::Search { q, page, .. } => ("search", (*page).max(1), 0, 0, 0, 0, q.trim().to_string()),
         _ => return base,
     };
     let input = json!({
@@ -1568,6 +1593,8 @@ fn search_card(h: &SearchHit, site: &crate::SiteOptions, category_slug: &str) ->
         .replace("&lt;mark&gt;", "<mark>")
         .replace("&lt;/mark&gt;", "</mark>");
     let c = Content {
+        lang: String::new(),
+        translation_key: String::new(),
         id: h.id,
         title: h.title.clone(),
         title_raw: h.title.clone(),
@@ -1887,6 +1914,45 @@ async fn render_content(
     let is_post = bundle.is_post;
     let comment_open = bundle.comment_open;
     let allow_comment = bundle.allow_comment;
+    // B3：翻译组（同 translation_key 的其他语言版本）
+    let mut translations: Vec<Value> = Vec::new();
+    if !c.translation_key.trim().is_empty() {
+        for t in repo::translations_for(&st.db, c.translation_key.trim(), c.id).await.unwrap_or_default() {
+            let trels = repo::rels_for_content(&st.db, t.id).await.unwrap_or_default();
+            let turl = permalink(&t, site, first_category_slug(&trels));
+            translations.push(json!({"id": t.id, "lang": t.lang, "title": t.title, "url": turl}));
+        }
+    }
+    // B5：本篇附件列表
+    let attachments: Vec<Value> = repo::media_by_owner(&st.db, c.id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id, "url": format!("/media/{}", m.path), "path": m.path,
+                "title": m.title, "alt": m.alt, "caption": m.caption,
+                "mime": m.mime, "width": m.width, "height": m.height, "bytes": m.bytes,
+            })
+        })
+        .collect();
+    // B4：相关内容（写路径打分 → 直接读表）
+    let mut related: Vec<Value> = Vec::new();
+    for (rid, _score) in repo::related_for(&st.db, c.id, site.int("related_limit", 6).clamp(1, 20)).await.unwrap_or_default() {
+        if let Ok(Some(rc_)) = repo::content_by_id(&st.db, rid).await {
+            if rc_.status != "publish" {
+                continue;
+            }
+            let rrels = repo::rels_for_content(&st.db, rc_.id).await.unwrap_or_default();
+            let rfields: Vec<(String, String)> = repo::fields_for_content(&st.db, rc_.id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| (f.name, f.value))
+                .collect();
+            related.push(crate::site_ext::theme_card(st, &rc_, &rrels, &rfields).await);
+        }
+    }
     // 模板上下文直接用 serde_json::Map 组装（不用 json! 包大对象）：
     // json! 对每个表达式执行 to_value(&expr)，会把已构造好的 String / Value 再整棵深拷贝一次。
     let t_render = std::time::Instant::now();
@@ -1928,6 +1994,11 @@ async fn render_content(
     pm.insert("fields".into(), fields_val.clone());
     pm.insert("toc".into(), Value::Array(toc));
     pm.insert("sticky".into(), json!(c.sticky != 0));
+    pm.insert("lang".into(), json!(if c.lang.trim().is_empty() { site.get_or("locale", "zh-CN") } else { c.lang.clone() }));
+    pm.insert("translation_key".into(), json!(c.translation_key));
+    pm.insert("translations".into(), Value::Array(translations.clone()));
+    pm.insert("attachments".into(), Value::Array(attachments.clone()));
+    pm.insert("related".into(), Value::Array(related.clone()));
     let post_json = Value::Object(pm);
     let mut em = serde_json::Map::with_capacity(17);
     // post 与 page_content 两个模板变量保存同一份内容：整棵 Value 树只在此处深拷贝一次，其余全部移动
@@ -1943,16 +2014,47 @@ async fn render_content(
     em.insert("posts".into(), Value::Array(Vec::new()));
     em.insert("pagination".into(), json!({"page":1,"total_pages":1,"total":0,"items":[]}));
     em.insert("query".into(), Value::String(String::new()));
-    let ctx = base_ctx(bundle.page_val.clone(), Value::Object(em));
-    let template = if c.r#type == "page" {
-        if c.template.trim().is_empty() { "page.html".to_string() } else { c.template.trim().to_string() }
-    } else if c.r#type == "post" {
-        if c.template.trim().is_empty() { "post.html".to_string() } else { c.template.trim().to_string() }
-    } else if !c.template.trim().is_empty() {
+    em.insert("translations".into(), Value::Array(translations.clone()));
+    em.insert("attachments".into(), Value::Array(attachments));
+    em.insert("related".into(), Value::Array(related));
+    // B3：hreflang 备选页（自身 + 同组译文）
+    let mut alternates: Vec<Value> = Vec::new();
+    let self_lang = if c.lang.trim().is_empty() { site.get_or("locale", "zh-CN") } else { c.lang.clone() };
+    alternates.push(json!({"lang": self_lang, "url": bundle.url}));
+    for t in &translations {
+        alternates.push(t.clone());
+    }
+    em.insert("alternates".into(), Value::Array(alternates.clone()));
+    let mut page_val = bundle.page_val.clone();
+    if let Some(po) = page_val.as_object_mut() {
+        po.insert("alternates".into(), Value::Array(alternates));
+        po.insert("lang".into(), json!(self_lang));
+    }
+    let ctx = base_ctx(page_val, Value::Object(em));
+    // B9 模板查找链：自定义 template > post-<type>.html > post-<分类>.html > single_<type>.html > post.html
+    let template = if !c.template.trim().is_empty() {
         c.template.trim().to_string()
+    } else if c.r#type == "page" {
+        "page.html".to_string()
     } else {
-        let by_type = format!("single_{}.html", c.r#type);
-        if rt.has_template(&by_type) { by_type } else { "post.html".to_string() }
+        let by_cat = bundle
+            .categories_val
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("slug"))
+            .and_then(|v| v.as_str())
+            .map(|slug| format!("post-{slug}.html"))
+            .unwrap_or_default();
+        let chain: Vec<String> = vec![
+            format!("post-{}.html", c.r#type),
+            by_cat,
+            format!("single_{}.html", c.r#type),
+            "post.html".to_string(),
+        ];
+        chain
+            .into_iter()
+            .find(|t| !t.is_empty() && rt.has_template(t))
+            .unwrap_or_else(|| "post.html".to_string())
     };
     let html = rt.render(&template, &ctx)?;
     let d_render = t_render.elapsed();
@@ -2010,7 +2112,7 @@ fn toc_cached(st: &AppState, c: &Content) -> Vec<Value> {
             return (**v).clone();
         }
     }
-    let items = extract_toc(&c.html);
+    let items = toc_tree_values(extract_toc(&c.html));
     {
         let mut g = st.toc_cache.write().unwrap_or_else(|e| e.into_inner());
         if g.len() >= 1024 {
@@ -2021,6 +2123,39 @@ fn toc_cached(st: &AppState, c: &Content) -> Vec<Value> {
     items
 }
 
+
+/// C5：把扁平 TOC（level 2/3）整理成树：h3 挂到最近的 h2 的 `children` 下。
+fn toc_tree_values(flat: Vec<Value>) -> Vec<Value> {
+    let mut roots: Vec<Value> = Vec::new();
+    for item in flat {
+        let lvl = item.get("level").and_then(|v| v.as_u64()).unwrap_or(2);
+        if lvl == 3 {
+            // 找最后一个 h2 作为父节点
+            if let Some(last_h2) = roots.iter_mut().rev().find(|v| v.get("level").and_then(|x| x.as_u64()) == Some(2)) {
+                if let Some(obj) = last_h2.as_object_mut() {
+                    match obj.get_mut("children").and_then(|c| c.as_array_mut()) {
+                        Some(arr) => arr.push(item),
+                        None => {
+                            obj.insert("children".into(), Value::Array(vec![item]));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let mut item = item;
+        if let Some(obj) = item.as_object_mut() {
+            if !obj.contains_key("children") {
+                obj.insert("children".into(), Value::Array(Vec::new()));
+            }
+        }
+        roots.push(item);
+    }
+    if roots.is_empty() {
+        return roots;
+    }
+    roots
+}
 
 /// 从入库 HTML 重建 TOC（h2/h3 的 id 与文本）。
 fn extract_toc(html: &str) -> Vec<Value> {
@@ -2489,7 +2624,7 @@ mod tests {
         assert_eq!(r.canonical_path(), "/category/tech/page/2/");
         assert!(Route::Home { page: 1 }.is_static_eligible());
         assert!(!Route::Home { page: 2 }.is_static_eligible());
-        assert!(!Route::Search { q: "a".into(), page: 1 }.is_static_eligible());
+        assert!(!Route::Search { q: "a".into(), page: 1, cat: String::new(), tag: String::new(), year: 0 }.is_static_eligible());
         assert!(Route::Month { year: 2026, month: 5, page: 1 }.is_static_eligible());
         assert_eq!(Route::Home { page: 2 }.canonical_path(), "/page/2/");
         assert_eq!(Route::Month { year: 2026, month: 3, page: 1 }.canonical_path(), "/archives/2026/03/");
@@ -2504,6 +2639,8 @@ mod tests {
         assert_eq!(toc[0]["text"], "B c");
         let site = crate::SiteOptions::default();
         let hit = SearchHit {
+            anchor: String::new(),
+            section: String::new(),
             id: 1,
             title: "t".into(),
             slug: "s".into(),

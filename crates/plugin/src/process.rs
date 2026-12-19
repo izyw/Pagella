@@ -55,7 +55,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -252,6 +252,49 @@ async fn build_request(
 }
 
 /// 启动子进程并配置公共参数（管道、工作目录、环境变量、Windows 隐藏窗口）。
+fn env_allow_cell() -> &'static RwLock<Vec<String>> {
+    static C: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+fn http_allow_cell() -> &'static RwLock<Vec<String>> {
+    static C: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    C.get_or_init(|| RwLock::new(Vec::new()))
+}
+
+/// B7：设置插件进程环境白名单与插件外呼域名白名单（由宿主从 `[plugin]` 配置注入）。
+pub fn set_plugin_policy(env_allow: Vec<String>, http_allow: Vec<String>) {
+    if let Ok(mut g) = env_allow_cell().write() {
+        *g = env_allow.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+    }
+    if let Ok(mut g) = http_allow_cell().write() {
+        *g = http_allow.into_iter().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect();
+    }
+}
+
+/// 插件外呼域名是否允许（空清单 = 不限制，保持旧行为；非空 = 精确或子域匹配）。
+fn http_host_allowed(url: &str) -> bool {
+    let allow = match http_allow_cell().read() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    if allow.is_empty() {
+        return true;
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
+    allow.iter().any(|a| host == *a || host.ends_with(&format!(".{a}")))
+}
+
+/// B7：插件进程环境隔离 —— 先清空宿主环境，只保留最小运行必需变量 + `plugin.env_allow` + PAGELLA_PLUGIN_*。
 fn base_command(spec: &ProcSpec, dir: &Path, plugin_id: &str, stream: bool) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -260,7 +303,33 @@ fn base_command(spec: &ProcSpec, dir: &Path, plugin_id: &str, stream: bool) -> t
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .env("PAGELLA_PLUGIN_ID", plugin_id)
+        .env_clear();
+    for key in ["PATH", "HOME", "TMPDIR", "LANG", "TZ", "LC_ALL", "USER"] {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    // Python 插件在 Windows 默认按本地代码页写 stdout，会导致 JSON 中文乱码：强制 UTF-8 模式
+    cmd.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8");
+    #[cfg(windows)]
+    for key in ["SYSTEMROOT", "SystemRoot", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "COMPUTERNAME"] {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    let extra: Vec<String> = match env_allow_cell().read() {
+        Ok(g) => g.clone(),
+        Err(e) => e.into_inner().clone(),
+    };
+    for key in extra {
+        if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        if let Ok(v) = std::env::var(&key) {
+            cmd.env(&key, v);
+        }
+    }
+    cmd.env("PAGELLA_PLUGIN_ID", plugin_id)
         .env("PAGELLA_PLUGIN_DIR", dir.to_string_lossy().to_string());
     if stream {
         cmd.env("PAGELLA_PLUGIN_STREAM", "1");
@@ -551,12 +620,20 @@ async fn run_callback(host: &dyn HostApi, call: &Value) -> Value {
         }
         "http_get" => {
             let url = s("url").unwrap_or_default();
-            host.http_get(&url).await.map(Value::String)
+            if !http_host_allowed(&url) {
+                Err(format!("http_get 目标域名不在 plugin.http_allow 白名单内：{url}"))
+            } else {
+                host.http_get(&url).await.map(Value::String)
+            }
         }
         "http_post" => {
             let url = s("url").unwrap_or_default();
             let body = s("body").unwrap_or_default();
-            host.http_post(&url, &body).await.map(Value::String)
+            if !http_host_allowed(&url) {
+                Err(format!("http_post 目标域名不在 plugin.http_allow 白名单内：{url}"))
+            } else {
+                host.http_post(&url, &body).await.map(Value::String)
+            }
         }
         "mail_send" => {
             let to = s("to").unwrap_or_default();

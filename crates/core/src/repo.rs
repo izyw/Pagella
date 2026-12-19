@@ -272,6 +272,10 @@ pub struct ContentInput {
     pub cover_media_id: Option<i64>,
     /// 单篇自定义链接（空串表示按站点模板自动生成）。
     pub url_path: String,
+    /// 内容语言（空串 = 站点默认；schema 7）。
+    pub lang: String,
+    /// 翻译关联键（schema 7）。
+    pub translation_key: String,
 }
 
 pub struct ContentUpdate {
@@ -292,13 +296,17 @@ pub struct ContentUpdate {
     /// 发布时间（编辑定时内容时可改；更新写回 created_at）。
     pub created_at: i64,
     pub modified_at: i64,
+    /// 内容语言（空串 = 站点默认；schema 7）。
+    pub lang: String,
+    /// 翻译关联键（schema 7）。
+    pub translation_key: String,
 }
 
 pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
     let _g = db.write().await;
     let res = sqlx::query(
-        "INSERT INTO contents(title, title_raw, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt, comments_num, views, allow_comment, password, template, sort_order, cover_media_id, url_path) \
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?)",
+        "INSERT INTO contents(title, title_raw, slug, type, status, author_id, created_at, modified_at, text, html, html_hash, excerpt, comments_num, views, allow_comment, password, template, sort_order, cover_media_id, url_path, lang, translation_key) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?,?,?)",
     )
     .bind(&c.title)
     .bind(&c.title_raw)
@@ -318,6 +326,8 @@ pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
     .bind(c.sort_order)
     .bind(c.cover_media_id)
     .bind(&c.url_path)
+    .bind(&c.lang)
+    .bind(&c.translation_key)
     .execute(&db.pool)
     .await?;
     Ok(res.last_insert_rowid())
@@ -326,7 +336,7 @@ pub async fn content_create(db: &Db, c: &ContentInput) -> Result<i64> {
 pub async fn content_update(db: &Db, id: i64, c: &ContentUpdate) -> Result<()> {
     let _g = db.write().await;
     sqlx::query(
-        "UPDATE contents SET title=?, title_raw=?, slug=?, status=?, text=?, html=?, html_hash=?, excerpt=?, allow_comment=?, password=?, template=?, sort_order=?, cover_media_id=?, url_path=?, created_at=?, modified_at=? WHERE id=?",
+        "UPDATE contents SET title=?, title_raw=?, slug=?, status=?, text=?, html=?, html_hash=?, excerpt=?, allow_comment=?, password=?, template=?, sort_order=?, cover_media_id=?, url_path=?, lang=?, translation_key=?, created_at=?, modified_at=? WHERE id=?",
     )
     .bind(&c.title)
     .bind(&c.title_raw)
@@ -342,6 +352,8 @@ pub async fn content_update(db: &Db, id: i64, c: &ContentUpdate) -> Result<()> {
     .bind(c.sort_order)
     .bind(c.cover_media_id)
     .bind(&c.url_path)
+    .bind(&c.lang)
+    .bind(&c.translation_key)
     .bind(c.created_at)
     .bind(c.modified_at)
     .bind(id)
@@ -1595,6 +1607,7 @@ pub async fn search(db: &Db, q: &str, limit: i64, offset: i64) -> Result<(Vec<Se
 }
 
 /// 带过滤/排序的搜索（`filter.query_args` 作用于 `kind = "search"`）。
+/// 0.9 起委托给 `search_full`（带字段权重与分节定位，无分面过滤）。
 pub async fn search_args(
     db: &Db,
     q: &str,
@@ -1602,108 +1615,7 @@ pub async fn search_args(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<SearchHit>, i64)> {
-    let q = q.trim();
-    if q.is_empty() {
-        return Ok((vec![], 0));
-    }
-    let char_len = q.chars().count();
-    if char_len >= 3 {
-        let match_expr = format!("\"{}\"", q.replace('"', "\"\""));
-        // 总数与取行合并为一条语句：CTE 里用 COUNT(*) OVER () 在 LIMIT/OFFSET 之前算出全部命中数；
-        // 外层再按 rowid 回表调用 snippet()（FTS5 的 snippet 不能与窗口函数出现在同一层查询，
-        // 拆成「内层窗口计数 + 外层取片段」才能一条 SQL 同时拿到分页行与总数）。
-        let idc = args.id_clause("c.id");
-        let order = match args.sort.as_str() {
-            "oldest" => "m.created_at ASC, m.id ASC",
-            "views" => "m.views DESC, m.created_at DESC, m.id DESC",
-            _ => "m.created_at DESC, m.id DESC",
-        };
-        let sql = format!(
-            "WITH m AS ( \
-               SELECT c.id AS id, c.title AS title, c.slug AS slug, c.created_at AS created_at, c.views AS views, c.excerpt AS excerpt, c.comments_num AS comments_num, \
-                      post_fts.rowid AS rid, rank, COUNT(*) OVER () AS total \
-               FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
-               WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{idc} \
-             ) \
-             SELECT m.id AS id, m.title AS title, m.slug AS slug, m.created_at AS created_at, m.excerpt AS excerpt, m.comments_num AS comments_num, \
-                    m.total AS total, snippet(post_fts, 1, '<mark>', '</mark>', '…', 16) AS snip \
-             FROM m JOIN post_fts ON post_fts.rowid = m.rid \
-             ORDER BY {order} LIMIT ? OFFSET ?"
-        );
-        let rows = sqlx::query(&sql)
-        .bind(&match_expr)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&db.pool)
-        .await?;
-        // 取到行时 total 随行带回；只有取到空页且 offset > 0（越过末页）时没有行可带回总数，才补跑一次 COUNT。
-        let mut total: Option<i64> = None;
-        let mut hits = Vec::with_capacity(rows.len());
-        for r in rows {
-            if total.is_none() {
-                total = Some(r.try_get::<i64, _>("total").unwrap_or(0));
-            }
-            hits.push(SearchHit {
-                id: r.try_get("id")?,
-                title: r.try_get("title")?,
-                slug: r.try_get("slug")?,
-                created_at: r.try_get("created_at")?,
-                excerpt: r.try_get("excerpt")?,
-                comments_num: r.try_get("comments_num")?,
-                snippet: r.try_get("snip").unwrap_or_default(),
-            });
-        }
-        let total = match total {
-            Some(t) => t,
-            None if offset > 0 => sqlx::query_scalar::<_, i64>(&format!(
-                "SELECT COUNT(*) FROM post_fts JOIN contents c ON c.id = post_fts.rowid WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{}",
-                args.id_clause("c.id")
-            ))
-            .bind(&match_expr)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap_or(0),
-            None => 0,
-        };
-        Ok((hits, total))
-    } else {
-        let pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
-        let idc = args.id_clause("id");
-        let total: i64 = sqlx::query(&format!(
-            "SELECT COUNT(*) AS c FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\'){idc}"
-        ))
-        .bind(&pat)
-        .bind(&pat)
-        .fetch_one(&db.pool)
-        .await?
-        .try_get("c")?;
-        let rows = sqlx::query_as::<_, Content>(&format!(
-            "SELECT * FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\'){idc} ORDER BY {} LIMIT ? OFFSET ?",
-            args.order_by("")
-        ))
-        .bind(&pat)
-        .bind(&pat)
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&db.pool)
-        .await?;
-        let hits = rows
-            .into_iter()
-            .map(|c| {
-                let snippet = format!("<mark>{}</mark>", q);
-                SearchHit {
-                    id: c.id,
-                    title: c.title,
-                    slug: c.slug,
-                    created_at: c.created_at,
-                    excerpt: c.excerpt,
-                    comments_num: c.comments_num,
-                    snippet,
-                }
-            })
-            .collect();
-        Ok((hits, total))
-    }
+    search_full(db, q, args, &SearchFilter::default(), limit, offset).await
 }
 
 // ================= 统计 =================
@@ -2573,6 +2485,8 @@ mod tests {
     async fn content_title_raw_roundtrip_and_derived_update() {
         let (dir, db) = seed_db("derived").await;
         let input = ContentInput {
+            lang: String::new(),
+            translation_key: String::new(),
             title: "过滤后标题".into(),
             title_raw: "原始标题".into(),
             slug: "p1".into(),
@@ -2618,6 +2532,8 @@ mod tests {
 
         // 普通保存写入 title_raw
         let upd = ContentUpdate {
+            lang: String::new(),
+            translation_key: String::new(),
             title: "新标题".into(),
             title_raw: "新原始标题".into(),
             slug: "p1".into(),
@@ -2902,6 +2818,8 @@ mod tests {
         assert!(normalize_fields(&[("n".into(), "x".repeat(FIELD_VALUE_MAX_CHARS + 1))]).is_err());
 
         let input = ContentInput {
+            lang: String::new(),
+            translation_key: String::new(),
             title: "标题".into(),
             title_raw: "标题".into(),
             slug: "p1".into(),
@@ -3006,4 +2924,625 @@ mod tests {
         assert_eq!(kv_incr(&db, "q", "concurrent", 5).await.expect("其它插件"), 5);
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+// ================= schema 7：Hugo 借鉴能力（引用 / 别名 / 依赖 / 翻译 / 相关 / 分节搜索 / 附件） =================
+
+/// 内容翻译关联：同 `translation_key` 的其他已发布内容。
+pub async fn translations_for(db: &Db, key: &str, exclude_id: i64) -> Result<Vec<Content>> {
+    if key.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as::<_, Content>(
+        "SELECT * FROM contents WHERE translation_key = ? AND status = 'publish' AND id <> ? ORDER BY lang ASC, id ASC",
+    )
+    .bind(key)
+    .bind(exclude_id)
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+/// 内部引用依赖：整体替换某篇内容的 `content_links`。
+pub async fn links_replace(db: &Db, src_id: i64, links: &[(i64, String)]) -> Result<()> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("DELETE FROM content_links WHERE src_id = ?").bind(src_id).execute(&mut *tx).await?;
+    let mut seen: std::collections::HashSet<(i64, String)> = std::collections::HashSet::new();
+    for (dst, raw) in links {
+        if !seen.insert((*dst, raw.clone())) {
+            continue;
+        }
+        sqlx::query("INSERT OR IGNORE INTO content_links(src_id, dst_id, raw) VALUES(?,?,?)")
+            .bind(src_id)
+            .bind(dst)
+            .bind(raw)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 引用了某目标内容（或已不存在目标）的源内容 id 列表（用于链接变更后的重渲染）。
+pub async fn links_sources_for(db: &Db, dst_id: i64) -> Result<Vec<i64>> {
+    let rows = sqlx::query("SELECT DISTINCT src_id FROM content_links WHERE dst_id = ?")
+        .bind(dst_id)
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows.iter().filter_map(|r| r.try_get::<i64, _>("src_id").ok()).collect())
+}
+
+/// 内容级别名/旧链接：整体替换（保存表单时提交完整列表）。
+pub async fn redirects_replace(db: &Db, content_id: i64, paths: &[String]) -> Result<()> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("DELETE FROM content_redirects WHERE content_id = ?")
+        .bind(content_id)
+        .execute(&mut *tx)
+        .await?;
+    for p in paths {
+        let p = p.trim();
+        if p.is_empty() {
+            continue;
+        }
+        // 已被其他内容占用为别名的路径跳过（同一路径只保留最先登记者）
+        sqlx::query(
+            "INSERT INTO content_redirects(old_path, content_id, created_at) VALUES(?,?,?) ON CONFLICT(old_path) DO UPDATE SET content_id = excluded.content_id",
+        )
+        .bind(p)
+        .bind(content_id)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 登记一条别名（旧链接自动登记 / 后台手填）。若路径被另一条内容占用则覆盖为目标（最新内容优先）。
+pub async fn redirect_add(db: &Db, old_path: &str, content_id: i64) -> Result<()> {
+    let old_path = old_path.trim();
+    if old_path.is_empty() {
+        return Ok(());
+    }
+    let _g = db.write().await;
+    sqlx::query(
+        "INSERT INTO content_redirects(old_path, content_id, created_at) VALUES(?,?,?) ON CONFLICT(old_path) DO UPDATE SET content_id = excluded.content_id, created_at = excluded.created_at",
+    )
+    .bind(old_path)
+    .bind(content_id)
+    .bind(now())
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn redirects_for_content(db: &Db, content_id: i64) -> Result<Vec<String>> {
+    let rows = sqlx::query("SELECT old_path FROM content_redirects WHERE content_id = ? ORDER BY old_path ASC")
+        .bind(content_id)
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows.iter().filter_map(|r| r.try_get::<String, _>("old_path").ok()).collect())
+}
+
+pub async fn redirect_lookup(db: &Db, path: &str) -> Result<Option<i64>> {
+    let row = sqlx::query("SELECT content_id FROM content_redirects WHERE old_path = ?")
+        .bind(path)
+        .fetch_optional(&db.pool)
+        .await?;
+    Ok(row.and_then(|r| r.try_get::<i64, _>("content_id").ok()))
+}
+
+pub async fn redirects_all(db: &Db) -> Result<Vec<(String, i64)>> {
+    let rows = sqlx::query("SELECT old_path, content_id FROM content_redirects ORDER BY old_path ASC")
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            Some((r.try_get::<String, _>("old_path").ok()?, r.try_get::<i64, _>("content_id").ok()?))
+        })
+        .collect())
+}
+
+// ---------- 页面依赖（增量重建） ----------
+
+/// 全量重建结束后整体替换依赖表：`(page_path, dep_kind, dep_key, dep_hash)`。
+pub async fn page_deps_replace_all(db: &Db, rows: &[(String, String, String, String)]) -> Result<()> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("DELETE FROM page_deps").execute(&mut *tx).await?;
+    let mut seen: std::collections::HashSet<(String, String, String)> = std::collections::HashSet::new();
+    for (path, kind, key, hash) in rows {
+        if !seen.insert((path.clone(), kind.clone(), key.clone())) {
+            continue;
+        }
+        sqlx::query("INSERT INTO page_deps(page_path, dep_kind, dep_key, dep_hash) VALUES(?,?,?,?)")
+            .bind(path)
+            .bind(kind)
+            .bind(key)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 依赖了 `(kind, key)` 的静态页路径列表。
+pub async fn page_deps_pages_for(db: &Db, kind: &str, key: &str) -> Result<Vec<String>> {
+    let rows = sqlx::query("SELECT DISTINCT page_path FROM page_deps WHERE dep_kind = ? AND dep_key = ?")
+        .bind(kind)
+        .bind(key)
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows.iter().filter_map(|r| r.try_get::<String, _>("page_path").ok()).collect())
+}
+
+pub async fn page_deps_entries(db: &Db, kind: &str, key: &str) -> Result<Vec<(String, String)>> {
+    let rows = sqlx::query("SELECT page_path, dep_hash FROM page_deps WHERE dep_kind = ? AND dep_key = ?")
+        .bind(kind)
+        .bind(key)
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Some((r.try_get::<String, _>("page_path").ok()?, r.try_get::<String, _>("dep_hash").ok()?)))
+        .collect())
+}
+
+pub async fn page_deps_replace_pages(db: &Db, pages: &[String], rows: &[(String, String, String, String)]) -> Result<()> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    for pg in pages {
+        sqlx::query("DELETE FROM page_deps WHERE page_path = ?").bind(pg).execute(&mut *tx).await?;
+    }
+    for (pg, kind, key, hash) in rows {
+        sqlx::query("INSERT OR REPLACE INTO page_deps(page_path, dep_kind, dep_key, dep_hash) VALUES(?,?,?,?)")
+            .bind(pg)
+            .bind(kind)
+            .bind(key)
+            .bind(hash)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn page_deps_count(db: &Db) -> Result<i64> {
+    let r = sqlx::query("SELECT COUNT(*) AS c FROM page_deps").fetch_one(&db.pool).await?;
+    Ok(r.try_get::<i64, _>("c").unwrap_or(0))
+}
+
+// ---------- 相关内容 ----------
+
+pub async fn related_replace(db: &Db, src_id: i64, pairs: &[(i64, f64)]) -> Result<()> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("DELETE FROM content_related WHERE src_id = ?").bind(src_id).execute(&mut *tx).await?;
+    for (dst, score) in pairs {
+        if *dst == src_id {
+            continue;
+        }
+        sqlx::query("INSERT OR REPLACE INTO content_related(src_id, dst_id, score) VALUES(?,?,?)")
+            .bind(src_id)
+            .bind(dst)
+            .bind(score)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// 读取相关内容（仅返回仍为已发布状态的目标）。
+pub async fn related_for(db: &Db, src_id: i64, limit: i64) -> Result<Vec<(i64, f64)>> {
+    let rows = sqlx::query(
+        "SELECT r.dst_id AS dst_id, r.score AS score FROM content_related r JOIN contents c ON c.id = r.dst_id \
+         WHERE r.src_id = ? AND c.status = 'publish' ORDER BY r.score DESC, r.dst_id DESC LIMIT ?",
+    )
+    .bind(src_id)
+    .bind(limit.clamp(1, 50))
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Some((r.try_get::<i64, _>("dst_id").ok()?, r.try_get::<f64, _>("score").ok()?)))
+        .collect())
+}
+
+pub async fn related_delete_dst(db: &Db, dst_id: i64) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("DELETE FROM content_related WHERE dst_id = ?").bind(dst_id).execute(&db.pool).await?;
+    Ok(())
+}
+
+// ---------- 正文分节 ----------
+
+/// 整体替换某篇内容的分节（`(anchor, level, heading, body)`）。
+pub async fn sections_replace(db: &Db, cid: i64, secs: &[(String, i64, String, String)]) -> Result<()> {
+    let _g = db.write().await;
+    let mut tx = db.pool.begin().await?;
+    sqlx::query("DELETE FROM content_sections WHERE cid = ?").bind(cid).execute(&mut *tx).await?;
+    for (anchor, level, heading, body) in secs {
+        sqlx::query("INSERT INTO content_sections(cid, anchor, level, heading, body) VALUES(?,?,?,?,?)")
+            .bind(cid)
+            .bind(anchor)
+            .bind(level)
+            .bind(heading)
+            .bind(body)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn sections_count(db: &Db) -> Result<i64> {
+    let r = sqlx::query("SELECT COUNT(*) AS c FROM content_sections").fetch_one(&db.pool).await?;
+    Ok(r.try_get::<i64, _>("c").unwrap_or(0))
+}
+
+/// 已发布内容 id 列表（用于低成本补齐分节）。
+pub async fn published_ids(db: &Db) -> Result<Vec<(i64, String)>> {
+    let rows = sqlx::query("SELECT id, html FROM contents WHERE status = 'publish' ORDER BY id ASC")
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| Some((r.try_get::<i64, _>("id").ok()?, r.try_get::<String, _>("html").ok()?)))
+        .collect())
+}
+
+// ---------- 媒体归属（附件） ----------
+
+pub async fn media_set_owner(db: &Db, media_id: i64, content_id: i64) -> Result<()> {
+    let _g = db.write().await;
+    sqlx::query("UPDATE media SET owner_content_id = ? WHERE id = ?")
+        .bind(content_id.max(0))
+        .bind(media_id)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn media_by_owner(db: &Db, content_id: i64) -> Result<Vec<Media>> {
+    if content_id <= 0 {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as::<_, Media>(
+        "SELECT * FROM media WHERE owner_content_id = ? ORDER BY id ASC",
+    )
+    .bind(content_id)
+    .fetch_all(&db.pool)
+    .await?)
+}
+
+// ---------- 搜索增强：字段权重 / 分面 / 分节定位 ----------
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct SearchFilter {
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub tag: String,
+    #[serde(default)]
+    pub year: i32,
+    /// 站点时区偏移秒数（东八区 +28800），用于按本地年份过滤与分面。
+    #[serde(default)]
+    pub year_offset: i64,
+}
+
+impl SearchFilter {
+    fn clauses(&self, alias: &str) -> (String, Vec<String>) {
+        let mut sql = String::new();
+        let mut binds: Vec<String> = Vec::new();
+        if !self.category.trim().is_empty() {
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM relationships r JOIN metas mm ON mm.id = r.mid WHERE r.cid = {alias}.id AND mm.type = 'category' AND mm.slug = ?)"
+            ));
+            binds.push(self.category.trim().to_string());
+        }
+        if !self.tag.trim().is_empty() {
+            sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM relationships r JOIN metas mm ON mm.id = r.mid WHERE r.cid = {alias}.id AND mm.type = 'tag' AND mm.slug = ?)"
+            ));
+            binds.push(self.tag.trim().to_string());
+        }
+        if self.year > 0 {
+            sql.push_str(&format!(
+                " AND CAST(strftime('%Y', {alias}.created_at + CAST(? AS INTEGER), 'unixepoch') AS INTEGER) = CAST(? AS INTEGER)"
+            ));
+            binds.push(self.year_offset.to_string());
+            binds.push(self.year.to_string());
+        }
+        (sql, binds)
+    }
+}
+
+macro_rules! bind_strings {
+    ($q:expr, $args:expr) => {{
+        let mut q = $q;
+        for a in $args {
+            q = q.bind(a);
+        }
+        q
+    }};
+}
+
+fn bind_filter_args<'q>(
+    q: sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+    args: Vec<String>,
+) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>> {
+    bind_strings!(q, args)
+}
+
+fn bind_filter_args_scalar<'q>(
+    q: sqlx::query::QueryScalar<'q, sqlx::Sqlite, i64, sqlx::sqlite::SqliteArguments<'q>>,
+    args: Vec<String>,
+) -> sqlx::query::QueryScalar<'q, sqlx::Sqlite, i64, sqlx::sqlite::SqliteArguments<'q>> {
+    bind_strings!(q, args)
+}
+
+/// 搜索（0.9）：FTS5 字段权重（标题 5 / 摘要 2 / 正文 1）+ 过滤（分类/标签/年份）+ 分节定位。
+pub async fn search_full(
+    db: &Db,
+    q: &str,
+    args: &QueryArgs,
+    filter: &SearchFilter,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<SearchHit>, i64)> {
+    let q = q.trim();
+    if q.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let char_len = q.chars().count();
+    if char_len >= 3 {
+        let match_expr = format!("\"{}\"", q.replace('"', "\"\""));
+        let idc = args.id_clause("c.id");
+        let (f_sql, f_args) = filter.clauses("c");
+        let order = match args.sort.as_str() {
+            "oldest" => "c.created_at ASC, c.id ASC",
+            "views" => "c.views DESC, c.created_at DESC, c.id DESC",
+            "newest" => "c.created_at DESC, c.id DESC",
+            // 默认：相关度（bm25 越小越相关）优先，再按时间倒序
+            _ => "bm25(post_fts, 5.0, 2.0, 1.0) ASC, c.created_at DESC, c.id DESC",
+        };
+        // FTS5 辅助函数（bm25/snippet）只能在直接查询 FTS 表的那一层使用：
+        // 取行与总数拆两条语句，避免 CTE 包装后 bm25 报「unable to use function bm25」。
+        let sql = format!(
+            "SELECT c.id AS id, c.title AS title, c.slug AS slug, c.created_at AS created_at, c.excerpt AS excerpt, c.comments_num AS comments_num, \
+                    snippet(post_fts, 2, '<mark>', '</mark>', '…', 16) AS snip \
+             FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
+             WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{idc}{f_sql} \
+             ORDER BY {order} LIMIT ? OFFSET ?"
+        );
+        let mut qry = sqlx::query(&sql).bind(&match_expr);
+        qry = bind_filter_args(qry, f_args.clone());
+        let rows = qry.bind(limit).bind(offset).fetch_all(&db.pool).await?;
+        let total_sql = format!(
+            "SELECT COUNT(*) FROM post_fts JOIN contents c ON c.id = post_fts.rowid WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{idc}{f_sql}"
+        );
+        let mut cq = sqlx::query_scalar::<_, i64>(&total_sql).bind(&match_expr);
+        cq = bind_filter_args_scalar(cq, f_args);
+        let total: i64 = cq.fetch_one(&db.pool).await.unwrap_or(0);
+        let mut hits = Vec::with_capacity(rows.len());
+        for r in rows {
+            hits.push(SearchHit {
+                id: r.try_get("id")?,
+                title: r.try_get("title")?,
+                slug: r.try_get("slug")?,
+                created_at: r.try_get("created_at")?,
+                excerpt: r.try_get("excerpt")?,
+                comments_num: r.try_get("comments_num")?,
+                snippet: r.try_get("snip").unwrap_or_default(),
+                anchor: String::new(),
+                section: String::new(),
+            });
+        }
+        // 分节定位：命中正文小节时把片段换成该小节片段并记录锚点
+        if !hits.is_empty() {
+            let ids: Vec<String> = hits.iter().map(|h| h.id.to_string()).collect();
+            let sec_sql = format!(
+                "SELECT s.cid AS cid, s.anchor AS anchor, s.heading AS heading, \
+                        snippet(section_fts, 2, '<mark>', '</mark>', '…', 24) AS snip \
+                 FROM section_fts JOIN content_sections s ON s.id = section_fts.rowid \
+                 WHERE section_fts MATCH ? AND s.cid IN ({}) \
+                 ORDER BY bm25(section_fts) ASC LIMIT 64",
+                vec!["?"; ids.len()].join(",")
+            );
+            let mut sq = sqlx::query(&sec_sql).bind(&match_expr);
+            for id in &ids {
+                sq = sq.bind(id);
+            }
+            let mut sec_map: HashMap<i64, (String, String, String)> = HashMap::new();
+            if let Ok(srows) = sq.fetch_all(&db.pool).await {
+                for r in srows {
+                    let cid: i64 = r.try_get("cid").unwrap_or(0);
+                    let anchor: String = r.try_get("anchor").unwrap_or_default();
+                    let heading: String = r.try_get("heading").unwrap_or_default();
+                    let snip: String = r.try_get("snip").unwrap_or_default();
+                    sec_map.entry(cid).or_insert((anchor, heading, snip));
+                }
+            }
+            for h in hits.iter_mut() {
+                if let Some((anchor, heading, snip)) = sec_map.get(&h.id) {
+                    if !anchor.is_empty() {
+                        h.anchor = anchor.clone();
+                        h.section = heading.clone();
+                        if !snip.is_empty() {
+                            h.snippet = snip.clone();
+                        }
+                    }
+                }
+            }
+        }
+        Ok((hits, total))
+    } else {
+        let pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        let idc = args.id_clause("id");
+        let (f_sql, f_args) = filter.clauses("contents");
+        let sql_total = format!(
+            "SELECT COUNT(*) AS c FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\'){idc}{f_sql}"
+        );
+        let rq = bind_filter_args(sqlx::query(&sql_total).bind(&pat).bind(&pat), f_args.clone());
+        let total: i64 = rq.fetch_one(&db.pool).await?.try_get("c").unwrap_or(0);
+        let sql = format!(
+            "SELECT * FROM contents WHERE status='publish' AND type='post' AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\'){idc}{f_sql} ORDER BY {} LIMIT ? OFFSET ?",
+            args.order_by("")
+        );
+        let mut rq = sqlx::query_as::<_, Content>(&sql).bind(&pat).bind(&pat);
+        for a in f_args {
+            rq = rq.bind(a);
+        }
+        let rows = rq.bind(limit).bind(offset).fetch_all(&db.pool).await?;
+        let hits = rows
+            .into_iter()
+            .map(|c| {
+                let snippet = format!("<mark>{}</mark>", q);
+                SearchHit {
+                    id: c.id,
+                    title: c.title,
+                    slug: c.slug,
+                    created_at: c.created_at,
+                    excerpt: c.excerpt,
+                    comments_num: c.comments_num,
+                    snippet,
+                    anchor: String::new(),
+                    section: String::new(),
+                }
+            })
+            .collect();
+        Ok((hits, total))
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FacetItem {
+    pub name: String,
+    pub slug: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct SearchFacets {
+    pub categories: Vec<FacetItem>,
+    pub tags: Vec<FacetItem>,
+    pub years: Vec<FacetItem>,
+}
+
+/// 搜索分面计数（分类 / 标签 / 年份）：统计当前查询命中集合，不受分面筛选自身影响。
+pub async fn search_facets(db: &Db, q: &str, args: &QueryArgs, offset: i64) -> Result<SearchFacets> {
+    let q = q.trim();
+    let mut out = SearchFacets::default();
+    if q.trim().is_empty() {
+        return Ok(out);
+    }
+    let char_len = q.chars().count();
+    let idc = args.id_clause("c.id");
+    if char_len >= 3 {
+        let match_expr = format!("\"{}\"", q.replace('"', "\"\""));
+        let sql = format!(
+            "SELECT mm.type AS kind, mm.name AS name, mm.slug AS slug, COUNT(*) AS cnt \
+             FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
+             JOIN relationships r ON r.cid = c.id JOIN metas mm ON mm.id = r.mid \
+             WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{idc} \
+             GROUP BY mm.type, mm.id ORDER BY cnt DESC LIMIT 40"
+        );
+        let rows = sqlx::query(&sql).bind(&match_expr).fetch_all(&db.pool).await?;
+        for r in rows {
+            let kind: String = r.try_get("kind").unwrap_or_default();
+            let item = FacetItem {
+                name: r.try_get("name").unwrap_or_default(),
+                slug: r.try_get("slug").unwrap_or_default(),
+                count: r.try_get("cnt").unwrap_or(0),
+            };
+            match kind.as_str() {
+                "category" => out.categories.push(item),
+                "tag" => out.tags.push(item),
+                _ => {}
+            }
+        }
+        let ysql = format!(
+            "SELECT CAST(strftime('%Y', c.created_at + ?, 'unixepoch') AS INTEGER) AS y, COUNT(*) AS cnt \
+             FROM post_fts JOIN contents c ON c.id = post_fts.rowid \
+             WHERE post_fts MATCH ? AND c.status='publish' AND c.type='post'{idc} \
+             GROUP BY y ORDER BY y DESC LIMIT 20"
+        );
+        if let Ok(rows) = sqlx::query(&ysql).bind(offset).bind(&match_expr).fetch_all(&db.pool).await {
+            for r in rows {
+                let y: i64 = r.try_get("y").unwrap_or(0);
+                if y > 0 {
+                    out.years.push(FacetItem {
+                        name: format!("{y} 年"),
+                        slug: y.to_string(),
+                        count: r.try_get("cnt").unwrap_or(0),
+                    });
+                }
+            }
+        }
+    } else {
+        let pat = format!("%{}%", q.replace('%', "\\%").replace('_', "\\_"));
+        let sql = format!(
+            "SELECT mm.type AS kind, mm.name AS name, mm.slug AS slug, COUNT(*) AS cnt \
+             FROM contents c JOIN relationships r ON r.cid = c.id JOIN metas mm ON mm.id = r.mid \
+             WHERE c.status='publish' AND c.type='post' AND (c.title LIKE ? ESCAPE '\\' OR c.text LIKE ? ESCAPE '\\'){idc} \
+             GROUP BY mm.type, mm.id ORDER BY cnt DESC LIMIT 40"
+        );
+        if let Ok(rows) = sqlx::query(&sql).bind(&pat).bind(&pat).fetch_all(&db.pool).await {
+            for r in rows {
+                let kind: String = r.try_get("kind").unwrap_or_default();
+                let item = FacetItem {
+                    name: r.try_get("name").unwrap_or_default(),
+                    slug: r.try_get("slug").unwrap_or_default(),
+                    count: r.try_get("cnt").unwrap_or(0),
+                };
+                match kind.as_str() {
+                    "category" => out.categories.push(item),
+                    "tag" => out.tags.push(item),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+
+/// CLI `pagella post list`：按可选状态/类型列出最近 200 条内容（id, type, status, slug, title）。
+pub async fn list_contents_brief(
+    db: &Db,
+    status: Option<&str>,
+    r#type: Option<&str>,
+) -> Result<Vec<(i64, String, String, String, String)>> {
+    let mut sql = String::from("SELECT id, type, status, slug, title FROM contents WHERE 1=1");
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(st) = status.filter(|s| !s.trim().is_empty()) {
+        sql.push_str(" AND status = ?");
+        binds.push(st.trim().to_string());
+    }
+    if let Some(t) = r#type.filter(|s| !s.trim().is_empty()) {
+        sql.push_str(" AND type = ?");
+        binds.push(t.trim().to_string());
+    }
+    sql.push_str(" ORDER BY id DESC LIMIT 200");
+    let mut q = sqlx::query(&sql);
+    for b in &binds {
+        q = q.bind(b);
+    }
+    let rows = q.fetch_all(&db.pool).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.try_get::<i64, _>("id").ok()?,
+                r.try_get::<String, _>("type").ok()?,
+                r.try_get::<String, _>("status").ok()?,
+                r.try_get::<String, _>("slug").ok()?,
+                r.try_get::<String, _>("title").ok()?,
+            ))
+        })
+        .collect())
 }

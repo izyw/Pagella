@@ -6,17 +6,18 @@
 //! - 在线编辑：白名单后缀、≤256KB、保存前备份到 `backups/theme/<slug>/<ts>/<relpath>`
 //! - zip 导入：复用 core 的 `extract_zip_safe`
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{anyhow, bail, Context, Result};
 use minijinja::value::Value;
 use minijinja::{AutoEscape, Environment, Output, State};
 use serde::{Deserialize, Serialize};
 use pagella_core::util::{
-    extract_zip_safe, fmt_local, now, random_hex, safe_join, slugify_ascii,
+    extract_zip_safe, fmt_local, now, random_hex, safe_join, sha256_hex, slugify_anchor, slugify_ascii,
 };
 use pagella_core::version::THEME_API;
 use pagella_render::{excerpt_from_html, render_markdown, strip_html};
@@ -25,6 +26,109 @@ use pagella_render::{excerpt_from_html, render_markdown, strip_html};
 pub const EDITABLE_EXTS: &[&str] = &["html", "j2", "css", "js", "json", "svg"];
 /// 在线编辑单文件上限 256KB。
 pub const MAX_EDIT_BYTES: usize = 256 * 1024;
+
+// ---------------------------------------------------------------------------
+// A5：渲染依赖跟踪（模板 / 设置 / 菜单 / 小工具 / data / i18n）
+// ---------------------------------------------------------------------------
+thread_local! {
+    static RENDER_DEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 清空当前线程的依赖记录（一次静态页渲染开始前调用）。
+pub fn clear_deps() {
+    RENDER_DEPS.with(|d| d.borrow_mut().clear());
+}
+
+/// 记录一条渲染依赖（`template:index.html`、`menu:main`、`settings`、`data:links.json`、`i18n:zh-CN`）。
+pub fn note_dep(key: impl Into<String>) {
+    RENDER_DEPS.with(|d| {
+        let mut v = d.borrow_mut();
+        let k = key.into();
+        if !v.contains(&k) {
+            v.push(k);
+        }
+    });
+}
+
+/// 取出并清空当前线程的依赖记录。
+pub fn take_deps() -> Vec<String> {
+    RENDER_DEPS.with(|d| std::mem::take(&mut *d.borrow_mut()))
+}
+
+/// 站点当前语言（B3：主题 `t()` 文案翻译；由宿主启动时从站点设置写入）。
+pub fn set_site_lang(lang: &str) {
+    static L: OnceLock<Mutex<String>> = OnceLock::new();
+    let cell = L.get_or_init(|| Mutex::new("zh-CN".to_string()));
+    let l = lang.trim();
+    if !l.is_empty() {
+        if let Ok(mut g) = cell.lock() {
+            *g = l.to_string();
+        }
+    }
+}
+
+/// 读取站点当前语言。
+pub fn site_lang() -> String {
+    static L: OnceLock<Mutex<String>> = OnceLock::new();
+    let cell = L.get_or_init(|| Mutex::new("zh-CN".to_string()));
+    cell.lock().map(|g| g.clone()).unwrap_or_else(|e| e.into_inner().clone())
+}
+
+/// 在主题多个目录（子主题 → 父主题）中按相对路径找第一个存在的文件。
+fn theme_file(dirs: &[PathBuf], rel: &str) -> Option<PathBuf> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains("..") {
+        return None;
+    }
+    for d in dirs {
+        let p = d.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 资源内容指纹（前 8 位 sha256；文件不存在返回 None）。
+fn asset_version(dirs: &[PathBuf], rel: &str) -> Option<String> {
+    let p = theme_file(dirs, rel)?;
+    let bytes = fs::read(&p).ok()?;
+    Some(sha256_hex(&bytes)[..8].to_string())
+}
+
+/// 递归把 TOML 表拍平成 `a.b = "文本"` 的字符串映射（i18n 文案表）。
+fn flatten_toml(prefix: &str, v: &toml::Value, out: &mut HashMap<String, String>) {
+    match v {
+        toml::Value::Table(t) => {
+            for (k, val) in t {
+                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
+                flatten_toml(&key, val, out);
+            }
+        }
+        toml::Value::String(s) => {
+            out.insert(prefix.to_string(), s.clone());
+        }
+        other => {
+            out.insert(prefix.to_string(), other.to_string());
+        }
+    }
+}
+
+/// 读取主题 `i18n/<lang>.toml` 文案表（回退 zh-CN → en → 空表）。
+fn load_i18n(dirs: &[PathBuf], lang: &str) -> (String, HashMap<String, String>) {
+    for cand in [lang, "zh-CN", "en"] {
+        let rel = format!("i18n/{cand}.toml");
+        if let Some(p) = theme_file(dirs, &rel) {
+            if let Ok(text) = fs::read_to_string(&p) {
+                if let Ok(v) = text.parse::<toml::Value>() {
+                    let mut map = HashMap::new();
+                    flatten_toml("", &v, &mut map);
+                    return (cand.to_string(), map);
+                }
+            }
+        }
+    }
+    (lang.to_string(), HashMap::new())
+}
 
 /// 必需模板（§10）。
 pub const REQUIRED_TEMPLATES: &[&str] = &[
@@ -200,6 +304,8 @@ pub struct ThemeRuntime {
 
 impl ThemeRuntime {
     pub fn render(&self, template: &str, ctx: &impl Serialize) -> Result<String> {
+        clear_theme_store();
+        note_dep(format!("template:{template}"));
         let tmpl = self
             .env
             .get_template(template)
@@ -210,6 +316,8 @@ impl ThemeRuntime {
 
     /// 模板存在则用主题模板，否则用内置兜底模板字符串。
     pub fn render_or(&self, template: &str, fallback: &str, ctx: &impl Serialize) -> Result<String> {
+        clear_theme_store();
+        note_dep(format!("template:{template}"));
         match self.env.get_template(template) {
             Ok(tmpl) => tmpl
                 .render(ctx)
@@ -224,6 +332,21 @@ impl ThemeRuntime {
     pub fn has_template(&self, name: &str) -> bool {
         self.env.get_template(name).is_ok()
     }
+}
+
+thread_local! {
+    /// 主题 `store_set` / `store_get` 的线程本地存储：每次顶层渲染开始前清空，生命周期 = 单次页面渲染，
+    /// 避免不同请求/用户之间串数据。
+    static THEME_STORE: std::cell::RefCell<std::collections::HashMap<String, Value>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn clear_theme_store() {
+    THEME_STORE.with(|cell| {
+        if let Ok(mut m) = cell.try_borrow_mut() {
+            m.clear();
+        }
+    });
 }
 
 /// 主题引擎：管理发现、激活校验、在线编辑与运行时快照。
@@ -503,7 +626,10 @@ impl ThemeEngine {
                 let p = d.join(name);
                 if p.is_file() {
                     match fs::read_to_string(&p) {
-                        Ok(s) => return Ok(Some(s)),
+                        Ok(s) => {
+                            note_dep(format!("template:{name}"));
+                            return Ok(Some(s));
+                        }
                         Err(e) => {
                             return Err(minijinja::Error::new(
                                 minijinja::ErrorKind::InvalidOperation,
@@ -519,6 +645,7 @@ impl ThemeEngine {
         let slug_owned = slug.to_string();
         let site_base = self.site_url_base.clone();
         let default_tz = self.site_tz.clone();
+        let default_tz_date = default_tz.clone();
         let settings_for_fn = settings.clone();
         let settings_exist = settings.keys().cloned().collect::<HashSet<_>>();
 
@@ -531,7 +658,7 @@ impl ThemeEngine {
                 })?;
                 let zone = tz
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| default_tz.clone());
+                    .unwrap_or_else(|| default_tz_date.clone());
                 let parsed = pagella_core::util::tz_parse(&zone).map_err(|e| {
                     minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
                 })?;
@@ -549,12 +676,49 @@ impl ThemeEngine {
         });
         {
             let slug_asset = slug_owned.clone();
+            let dirs_asset = dirs.clone();
             env.add_filter("asset", move |path: String| -> String {
-                format!("/assets/themes/{}/{}", slug_asset, path.trim_start_matches('/'))
+                let rel = path.trim_start_matches('/').to_string();
+                let base = format!("/assets/themes/{}/{}", slug_asset, rel);
+                match asset_version(&dirs_asset, &rel) {
+                    Some(v) => format!("{base}?v={v}"),
+                    None => base,
+                }
             });
             let slug_asset2 = slug_owned.clone();
+            let dirs_asset2 = dirs.clone();
             env.add_filter("theme_asset", move |path: String| -> String {
-                format!("/assets/themes/{}/{}", slug_asset2, path.trim_start_matches('/'))
+                let rel = path.trim_start_matches('/').to_string();
+                let base = format!("/assets/themes/{}/{}", slug_asset2, rel);
+                match asset_version(&dirs_asset2, &rel) {
+                    Some(v) => format!("{base}?v={v}"),
+                    None => base,
+                }
+            });
+            let slug_fp = slug_owned.clone();
+            let dirs_fp = dirs.clone();
+            env.add_filter("fingerprint", move |path: String| -> Value {
+                let rel = path.trim_start_matches('/').to_string();
+                let url = format!("/assets/themes/{}/{}", slug_fp, rel);
+                let (hash, version) = match theme_file(&dirs_fp, &rel) {
+                    Some(p) => match fs::read(&p) {
+                        Ok(bytes) => {
+                            let hex_hash = sha256_hex(&bytes);
+                            (hex_hash.clone(), hex_hash[..8].to_string())
+                        }
+                        Err(_) => (String::new(), String::new()),
+                    },
+                    None => (String::new(), String::new()),
+                };
+                let integrity = if hash.is_empty() {
+                    String::new()
+                } else {
+                    use base64::Engine as _;
+                    let raw = hex::decode(&hash).unwrap_or_default();
+                    format!("sha256-{}", base64::engine::general_purpose::STANDARD.encode(raw))
+                };
+                let full_url = if version.is_empty() { url } else { format!("{url}?v={version}") };
+                Value::from_serialize(&serde_json::json!({"url": full_url, "hash": hash, "integrity": integrity}))
             });
         }
         {
@@ -693,6 +857,253 @@ impl ThemeEngine {
             env.add_function("menu", move |name: Option<String>| -> Result<minijinja::Value, minijinja::Error> {
                 let n = name.unwrap_or_else(|| "main".to_string());
                 call("menu", serde_json::json!({"name": n}))
+            });
+        }
+
+        // ---- A5/B9：资源哈希、字符串处理、数据文件、i18n、局部缓存 ----
+        {
+            let default_tz = default_tz.clone();
+            env.add_filter("sha256", |v: Value| -> String { sha256_hex(v.to_string().as_bytes()) });
+            env.add_filter("base64", |v: Value| -> String {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(v.to_string().as_bytes())
+            });
+            env.add_filter("urlize", |v: Value| -> String { slugify_ascii(&v.to_string()) });
+            env.add_filter("anchorize", |v: Value| -> String { slugify_anchor(&v.to_string()) });
+            env.add_filter("time_format", move |ts: Value, fmt: String, tz: Option<String>| -> Result<String, minijinja::Error> {
+                let secs = value_to_i64(&ts).ok_or_else(|| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, "time_format 需要 Unix 秒")
+                })?;
+                let zone = tz
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_tz.clone());
+                let parsed = pagella_core::util::tz_parse(&zone).map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+                })?;
+                Ok(fmt_local(secs, parsed, &fmt))
+            });
+            env.add_filter("truncate", |v: Value, n: usize, suffix: Option<String>| -> String {
+                let s = v.to_string();
+                let total = s.chars().count();
+                let mut out: String = s.chars().take(n).collect();
+                if total > n {
+                    out.push_str(suffix.as_deref().unwrap_or("…"));
+                }
+                out
+            });
+            env.add_filter("title", |v: Value| -> String {
+                v.to_string()
+                    .split_whitespace()
+                    .map(|w| {
+                        let mut c = w.chars();
+                        match c.next() {
+                            Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+                            None => String::new(),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            });
+            env.add_filter("uniq", |v: Value| -> Result<Value, minijinja::Error> {
+                let mut seen = HashSet::new();
+                let mut out = Vec::new();
+                for item in v.try_iter()? {
+                    let key = item.to_string();
+                    if seen.insert(key) {
+                        out.push(item);
+                    }
+                }
+                Ok(Value::from_serialize(out))
+            });
+            env.add_filter("merge", |a: Value, b: Value| -> Result<Value, minijinja::Error> {
+                let mut ma = serde_json::to_value(&a).unwrap_or(serde_json::json!({}));
+                let mb = serde_json::to_value(&b).unwrap_or(serde_json::json!({}));
+                if let (Some(oa), Some(ob)) = (ma.as_object_mut(), mb.as_object()) {
+                    for (k, v) in ob {
+                        oa.insert(k.clone(), v.clone());
+                    }
+                }
+                Ok(Value::from_serialize(ma))
+            });
+            env.add_filter("slice", |v: Value, start: usize, end: Option<usize>| -> Result<Value, minijinja::Error> {
+                let items: Vec<Value> = v.try_iter()?.collect();
+                let e = end.unwrap_or(items.len()).min(items.len());
+                let s = start.min(e);
+                Ok(Value::from_serialize(items[s..e].to_vec()))
+            });
+            env.add_filter("group_by", |v: Value, attr: String| -> Result<Value, minijinja::Error> {
+                let mut map: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                for item in v.try_iter()? {
+                    let key = match item.get_attr(&attr) {
+                        Ok(k) => k.to_string(),
+                        Err(_) => "other".to_string(),
+                    };
+                    map.entry(key).or_default().push(item);
+                }
+                Ok(Value::from_serialize(map))
+            });
+            env.add_filter("where", |v: Value, attr: String, val: Option<Value>| -> Result<Value, minijinja::Error> {
+                let mut out = Vec::new();
+                for item in v.try_iter()? {
+                    let got = item.get_attr(&attr).ok();
+                    let keep = match (&val, got) {
+                        (Some(want), Some(g)) => g.to_string() == want.to_string(),
+                        (Some(_), None) => false,
+                        (None, Some(g)) => g.is_true() || !g.is_none(),
+                        (None, None) => false,
+                    };
+                    if keep {
+                        out.push(item);
+                    }
+                }
+                Ok(Value::from_serialize(out))
+            });
+        }
+        {
+            // theme_data(name)：读取主题 data/ 目录下的 JSON/TOML/YAML 风格文本
+            let dirs_data = dirs.clone();
+            env.add_function("theme_data", move |name: String| -> Result<Value, minijinja::Error> {
+                let rel = format!("data/{}", name.trim_start_matches('/'));
+                note_dep(format!("data:{name}"));
+                let Some(p) = theme_file(&dirs_data, &rel) else { return Ok(Value::UNDEFINED) };
+                let text = fs::read_to_string(&p).map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+                })?;
+                if rel.ends_with(".json") {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        return Ok(Value::from_serialize(v));
+                    }
+                } else if rel.ends_with(".toml") {
+                    if let Ok(v) = text.parse::<toml::Value>() {
+                        if let Ok(v) = serde_json::to_value(&v) {
+                            return Ok(Value::from_serialize(v));
+                        }
+                    }
+                }
+                Ok(Value::from(text))
+            });
+        }
+        {
+            // t(key, args?)：主题 i18n 文案翻译（B3）
+            let (lang_loaded, i18n_map) = load_i18n(&dirs, &site_lang());
+            let lang_for_dep = lang_loaded.clone();
+            env.add_function(
+                "t",
+                move |key: String, args: Option<Value>| -> String {
+                    note_dep(format!("i18n:{lang_for_dep}"));
+                    let raw = i18n_map.get(&key).cloned().unwrap_or(key);
+                    let Some(a) = args else { return raw };
+                    let js = serde_json::to_value(&a).unwrap_or(serde_json::Value::Null);
+                    let mut out = raw;
+                    if let Some(obj) = js.as_object() {
+                        for (k, v) in obj {
+                            let rep = match v {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            out = out.replace(&format!("{{{k}}}"), &rep);
+                        }
+                    } else if let Some(arr) = js.as_array() {
+                        for (i, v) in arr.iter().enumerate() {
+                            let rep = match v {
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            out = out.replace(&format!("{{{i}}}"), &rep);
+                        }
+                    }
+                    out
+                },
+            );
+        }
+        {
+            // B4：related_posts(post | {"id": n, "limit": k}[]) 经宿主后端查询
+            let call = make_backend_call.clone();
+            env.add_function("related_posts", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
+                call("related_posts", serde_json::to_value(&args).unwrap_or(serde_json::Value::Null))
+            });
+            // B1：image(src | {"id": n}, w=640, h=.., mode="fit|fill", fm="webp", q=80) 生成按需派生 URL
+            let call_img = make_backend_call.clone();
+            env.add_function(
+                "image",
+                move |a: minijinja::Value, kw: minijinja::value::Kwargs| -> Result<minijinja::Value, minijinja::Error> {
+                    let mut obj = match serde_json::to_value(&a).unwrap_or(serde_json::Value::Null) {
+                        serde_json::Value::Object(m) => m,
+                        serde_json::Value::String(s) => {
+                            let mut m = serde_json::Map::new();
+                            m.insert("src".into(), serde_json::Value::String(s));
+                            m
+                        }
+                        serde_json::Value::Number(n) => {
+                            let mut m = serde_json::Map::new();
+                            m.insert("id".into(), serde_json::Value::Number(n));
+                            m
+                        }
+                        _ => serde_json::Map::new(),
+                    };
+                    for k in ["w", "h", "mode", "anchor", "fm", "q", "alt", "class", "sizes", "loading"] {
+                        if let Ok(Some(v)) = kw.peek::<Option<minijinja::Value>>(k) {
+                            obj.insert(k.to_string(), serde_json::to_value(&v).unwrap_or(serde_json::Value::Null));
+                        }
+                    }
+                    call_img("image", serde_json::Value::Object(obj))
+                },
+            );
+        }
+        {
+            // B9：partial_cached(name, key, args?) 请求内局部缓存渲染；store_set / store_get 请求级键值
+            let partial_cache: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+            let pc = partial_cache.clone();
+            env.add_function(
+                "partial_cached",
+                move |state: &State, name: String, key: String, args: Option<Value>| -> Result<Value, minijinja::Error> {
+                    let tpl_name = format!("partials/{name}.html");
+                    let args_json = args
+                        .as_ref()
+                        .map(|a| serde_json::to_string(&serde_json::to_value(a).unwrap_or(serde_json::Value::Null)).unwrap_or_default())
+                        .unwrap_or_default();
+                    let cache_key = format!("{name}|{key}|{args_json}");
+                    if let Ok(m) = pc.lock() {
+                        if let Some(html) = m.get(&cache_key) {
+                            return Ok(Value::from_safe_string(html.clone()));
+                        }
+                    }
+                    let mut ctx = serde_json::Map::new();
+                    if let Some(a) = &args {
+                        if let Ok(serde_json::Value::Object(m)) = serde_json::to_value(a) {
+                            for (k, v) in m {
+                                ctx.insert(k, v);
+                            }
+                        }
+                    }
+                    ctx.insert("key".into(), serde_json::Value::String(key));
+                    let tmpl = state.env().get_template(&tpl_name).map_err(|e| {
+                        minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("partial_cached: {e}"))
+                    })?;
+                    let html = tmpl.render(&Value::from_serialize(&ctx)).unwrap_or_default();
+                    if let Ok(mut m) = pc.lock() {
+                        // 简单上限：超出即清空（主题重载时整个 runtime 重建，缓存随之丢弃）
+                        if m.len() >= 512 {
+                            m.clear();
+                        }
+                        m.insert(cache_key, html.clone());
+                    }
+                    Ok(Value::from_safe_string(html))
+                },
+            );
+            env.add_function("store_set", |key: String, val: Value| -> Value {
+                THEME_STORE.with(|cell| {
+                    if let Ok(mut m) = cell.try_borrow_mut() {
+                        if m.len() < 256 || m.contains_key(&key) {
+                            m.insert(key, val);
+                        }
+                    }
+                });
+                Value::from(())
+            });
+            env.add_function("store_get", |key: String, default: Option<Value>| -> Value {
+                let got = THEME_STORE.with(|cell| cell.borrow().get(&key).cloned());
+                got.or(default).unwrap_or(Value::from(()))
             });
         }
 

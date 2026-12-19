@@ -612,6 +612,7 @@ impl AppState {
         )
         .with_context(|| format!("加载主题失败（激活主题 {active_theme}）"))?;
         let plugins = PluginEngine::new(plugins_dir.clone(), data_dir.clone());
+        plugins.set_policy(cfg.plugin.env_allow.clone(), cfg.plugin.http_allow.clone());
         plugins.set_mail(cfg.mail.clone());
         let enabled = plugins.reload(&db).await?;
         tracing::info!("插件：已启用且可执行 {enabled} 个");

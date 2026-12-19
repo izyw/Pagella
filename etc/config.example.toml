@@ -1,4 +1,4 @@
-# Pagella 配置文件示例（版本 0.8.2，字段定义见设计方案 v11 第 19 节）
+# Pagella 配置文件示例（版本 0.9.0，字段定义见设计方案 v11 第 19 节）
 # 正式位置：/opt/pagella/config/config.toml（权限 0640，属主 pagella:pagella）
 # 加载规则：文件不存在 → 报错并提示执行 `pagella install`；未知字段 → 警告不报错；
 #           secret_key 缺失 → 拒绝启动。
@@ -17,7 +17,7 @@ public_url = "https://example.com"
 trust_proxy = true
 # 请求体上限（MB），与 Nginx client_max_body_size 12m 对齐
 max_body_mb = 12
-# 是否输出 X-Powered-By: Pagella/0.8.2 响应头
+# 是否输出 X-Powered-By: Pagella/0.9.0 响应头
 x_powered_by = true
 
 [database]
@@ -107,3 +107,10 @@ level = "info"
 json = true
 # 是否逐请求输出访问日志（pagella::http）；异步非阻塞写入，队列满时丢弃而不是拖慢请求
 access = true
+
+[plugin]
+# 插件子进程默认清空环境变量（仅保留 PATH/HOME/TMPDIR/LANG/TZ/LC_ALL/USER 与 PAGELLA_PLUGIN_*）
+# 插件需要额外环境变量时在此列出变量名（如 ["MY_API_KEY"]）
+env_allow = []
+# 常驻回调 http_get/http_post 的目标主机白名单；空 = 不限制；非空时仅允许所列主机及其子域
+http_allow = []

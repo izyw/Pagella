@@ -240,6 +240,73 @@ async fn theme_op(st: &Arc<AppState>, op: &str, a: &Value) -> Result<Value, Stri
             let html = render_widget_area(st, name).await;
             Ok(json!({"html": html}))
         }
+        // B4：相关内容（按标签/分类/摘要相似度打分，写入时已算好）
+        "related_posts" => {
+            let id = a
+                .get("id")
+                .or_else(|| a.get("post_id"))
+                .and_then(|x| x.as_i64())
+                .or_else(|| a.get("post").and_then(|p| p.get("id")).and_then(|x| x.as_i64()))
+                .unwrap_or(0);
+            let limit = a.get("limit").and_then(|x| x.as_i64()).unwrap_or(5).clamp(1, 20);
+            let pairs = repo::related_for(&st.db, id, limit).await.unwrap_or_default();
+            let mut out = Vec::new();
+            for (rid, _score) in pairs {
+                if let Ok(Some(c)) = repo::content_by_id(&st.db, rid).await {
+                    if c.status != "publish" {
+                        continue;
+                    }
+                    let rels = repo::rels_for_content(&st.db, c.id).await.unwrap_or_default();
+                    let fields: Vec<(String, String)> = repo::fields_for_content(&st.db, c.id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|f| (f.name, f.value))
+                        .collect();
+                    out.push(theme_card(st, &c, &rels, &fields).await);
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        // B1：image(src|id, w,h,mode,anchor,fm,q) 生成签名派生 URL
+        "image" => {
+            let src = a.get("src").and_then(|x| x.as_str()).map(|s| s.to_string());
+            let id = a.get("id").and_then(|x| x.as_i64());
+            let rel = if let Some(s) = src {
+                let t = s.trim_start_matches('/');
+                t.strip_prefix("media/").unwrap_or(t).to_string()
+            } else if let Some(id) = id {
+                match repo::media_by_id(&st.db, id).await {
+                    Ok(Some(m)) => m.path,
+                    _ => return Err("image: 媒体不存在".to_string()),
+                }
+            } else {
+                return Err("image: 需要 src 或 id".to_string());
+            };
+            let w = a.get("w").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let h = a.get("h").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let mode = match a.get("mode").and_then(|x| x.as_str()).unwrap_or("fit") {
+                "fill" | "crop" => "fill",
+                _ => "fit",
+            };
+            let anchor = match a.get("anchor").and_then(|x| x.as_str()).unwrap_or("center") {
+                v @ ("center" | "top" | "bottom" | "left" | "right") => v,
+                _ => "center",
+            };
+            let fm = match a.get("fm").and_then(|x| x.as_str()).unwrap_or("webp") {
+                v @ ("webp" | "jpg" | "jpeg" | "png") => v,
+                _ => "webp",
+            };
+            let q = a.get("q").and_then(|x| x.as_u64()).unwrap_or(80).clamp(1, 100) as u32;
+            let src_url = format!("/media/{rel}");
+            if w == 0 && h == 0 {
+                return Ok(json!({"url": src_url, "src": src_url, "derived": false}));
+            }
+            let w = w.min(crate::media::DERIVED_MAX_DIM);
+            let h = h.min(crate::media::DERIVED_MAX_DIM);
+            let url = crate::media::derived_url(st, &rel, w, h, mode, anchor, fm, q);
+            Ok(json!({"url": url, "src": src_url, "width": w, "height": h, "derived": true}))
+        }
         other => Err(format!("未知主题后端操作: {other}")),
     }
 }
@@ -251,7 +318,7 @@ fn str_list_arg(a: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-async fn theme_card(st: &Arc<AppState>, c: &Content, rels: &[Meta], fields: &[(String, String)]) -> Value {
+pub(crate) async fn theme_card(st: &Arc<AppState>, c: &Content, rels: &[Meta], fields: &[(String, String)]) -> Value {
     let site = st.site_opts();
     let url = render_public::permalink(c, &site, render_public::first_category_slug(rels));
     let mut fm = serde_json::Map::new();

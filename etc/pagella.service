@@ -1,8 +1,8 @@
-# Pagella systemd unit（版本 0.8.2，要点见设计方案 v11 第 23.2 节）
+# Pagella systemd unit（版本 0.9.0，要点见设计方案 v11 第 23.2 节）
 # 安装位置：/etc/systemd/system/pagella.service
 # 启用：sudo systemctl daemon-reload && sudo systemctl enable --now pagella
 [Unit]
-Description=Pagella 单机动态博客（版本 0.8.2）
+Description=Pagella 单机动态博客（版本 0.9.0）
 Documentation=https://github.com/izyw/pagella
 After=network-online.target
 Wants=network-online.target

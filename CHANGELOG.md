@@ -2,6 +2,35 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.0] - 2026-12-19
+
+**Hugo 借鉴能力版（数据库迁移 schema 6 → 7，含 0.8.3 基础扩展与 0.9 内容能力；主题接口 1 / 插件接口 1 兼容）**：按《Hugo 源码借鉴调研》A/B/C 清单落地短代码、渲染钩子、内部引用、别名 301、资源指纹与依赖增量重建、按需派生图与 EXIF 旋转、搜索分面/权重/片段/分节定位、i18n 文案与译文关联、附件归属、相关内容、模板查找链与数据文件、默认字段与 archetype、`index.md`/`index.json`/`llms.txt` 等能力。
+
+### 写路径扩展（0.8.3：A1–A5、B7）
+- **短代码（A1）**：`{{< name args k=v >}}…{{< /name >}}`（原样 HTML）与 `{{% name %}}`（按 Markdown 再解析）；主题可在 `shortcodes/<name>.html` 自定义模板（上下文 `name/args/kwargs/inner/depth`），否则走内置 `ref/relref`、`callout`、`details`、`figure`、`video`、`youtube`、`param`；每篇上限 200 个、嵌套 4 层；围栏代码块与行内代码内不展开；`{{</* … */>}}` 转义为字面。清洗白名单补充 `details/summary/video/source/track/iframe` 及对应属性与内置类（`callout*`/`details*`/`figure`/`video-embed`）。
+- **渲染钩子（A2）**：主题提供 `markup/render-image.html` / `render-link.html` / `render-heading.html` / `render-codeblock.html` / `render-blockquote.html` / `render-table.html` 即替代默认产出；图片/链接事件流拦截，标题/代码块/引用/表格后处理拦截。
+- **内部引用（A3）**：`[文字](ref:<id|slug>)`、`relref:` 与 `{{< ref >}}` 在保存时解析为规范 URL；未命中输出 `.missing-ref` 标记并写入保存警告；引用关系落 `content_links`。新增 `pagella check-links [--json]` 扫描静态页站内链接（疑似 404 / 已登记跳转）。
+- **任意别名与旧链接 301（A4）**：改 slug 自动登记旧地址，后台表单与 JSON API 支持 `aliases`（每行一个）；前台未命中时按 `content_redirects` 301 到当前规范地址；静态重建为每条跳转写 `redirect_html` 页面（canonical + meta refresh + noindex）。
+- **资源指纹与依赖增量重建（A5）**：默认主题 CSS/JS 改用 `asset` 过滤器输出 `?v=<sha8>`；带指纹的资源响应 `Cache-Control: public, max-age=31536000, immutable`，未带指纹仍 1 小时回访。模板渲染记录 `template:/data:/i18n:/menu:/widget:` 依赖写入 `page_deps`；主题文件、菜单、小工具保存只重建受影响页面（无受影响或失败时回退全站重建）。新增 `serve --watch` 轮询 `usr/` 变更并按依赖局部重建；`cache rebuild --stats` 输出写入页数、耗时、静态文件数/字节、依赖行/分节/跳转页数量。
+- **插件运行环境最小化与域名白名单（B7）**：插件子进程启动时清空环境，仅保留 `PATH/HOME/TMPDIR/LANG/TZ/LC_ALL/USER`（Windows 另加 `SYSTEMROOT/SystemRoot/PATHEXT/TEMP/TMP/USERPROFILE/COMPUTERNAME`）与 `PAGELLA_PLUGIN_ID/DIR/STREAM`，强制 Python UTF-8；新增配置 `[plugin] env_allow` 放行额外环境变量、`[plugin] http_allow` 限制常驻回调 `http_get/http_post` 目标主机（含子域）；`PAGELLA_CONFIG_STRICT=1` 时未知配置键报错，否则仅告警。`pagella config show [--json]` 查看配置与来源（env/文件/默认）。
+
+### 内容与检索（0.9：B1–B6、B8、B9）
+- **按需派生图与 EXIF 旋转（B1）**：模板 `image(...)` 生成签名 URL `/media/derived/<rel>?w=&h=&mode=&anchor=&fm=&q=&s=`；首次访问同步解码并应用 EXIF 方向，按 `fit|fill`、锚点、`webp|jpg|jpeg|png`、质量生成落盘 `data/derived/` 缓存；签名不匹配 403；响应长缓存 immutable。上传处理非 GIF 图片同样按 EXIF 方向纠正。
+- **搜索增强（B2）**：新增 `content_sections` 与 `section_fts`（trigram），保存时按 h2/h3 切节入库并写入 `post_fts` 的 `excerpt` 列；FTS5 按字段权重（标题 5 / 摘要 2 / 正文 1）`bm25` 排序，输出片段与命中分节锚点；支持 `category|cat`、`tag`、`year` 过滤与分面统计（`facets`、`active_filters` 上下文）。
+- **国际化（B3）**：内容新增 `lang`、`translation_key`（后台表单与 API 可写）；同组译文在内容页上下文提供 `translations` 与 `alternates`，`head.html` 输出 `hreflang`；模板函数 `t(key, args?)` 读取主题 `i18n/<lang>.toml`（回退 zh-CN → en），支持 `{name}` / `{0}` 插值；默认主题新增 `i18n/zh-CN.toml`、`i18n/en.toml`。
+- **附件归属（B5）**：媒体新增 `owner_content_id`；保存正文时相对图片引用 `./name` 改写到已上传媒体并登记归属；内容页上下文提供 `attachments`。
+- **相关内容（B4）**：保存时按标签交集 ×3、同分类 ×2、正文 trigram 相似 ×4 并结合时间衰减打分取前 10 写入 `content_related`；内容页上下文 `related` 与模板函数 `related_posts(...)` 读取（限制 `related_limit`，默认 6）。
+- **模板查找链与数据/缓存（B9）**：内容模板按 `c.template` > `post-<type>.html` > `post-<分类 slug>.html` > `single_<type>.html` > `post.html`（page 默认 `page.html`）查找；主题 `data/<name>` 通过 `theme_data(name)` 读取；`partial_cached(name, key, args?)` 缓存局部模板；`store_set/store_get` 提供主题级 KV；新增过滤器 `sha256/base64/urlize/anchorize/time_format/truncate/title/uniq/merge/slice/group_by/where` 与 `fingerprint`（输出 `{url,hash,integrity}`）。
+- **默认字段与 archetype（B6）**：新建内容合并 `options.content_defaults`（JSON，按内容分组）默认字段与 `options.archetype.<kind>` 正文骨架。
+- **机器可读输出（B8）**：静态重建为每篇 post/page 额外写 `index.md`（YAML 头 + 原文）、`index.json`（元数据 + 正文）及 `.br` 压缩版，站点根写 `llms.txt` 与 `llms-full.txt`。
+- **CLI**：`config show [--json]`、`post list [--status] [--type]`、`check-links [--json]`、`theme new <slug>`、`serve --watch`、`cache rebuild --stats`。
+- **配置**：新增 `[plugin] env_allow = []`、`[plugin] http_allow = []`。
+
+### 实测与回归
+- 数据库 schema 7：`cargo test --workspace --offline` 全过（99 项：core 16 / plugin 15+3 / render 14 / theme 4 / web 40 / router_smoke 7），含新增短代码/钩子/ref/分节单测；旧库升级自动迁移并保留 `blog.db.bak`。
+- e2e：`scripts/e2e.sh` 由 299 项扩至 **331 项全过**（新增短代码与围栏不展开、ref 解析、中文锚点与 TOC、译文 `hreflang`、旧 slug/别名 301、搜索关键词/年份/分类过滤、`llms.txt`/`index.md`/`index.json` 落盘、`config show`/`post list`/`check-links`/`cache rebuild --stats` 断言）。
+- 兼容性说明：主题接口 1、插件接口 1 未变；旧主题无需修改即可运行（不提供短代码模板/钩子模板时走内置或默认渲染）。
+
 ## [0.8.2] - 2026-12-19
 
 **内存与缓存命中优化版（无数据库迁移：schema 仍为 6，主题接口 1 / 插件接口 1 不变）**：针对 0.8.1 实测暴露的两处短板——高并发下峰值内存偏高、列表页与搜索缓存命中率偏低——做针对性优化，并补齐 `/healthz` 分桶观测。

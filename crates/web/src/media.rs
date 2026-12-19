@@ -97,7 +97,7 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
             let (w, h) = (img.width(), img.height());
             ("gif".to_string(), data.to_vec(), w, h, Vec::new())
         } else {
-            let img = image::load_from_memory(data).map_err(|e| anyhow!("图片解码失败: {e}"))?;
+            let img = decode_oriented(data)?;
             let (w, h) = (img.width(), img.height());
             if w == 0 || h == 0 || w > 20000 || h > 20000 {
                 bail!("图片尺寸非法：{w}x{h}");
@@ -224,6 +224,131 @@ pub fn variants_for_url(rel_path: &str, variants_json: &str) -> Vec<MediaVariant
     serde_json::from_str::<Vec<MediaVariant>>(variants_json).unwrap_or_default()
 }
 
+
+/// 按需派生图缓存目录（位于 data 目录下）。
+pub fn derived_dir(st: &AppState) -> std::path::PathBuf {
+    st.data_dir.join("derived")
+}
+
+/// 派生参数签名（防止任意尺寸刷盘）：`sha256(secret|path|w|h|mode|anchor|fm|q)` 前 16 位。
+pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
+    let raw = format!("{secret}|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}");
+    sha256_hex(raw.as_bytes())[..16].to_string()
+}
+
+/// 生成签名派生 URL（B1）。
+pub fn derived_url(st: &AppState, src: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
+    let trimmed = src.trim_start_matches('/');
+    let rel = trimmed.strip_prefix("media/").unwrap_or(trimmed);
+    let sig = derived_sig(&st.cfg.security.secret_key, rel, w, h, mode, anchor, fm, q);
+    format!("/media/derived/{rel}?w={w}&h={h}&mode={mode}&anchor={anchor}&fm={fm}&q={q}&s={sig}")
+}
+
+/// 派生输出扩展名与 MIME。
+pub fn derived_ext_mime(fm: &str) -> (&'static str, &'static str) {
+    match fm {
+        "jpg" | "jpeg" => ("jpg", "image/jpeg"),
+        "png" => ("png", "image/png"),
+        _ => ("webp", "image/webp"),
+    }
+}
+
+/// 按 EXIF Orientation 旋转/翻转后的解码（B1）。
+pub fn decode_oriented(data: &[u8]) -> Result<image::DynamicImage> {
+    use image::ImageDecoder;
+    if let Ok(reader) = image::ImageReader::new(Cursor::new(data)).with_guessed_format() {
+        if let Ok(mut dec) = reader.into_decoder() {
+            let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+            if let Ok(mut img) = image::DynamicImage::from_decoder(dec) {
+                img.apply_orientation(orientation);
+                return Ok(img);
+            }
+        }
+    }
+    image::load_from_memory(data).map_err(|e| anyhow!("图片解码失败: {e}"))
+}
+
+/// 最大派生边长。
+pub const DERIVED_MAX_DIM: u32 = 4096;
+
+/// 生成/读取派生图：源在 media_dir，缓存落在 data/derived/<sig>.<ext>。
+pub fn render_derived(
+    st: &AppState,
+    rel: &str,
+    w: u32,
+    h: u32,
+    mode: &str,
+    anchor: &str,
+    fm: &str,
+    q: u32,
+    cache_path: &Path,
+) -> Result<Vec<u8>> {
+    if cache_path.is_file() {
+        if let Ok(b) = fs::read(cache_path) {
+            if !b.is_empty() {
+                return Ok(b);
+            }
+        }
+    }
+    let src_path = media_abs(&st.media_dir, rel).ok_or_else(|| anyhow!("非法媒体路径"))?;
+    let data = fs::read(&src_path).map_err(|e| anyhow!("读取原图失败: {e}"))?;
+    let img = decode_oriented(&data)?;
+    let (ow, oh) = (img.width().max(1), img.height().max(1));
+    let tw = w.min(DERIVED_MAX_DIM);
+    let th = h.min(DERIVED_MAX_DIM);
+    let filter = image::imageops::FilterType::CatmullRom;
+    let out_img = if mode == "fill" {
+        let fw = if tw == 0 { ow } else { tw }.max(1);
+        let fh = if th == 0 { oh } else { th }.max(1);
+        // 等比放大到覆盖目标尺寸后按锚点裁切（image 自带 resize_to_fill 只能居中，这里补齐全锚点）
+        let scale = (fw as f64 / ow as f64).max(fh as f64 / oh as f64);
+        let rw = ((ow as f64 * scale).ceil() as u32).max(fw);
+        let rh = ((oh as f64 * scale).ceil() as u32).max(fh);
+        let resized = img.resize_exact(rw, rh, filter);
+        let (sx, sy) = (rw - fw, rh - fh);
+        let (cx, cy) = match anchor {
+            "top" => (sx / 2, 0),
+            "bottom" => (sx / 2, sy),
+            "left" => (0, sy / 2),
+            "right" => (sx, sy / 2),
+            _ => (sx / 2, sy / 2),
+        };
+        resized.crop_imm(cx, cy, fw, fh)
+    } else {
+        let (fw, fh) = match (tw, th) {
+            (0, 0) => (ow, oh),
+            (0, h2) => (ow, ((ow as f64 * h2 as f64 / oh as f64).round() as u32).max(1)),
+            (w2, 0) => (((oh as f64 * w2 as f64 / ow as f64).round() as u32).max(1), oh),
+            (w2, h2) => (w2.max(1), h2.max(1)),
+        };
+        img.resize(fw, fh, filter)
+    };
+    let fmt = match fm {
+        "jpg" | "jpeg" => image::ImageFormat::Jpeg,
+        "png" => image::ImageFormat::Png,
+        _ => image::ImageFormat::WebP,
+    };
+    let mut buf = Vec::new();
+    let mut cur = Cursor::new(&mut buf);
+    if matches!(fmt, image::ImageFormat::Jpeg) {
+        // JPEG 按 q（1..=100）编码；PNG/WebP 使用 image crate 默认无损编码
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, q.clamp(1, 100) as u8);
+        enc.encode_image(&out_img).map_err(|e| anyhow!("派生图编码失败: {e}"))?;
+    } else {
+        out_img
+            .write_to(&mut cur, fmt)
+            .map_err(|e| anyhow!("派生图编码失败: {e}"))?;
+    }
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = cache_path.with_extension(format!("{}.tmp", now()));
+    if fs::write(&tmp, &buf).is_ok() {
+        let _ = fs::rename(&tmp, cache_path);
+    }
+    Ok(buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +368,32 @@ mod tests {
         let d = Path::new("/tmp/media");
         assert!(media_abs(d, "../../etc/passwd").is_none());
         assert!(media_abs(d, "2026/12/a.png").is_some());
+    }
+
+    #[test]
+    fn derived_sig_deterministic_and_param_sensitive() {
+        let a = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80);
+        let b = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 16);
+        let c = derived_sig("sec", "2026/a.png", 640, 480, "fill", "bottom", "webp", 80);
+        assert_ne!(a, c);
+        assert_eq!(derived_ext_mime("jpg"), ("jpg", "image/jpeg"));
+        assert_eq!(derived_ext_mime("png"), ("png", "image/png"));
+        assert_eq!(derived_ext_mime("webp"), ("webp", "image/webp"));
+    }
+
+    #[test]
+    fn decode_oriented_plain_png() {
+        let mut img = image::RgbaImage::new(4, 2);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([255, 0, 0, 255]);
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        let dec = decode_oriented(&buf).unwrap();
+        assert_eq!((dec.width(), dec.height()), (4, 2));
     }
 }
