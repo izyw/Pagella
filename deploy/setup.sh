@@ -176,9 +176,19 @@ port_used_by_other() {
 }
 
 ask_port() {
-    local label="$1" def="${2:-80}" cur=""
+    local label="$1" def="${2:-80}" cur="" prompt=""
     while :; do
-        cur="$(ask "${label}（1-65535，回车用 ${def}）" "$def")"
+        prompt="${label}（1-65535，回车用 ${def}）"
+        if ! read -r -p "${prompt}: " cur; then
+            # 输入已结束（EOF，如管道提前读完）：默认端口可用就取默认，否则明确报错，避免死循环
+            if valid_port "$def" && [ "$def" != "8787" ] && ! port_used_by_other "$def"; then
+                printf '%s' "$def"
+                return 0
+            fi
+            err "输入已结束，且端口 ${def} 不可用；请重跑并用 --http-port / --https-port 指定空闲端口"
+            exit 1
+        fi
+        [ -z "$cur" ] && cur="$def"
         if ! valid_port "$cur"; then
             warn "端口必须是 1-65535 之间的整数：${cur}"
             continue
@@ -190,7 +200,6 @@ ask_port() {
         if port_used_by_other "$cur"; then
             warn "端口 ${cur} 已被占用：$(ss -ltnpH "sport = :${cur}" 2>/dev/null | head -n 2 | tr '\n' ' ')"
             warn "请换一个空闲端口（或先停掉占用进程）"
-            def="$cur"
             continue
         fi
         printf '%s' "$cur"
@@ -198,7 +207,60 @@ ask_port() {
     done
 }
 
-if [ "$ASSUME_YES" -eq 0 ]; then
+# 交互模式且已有 .env：先决定沿用还是重填，避免先问完一堆参数再选「沿用」导致新输入白填
+ENV_DECISION=""
+if [ "$ASSUME_YES" -eq 0 ] && [ "$RECONFIGURE" -eq 0 ] && [ -f "$ENV_FILE" ]; then
+    ans="$(ask "检测到已有配置 ${ENV_FILE}：沿用(k) / 重填并覆盖(o，旧文件会备份为 .env.bak.<ts>) / 退出(q)" 'k')"
+    case "$ans" in
+        k|K|沿用) ENV_DECISION="reuse" ;;
+        o|O|覆盖) ENV_DECISION="overwrite" ;;
+        *) err "已取消"; exit 1 ;;
+    esac
+fi
+
+if [ "$ENV_DECISION" = "reuse" ]; then
+    _ev() { grep -m1 "^$1=" "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true; }
+    DOMAIN="$(_ev DOMAIN)"
+    EMAIL="$(_ev ACME_EMAIL)"
+    SITE_NAME="$(_ev PAGELLA_INIT_SITE_NAME)"
+    ADMIN_USER="$(_ev PAGELLA_INIT_ADMIN_USER)"; ADMIN_USER="${ADMIN_USER:-admin}"
+    TZ_NAME="$(_ev PAGELLA_INIT_TIMEZONE)"; TZ_NAME="${TZ_NAME:-Asia/Shanghai}"
+    # 证书/HTTPS 状态以已有 .env 的 NGINX_CONF 为准：https 模板 → 需要 HTTPS；否则保持仅 HTTP
+    case "$(_ev NGINX_CONF)" in
+        nginx-https.conf.tmpl) HTTP_ONLY=0 ;;
+        nginx.conf.tmpl) HTTP_ONLY=1 ;;
+        *)
+            if [ -f "${APP_DIR}/certbot/conf/live/${DOMAIN}/fullchain.pem" ]; then
+                HTTP_ONLY=0
+            else
+                HTTP_ONLY=1
+            fi
+            ;;
+    esac
+    # 0.9.1 之前的 .env 没有记录端口：沿用这类配置时现场确认端口（默认端口被占会自动重问）
+    _evp="$(_ev HTTP_PORT)"
+    if valid_port "$_evp"; then
+        HTTP_PORT="$_evp"
+    else
+        HTTP_PORT="$(ask_port 'Nginx HTTP 访问端口（旧 .env 未记录端口，请确认）' "$HTTP_PORT")"
+    fi
+    _evp="$(_ev HTTPS_PORT)"
+    if valid_port "$_evp"; then
+        HTTPS_PORT="$_evp"
+    elif [ "$HTTP_ONLY" -eq 0 ]; then
+        HTTPS_PORT="$(ask_port 'Nginx HTTPS 访问端口（旧 .env 未记录端口，请确认）' "$HTTPS_PORT")"
+        while [ "$HTTPS_PORT" = "$HTTP_PORT" ]; do
+            warn "HTTPS 端口不能与 HTTP 端口（${HTTP_PORT}）相同"
+            HTTPS_PORT="$(ask_port 'Nginx HTTPS 访问端口' "$HTTPS_PORT")"
+        done
+    else
+        HTTPS_PORT=443
+    fi
+    log "沿用 .env：域名 ${DOMAIN:-<未填写>}、HTTP 端口 ${HTTP_PORT}、HTTPS 端口 ${HTTPS_PORT}、$([ "$HTTP_ONLY" -eq 1 ] && echo '仅 HTTP' || echo 'HTTPS')"
+    log "如需修改域名、证书或端口，请重跑并选「覆盖(o)」"
+fi
+
+if [ "$ASSUME_YES" -eq 0 ] && [ "$ENV_DECISION" != "reuse" ]; then
     [ -z "$DOMAIN" ] && DOMAIN="$(ask '站点域名（如 blog.example.com）')"
     if [ "$CERT_FLAG_SET" -eq 0 ]; then
         ans="$(ask "是否申请 Let's Encrypt 证书并启用 HTTPS？（y=申请 / n=只部署 HTTP）" 'y')"
@@ -229,7 +291,11 @@ if [ "$ASSUME_YES" -eq 0 ]; then
     [ -z "$SITE_NAME" ] && SITE_NAME="$(ask '站点名称' '我的博客')"
     [ -z "$ADMIN_USER" ] && ADMIN_USER="$(ask '管理员用户名' 'admin')"
     if [ -z "$ADMIN_PASS" ]; then
-        ADMIN_PASS="$(ask '管理员密码（回车自动生成 24 位）')"
+        if [ -f "$ENV_FILE" ] && grep -q '^PAGELLA_INIT_ADMIN_PASS=' "$ENV_FILE"; then
+            ADMIN_PASS="$(ask '管理员密码（回车沿用现有密码）')"
+        else
+            ADMIN_PASS="$(ask '管理员密码（回车自动生成 24 位）')"
+        fi
     fi
     [ -z "$TZ_NAME" ] && TZ_NAME="$(ask '站点时区（IANA）' 'Asia/Shanghai')"
 fi
@@ -514,7 +580,13 @@ if [ -f "$ENV_FILE" ] && [ "$RECONFIGURE" -eq 0 ]; then
             ENV_WRITE=0
             log ".env 已存在且未指定新的配置参数：沿用现有 .env（如需覆盖请加 --reconfigure）"
         fi
+    elif [ "$ENV_DECISION" = "reuse" ]; then
+        ENV_WRITE=0
+        log "沿用现有 .env（不动其中的域名、邮箱、管理员密码）"
+    elif [ "$ENV_DECISION" = "overwrite" ]; then
+        ENV_WRITE=1
     else
+        # 兜底：交互模式但前面没问过（正常不会走到）
         ans="$(ask '.env 已存在：沿用(k) / 覆盖旧文件并备份为 .env.bak.<ts>(o) / 退出(q)' 'k')"
         case "$ans" in
             k|K|沿用) ENV_WRITE=0 ;;
@@ -567,6 +639,20 @@ else
     valid_port "$_env_p" && HTTPS_PORT="$_env_p"
     _env_u="$(grep -m1 '^PUBLIC_URL=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- || true)"
     [ -n "$_env_u" ] && PUBLIC_URL="$_env_u"
+    # 旧版 .env 可能还没有 HTTP_PORT / HTTPS_PORT / PUBLIC_URL 键，或端口是刚才沿用旧配置时补录的：
+    # 把本次实际使用的值写回 .env（已存在则更新、缺键则追加），否则 docker compose 会按默认 80/443
+    # 起 Nginx，与交互输入和健康检查端口不一致
+    _put_env_kv() {
+        if grep -q "^$1=" "$ENV_FILE"; then
+            sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"
+        else
+            printf '%s=%s\n' "$1" "$2" >> "$ENV_FILE"
+        fi
+    }
+    _put_env_kv HTTP_PORT "$HTTP_PORT"
+    _put_env_kv HTTPS_PORT "$HTTPS_PORT"
+    _put_env_kv PUBLIC_URL "$PUBLIC_URL"
+    chmod 600 "$ENV_FILE"
     log "沿用 .env：HTTP 端口 ${HTTP_PORT}、HTTPS 端口 ${HTTPS_PORT}、对外地址 ${PUBLIC_URL}"
 fi
 
@@ -678,24 +764,29 @@ else
         warn "HTTP 端口为 ${HTTP_PORT}（非 80）：申请 Let's Encrypt 证书仍需公网 80 能访问域名的 /.well-known/acme-challenge/；"
         warn "  请确认已有外部反代把 ${DOMAIN}:80 转发到本机 ${HTTP_PORT}，否则证书申请会失败（可先用 --no-cert 只部署 HTTP）"
     fi
-    CERT_ARGS=()
-    if [ "$ACME_STAGING" -eq 1 ]; then
-        CERT_ARGS=(--staging)
-    fi
-    set +e
-    if [ "${#CERT_ARGS[@]}" -gt 0 ]; then
-        docker compose --profile certbot run --rm certbot "${CERT_ARGS[@]}"
+    CERT_FILE="${APP_DIR}/certbot/conf/live/${DOMAIN}/fullchain.pem"
+    if [ -f "$CERT_FILE" ]; then
+        log "检测到已有证书 ${CERT_FILE}：跳过重复申请（续期见 /etc/cron.d/pagella-certbot 或手动 certbot renew）"
     else
-        docker compose --profile certbot run --rm certbot
-    fi
-    CERT_RC=$?
-    set -e
-    if [ "$CERT_RC" -ne 0 ]; then
-        err "证书申请失败（站点仍保持 HTTP 可用，可用 http://${HTTP_AUTHORITY}/ 验证）"
-        err "排查要点：域名 DNS 是否已指向本机；云安全组与防火墙是否放行 80；域名是否被拦截；"
-        err "若用了自定义 --http-port，外部 80 是否已转发到 ${HTTP_PORT}；"
-        err "也可加 --acme-staging 先试跑，或先用 --no-cert / --http-only 只部署 HTTP"
-        exit 2
+        CERT_ARGS=()
+        if [ "$ACME_STAGING" -eq 1 ]; then
+            CERT_ARGS=(--staging)
+        fi
+        set +e
+        if [ "${#CERT_ARGS[@]}" -gt 0 ]; then
+            docker compose --profile certbot run --rm certbot "${CERT_ARGS[@]}"
+        else
+            docker compose --profile certbot run --rm certbot
+        fi
+        CERT_RC=$?
+        set -e
+        if [ "$CERT_RC" -ne 0 ]; then
+            err "证书申请失败（站点仍保持 HTTP 可用，可用 http://${HTTP_AUTHORITY}/ 验证）"
+            err "排查要点：域名 DNS 是否已指向本机；云安全组与防火墙是否放行 80；域名是否被拦截；"
+            err "若用了自定义 --http-port，外部 80 是否已转发到 ${HTTP_PORT}；"
+            err "也可加 --acme-staging 先试跑，或先用 --no-cert / --http-only 只部署 HTTP"
+            exit 2
+        fi
     fi
     set_env_key "NGINX_CONF" "nginx-https.conf.tmpl"
     docker compose up -d app

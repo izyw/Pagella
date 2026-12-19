@@ -11,7 +11,8 @@
 #   - 需要预填或无人值守时，可在命令末尾追加 -- 后跟 setup.sh 选项（--domain / --email / --yes /
 #     --site-name / --admin-pass / --no-cert / --http-only / --http-port 8080 / --https-port 8443 /
 #     --public-url / --acme-staging / --mirror cn / --reconfigure 等，见 setup.sh -h）。
-#   - 中途失败或填错后，原样重跑同一条命令即可：检测到已有安装目录会跳过下载，直接进入目录续做/重配。
+#   - 中途失败或填错后，原样重跑同一条命令即可：检测到已有安装目录时，会重新下载目标版本并把
+#     脚本、Nginx 模板与 compose 文件更新进目录（保留 .env、certbot/ 与 Docker 数据卷），再执行 setup.sh。
 #   - 安装脚本会装 Docker、拉取 Docker Hub 单镜像 izyw/pagella:<ver>（应用 + Nginx 反代合一）并启动，
 #     无需手动下载、解压或上传任何文件。
 #
@@ -20,6 +21,7 @@
 #   PAGELLA_INSTALL_DIR=/opt/pagella-docker   安装目录（存放 docker-compose.yml 与 .env，需长期保留）
 #   PAGELLA_DRY_RUN=1              只下载、校验、解压并打印结果，不移动目录、不执行 setup.sh
 #   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>；测试用）
+#   PAGELLA_RAW_BASE=...           覆盖 main 分支 raw 基地址（默认 https://raw.githubusercontent.com/izyw/pagella/main；测试用）
 #   PAGELLA_SHA256=<hex>           直接指定二进制包的 SHA256（优先于 SHA256SUMS，测试用）
 #   PAGELLA_ALLOW_UNVERIFIED=1     找不到校验文件时允许跳过校验（不推荐）
 
@@ -27,7 +29,7 @@ set -euo pipefail
 
 REPO="izyw/pagella"
 DEFAULT_VERSION="0.9.1"
-RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
+RAW_BASE="${PAGELLA_RAW_BASE:-https://raw.githubusercontent.com/${REPO}/main}"
 DEFAULT_INSTALL_DIR="/opt/pagella-docker"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
 
@@ -47,7 +49,8 @@ Pagella Docker 一键安装脚本（自动安装 Docker）
 
 不带参数运行即可：下载并校验发布包后，脚本会在终端逐项询问站点域名、是否申请证书、HTTP/HTTPS 端口、
 ACME 证书邮箱、站点名称、管理员用户名与密码、时区（直接回车取默认值），随后自动完成部署（安装 Docker、
-拉镜像、起服务、申请证书、定时备份）。中途失败或填错后，原样重跑本命令即可续做（不会重新下载）。
+拉镜像、起服务、申请证书、定时备份）。中途失败或填错后，原样重跑本命令即可续做：会先把最新脚本与模板
+同步进安装目录（保留 .env、certbot 与数据卷），再继续执行。
 
 需要预填或无人值守时，在命令末尾加「--」后跟选项：
   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
@@ -148,27 +151,18 @@ fi
 log "目标版本：$VERSION"
 
 INSTALL_DIR="${PAGELLA_INSTALL_DIR:-$DEFAULT_INSTALL_DIR}"
+UPGRADE_EXISTING=0
 
-# 已有安装目录（上次安装中途失败、或重复执行一键命令）：不重新下载，直接进入已有目录执行 setup.sh 续做/重配。
-# 这样某一步填错或中途报错后，原样重跑同一条命令即可，不需要手动换命令进目录。
-if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ] && [ "${PAGELLA_DRY_RUN:-0}" != "1" ]; then
+# 已有安装目录（上次中途失败、或重复执行一键命令）：下载目标版本发布包，把脚本/模板/compose 同步进目录
+# （发布包不含 .env，也不含 certbot/ 与数据卷，故不会覆盖现有配置与数据），再执行 setup.sh 续做/重配。
+if [ "${PAGELLA_DRY_RUN:-0}" != "1" ] && [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
     if [ -f "$INSTALL_DIR/deploy/setup.sh" ] && [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
-        log "检测到已有安装目录：$INSTALL_DIR（沿用已有文件续做，不重新下载）"
-        if [ "$(id -u)" -ne 0 ]; then
-            die "请以 root 运行：curl -fsSL ... | sudo bash"
-        fi
-        cd "$INSTALL_DIR"
-        if [ -r /dev/tty ] && [ -t 0 ] 2>/dev/null; then
-            bash ./deploy/setup.sh "$@"
-        elif [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
-            bash ./deploy/setup.sh "$@" < /dev/tty
-        else
-            bash ./deploy/setup.sh "$@"
-        fi
-        exit $?
-    fi
-    die "安装目录已存在且非空，但不是 Pagella Docker 安装目录（缺少 deploy/setup.sh 或 docker-compose.yml）：$INSTALL_DIR
+        UPGRADE_EXISTING=1
+        log "检测到已有安装目录：$INSTALL_DIR（将更新脚本与模板到 ${VERSION}，保留 .env、certbot/ 与数据卷）"
+    else
+        die "安装目录已存在且非空，但不是 Pagella Docker 安装目录（缺少 deploy/setup.sh 或 docker-compose.yml）：$INSTALL_DIR
   请换一个安装目录：sudo PAGELLA_INSTALL_DIR=/opt/pagella-docker-2 bash ...；或确认后清空该目录再重跑。"
+    fi
 fi
 
 # 无参数且没有可交互终端时，提前给出明确的非交互用法（避免下载完才在 setup.sh 报缺域名）
@@ -264,6 +258,36 @@ if [ -f "$PKG_DIR/SHA256SUMS" ]; then
     ( cd "$PKG_DIR" && sha256sum -c --quiet SHA256SUMS ) || die "包内文件校验失败"
 fi
 
+# 同版本号的脚本修正不一定重新发 Release（例如 0.9.1 发布后对 deploy/setup.sh 的修复）：
+# 若 main 分支上的 setup.sh 版本号与本次目标一致且语法检查通过，优先使用 main 的版本；
+# 拉取失败或版本不一致时保留发布包内的 setup.sh，不阻塞安装。
+sync_setup_from_main() {
+    local tmp_main="$TMP/setup.main.sh" main_ver=""
+    if fetch_stdout "${RAW_BASE}/deploy/setup.sh" > "$tmp_main" 2>/dev/null && [ -s "$tmp_main" ]; then
+        main_ver="$(sed -n 's/^VERSION="\([^"]*\)".*/\1/p' "$tmp_main" | head -n 1)"
+        if [ "$main_ver" = "$VERSION" ] && bash -n "$tmp_main" 2>/dev/null; then
+            cp "$tmp_main" "$PKG_DIR/deploy/setup.sh"
+            chmod 0755 "$PKG_DIR/deploy/setup.sh"
+            # 同步更新包内 SHA256SUMS 中 setup.sh 的校验和，保持解压目录自校验一致
+            if [ -f "$PKG_DIR/SHA256SUMS" ]; then
+                _new_sum="$(sha256sum "$PKG_DIR/deploy/setup.sh" | awk '{print $1}')"
+                awk -v s="$_new_sum" '{
+                    n = $2; sub(/^\*/, "", n);
+                    if (n == "./deploy/setup.sh" || n == "deploy/setup.sh") { print s "  " $2; next }
+                    print
+                }' "$PKG_DIR/SHA256SUMS" > "$TMP/SHA256SUMS.new" && mv "$TMP/SHA256SUMS.new" "$PKG_DIR/SHA256SUMS"
+            fi
+            log "已从 main 分支同步 ${VERSION} 的 setup.sh 修正版"
+            return 0
+        fi
+        log "main 分支 setup.sh 版本（${main_ver:-未知}）与目标版本 ${VERSION} 不一致，使用发布包内版本"
+    else
+        warn "无法读取 main 分支的 setup.sh，使用发布包内版本"
+    fi
+    return 0
+}
+sync_setup_from_main
+
 if [ "${PAGELLA_DRY_RUN:-0}" = "1" ]; then
     log "DRY-RUN：下载、校验、解压均通过（版本 $VERSION，包目录 $PKG_DIR）"
     log "DRY-RUN：实际安装会移入 $INSTALL_DIR 并执行 deploy/setup.sh $*"
@@ -276,14 +300,22 @@ fi
 if [ "$(id -u)" -ne 0 ]; then
     die "请以 root 运行：curl -fsSL ... | sudo bash -s -- ..."
 fi
-if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
-    die "安装目录已存在且非空：$INSTALL_DIR（不是 Pagella Docker 安装目录）
+if [ "$UPGRADE_EXISTING" -eq 1 ]; then
+    # 发布包内不含 .env / certbot / 数据卷目录；整包同步可保证 setup.sh、entrypoint、Nginx 模板、
+    # docker-compose.yml、Dockerfile 与二进制互相匹配，避免旧脚本 + 新镜像混跑
+    cp -a "$PKG_DIR/." "$INSTALL_DIR/"
+    chmod 0755 "$INSTALL_DIR/deploy/setup.sh" "$INSTALL_DIR/deploy/docker-entrypoint.sh" 2>/dev/null || true
+    log "已更新安装目录中的脚本与模板到 ${VERSION}（保留 .env、certbot/ 与数据卷）"
+else
+    if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
+        die "安装目录已存在且非空：$INSTALL_DIR（不是 Pagella Docker 安装目录）
   请换一个安装目录（PAGELLA_INSTALL_DIR），或确认后清空该目录再重跑。"
+    fi
+    mkdir -p "$(dirname "$INSTALL_DIR")"
+    mv "$PKG_DIR" "$INSTALL_DIR"
+    chmod 0755 "$INSTALL_DIR/deploy/setup.sh" "$INSTALL_DIR/deploy/docker-entrypoint.sh" 2>/dev/null || true
+    log "安装目录：$INSTALL_DIR"
 fi
-mkdir -p "$(dirname "$INSTALL_DIR")"
-mv "$PKG_DIR" "$INSTALL_DIR"
-chmod 0755 "$INSTALL_DIR/deploy/setup.sh" "$INSTALL_DIR/deploy/docker-entrypoint.sh" 2>/dev/null || true
-log "安装目录：$INSTALL_DIR"
 
 # ---------------------------------------------------------------------------
 # 6) 交给 deploy/setup.sh 完成部署（交互提示优先从终端读取，避免管道 stdin 已到 EOF）

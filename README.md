@@ -87,7 +87,7 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 
 脚本会依次：查最新的 Release → 下载发布包（优先 `.tar.xz`，无 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 询问站点域名、是否申请证书、端口、邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS（选 `n` 不申请证书则只起 HTTP）→ 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。
 
-中途某一步填错或失败了，**原样重跑同一条命令**即可：脚本检测到已有 `/opt/pagella-docker` 会跳过下载，直接进入续做/重新配置（已有 `.env` 会问沿用还是备份后覆盖，数据卷不动）。
+中途某一步填错或失败了，**原样重跑同一条命令**即可：脚本检测到已有 `/opt/pagella-docker` 会重新下载目标版本，把 `deploy/` 脚本、Nginx 模板与 `docker-compose.yml` 更新进目录（保留 `.env`、`certbot/` 与数据卷），再继续执行。终端会先问已有 `.env` 是**沿用(k)** 还是**重填并覆盖(o，旧文件备份为 `.env.bak.<时间戳>`)**；选沿用且旧 `.env` 没记录端口（0.9.1 之前的版本）时，会现场确认 HTTP/HTTPS 端口，默认端口被占用会自动重问。
 
 **80/443 已被占用（例如机器上已有 1Panel 的 OpenResty）**：交互询问端口时直接填空闲端口，或在命令行指定：
 
