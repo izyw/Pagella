@@ -306,7 +306,16 @@ fn init_tracing(cfg: &Config) {
     pagella_web::set_access_sink(tx.clone());
     let _ = std::thread::Builder::new().name("pagella-log".into()).spawn(move || {
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-        while let Ok(first) = rx.recv() {
+        loop {
+            let first = match rx.recv_timeout(std::time::Duration::from_secs(2)) {
+                Ok(first) => first,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // 空闲等待到点：响应全进程空闲堆回收请求，把本线程上释放的日志缓冲页归还系统。
+                    let _ = pagella_web::reclaim_if_requested();
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             buf.clear();
             buf.extend_from_slice(&first);
             // 能合并多少算多少，减少 write/flush 系统调用
@@ -323,6 +332,8 @@ fn init_tracing(cfg: &Config) {
                 break;
             }
             let _ = out.flush();
+            // 持续有日志时也响应全进程空闲堆回收（每次只读一个原子变量）。
+            let _ = pagella_web::reclaim_if_requested();
         }
     });
     let builder = tracing_subscriber::fmt()
@@ -1158,7 +1169,23 @@ async fn cmd_import(cfg: &Config, args: ImportArgs) -> Result<()> {
     Ok(())
 }
 
+/// mimalloc 运行期选项调优（0.8.2，进程启动最早时机调用一次，此时尚未创建工作线程）：
+/// - `purge_delay = 0`：空闲页使用后立即 purge（默认延迟 1000ms），压测实测峰值内存下降；
+/// - `arena_eager_commit = 0`：arena 页按需提交，不再一次性整块提交预留区。
+/// 选项编号取自 mimalloc v3 `mi_option_e` 枚举顺序（libmimalloc-sys 0.1.49 把实验选项
+/// 刻意未导出为 Rust 常量，仅提供 `mi_option_set(option, value)` 数值接口）：
+/// 4 = arena_eager_commit，15 = purge_delay。
+fn tune_allocator() {
+    const MI_OPTION_ARENA_EAGER_COMMIT: libmimalloc_sys::mi_option_t = 4;
+    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+        libmimalloc_sys::mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+    }
+}
+
 fn main() {
+    tune_allocator();
     let cli = Cli::parse();
     let cfg_path = resolve_config(&cli.config);
     // `server.workers`（0=自动=CPU 核数）真正生效：按配置构建多线程运行时，而不是恒用默认核数。

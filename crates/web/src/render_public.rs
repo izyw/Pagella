@@ -12,7 +12,7 @@ use pagella_core::util::{fmt_rfc3339, fmt_rss, ip_prefix, now, tz_parse};
 use pagella_core::version::{APP_VERSION, RENDERER_VERSION};
 use pagella_theme::ThemeRuntime;
 
-use crate::cache::{CacheOutcome, CachedResponse, KeyBuf};
+use crate::cache::{CacheBucket, CacheOutcome, CachedResponse, KeyBuf, LIST_GROUP};
 use crate::http_util::csp_with_nonce;
 use crate::site_ext;
 use crate::AppState;
@@ -634,14 +634,34 @@ fn flatten_comments(mut list: Vec<Comment>, content_author_id: i64) -> Vec<Value
     out
 }
 
-/// 缓存键的评论变体（直接写入键缓冲，不分配中间 String）：
-/// - 内容页：按该内容的评论版本号失效（版本号按 2 秒窗口去抖，评论增删审后最多滞后 2 秒生效）；
-/// - 列表页（首页/分类/标签/归档）：按 5 秒时间桶失效（卡片上的评论数最多滞后 5 秒，与静态页口径一致）；
-/// - 其它（如 404）：固定值（所有 404 共享同一个缓存键）。
-fn write_cache_variant(st: &AppState, route: &Route, out: &mut impl std::fmt::Write) {
+/// 路由所属缓存桶（`/healthz` 分桶统计口径）：
+/// 列表页（首页/分类/标签/作者/类型归档/术语归档/归档）→ `List`；
+/// 其余（文章/页面/自定义类型单篇/404）→ `Post`；搜索走独立缓存（`Search`）。
+pub fn route_cache_bucket(route: &Route) -> CacheBucket {
+    match route {
+        Route::Home { .. }
+        | Route::Category { .. }
+        | Route::Tag { .. }
+        | Route::Author { .. }
+        | Route::TypeArchive { .. }
+        | Route::TaxTerm { .. }
+        | Route::Archives { .. }
+        | Route::Year { .. }
+        | Route::Month { .. } => CacheBucket::List,
+        _ => CacheBucket::Post,
+    }
+}
+
+/// 写缓存键的版本后缀并返回该键登记的失效组（内容页=内容 id；列表/单篇/404 共用 `LIST_GROUP`=0）：
+/// - 内容页：`c{评论版本}`（按该内容 2 秒去抖；版本推进时主动失效旧键）；
+/// - 列表页：`l{列表版本}`（评论写入 / 浏览计数落盘后 2 秒去抖递增；版本推进时清空列表缓存，
+///   取代 0.8.1 的 `l{now()/5}` 时间桶——低频站列表页不再每 5 秒换键、命中率不再恒为 0）；
+/// - 其它（404、按 slug 的自定义单篇等）：固定 `c0`（随列表版本推进一并失效）。
+fn write_cache_variant(st: &AppState, route: &Route, out: &mut impl std::fmt::Write) -> i64 {
     match route {
         Route::ByPath { id, .. } | Route::PostById { id, .. } if *id > 0 => {
             let _ = write!(out, "c{}", st.comment_ver(*id));
+            *id
         }
         Route::Home { .. }
         | Route::Category { .. }
@@ -652,39 +672,22 @@ fn write_cache_variant(st: &AppState, route: &Route, out: &mut impl std::fmt::Wr
         | Route::Archives { .. }
         | Route::Year { .. }
         | Route::Month { .. } => {
-            let _ = write!(out, "l{}", now() / 5);
+            let _ = write!(out, "l{}", st.list_cache_ver());
+            LIST_GROUP
         }
         _ => {
             let _ = out.write_str("c0");
+            LIST_GROUP
         }
     }
 }
 
-fn note_cache_stat(st: &AppState, outcome: CacheOutcome) -> &'static str {
-    match outcome {
-        CacheOutcome::Hit => {
-            st.stats
-                .cache_hits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            "hit"
-        }
-        CacheOutcome::Miss => {
-            st.stats
-                .cache_misses
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            "miss"
-        }
-        CacheOutcome::Wait => {
-            st.stats
-                .cache_waits
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            "wait"
-        }
-    }
+fn note_cache_stat(st: &AppState, bucket: CacheBucket, outcome: CacheOutcome) -> &'static str {
+    st.cache.stats().note(bucket, outcome)
 }
 
 /// 渲染一个公开路由（命中缓存则直接返回 `Arc<CachedResponse>`，零深拷贝）。
-/// 搜索走独立短期结果缓存（30s TTL + br）。
+/// 搜索走独立结果缓存（容量淘汰、随 epoch 失效 + br，0.8.2 起无固定 TTL）。
 pub async fn render_route(
     st: &Arc<AppState>,
     route: &Route,
@@ -747,7 +750,7 @@ async fn render_route_inner(
                 );
             });
             if let Some(res) = st.cache.peek_search(kb.as_str()).await {
-                let status = note_cache_stat(st, CacheOutcome::Hit);
+                let status = note_cache_stat(st, CacheBucket::Search, CacheOutcome::Hit);
                 return Ok((res, status));
             }
             let rc2 = match rc {
@@ -766,22 +769,24 @@ async fn render_route_inner(
                 })
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let status = note_cache_stat(st, outcome);
+            let status = note_cache_stat(st, CacheBucket::Search, outcome);
             return Ok((res, status));
         }
         if route.is_cacheable() {
+            let bucket = route_cache_bucket(route);
+            let prefix = if bucket == CacheBucket::List { 'l' } else { 'p' };
             st.with_site(|site| {
-                let _ = write!(kb, "p:{}:{}:{}:", site.epoch(), RENDERER_VERSION, site.theme_str());
+                let _ = write!(kb, "{prefix}:{}:{}:{}:", site.epoch(), RENDERER_VERSION, site.theme_str());
             });
             let _ = route.write_canonical_path(&mut kb);
             let _ = kb.write_str(":-:");
-            write_cache_variant(st, route, &mut kb);
+            let group = write_cache_variant(st, route, &mut kb);
             if st.plugins.has_hook("filter.query_args") {
                 let qv = query_variant(st, route).await;
                 let _ = kb.write_str(&qv);
             }
             if let Some(res) = st.cache.peek(kb.as_str()).await {
-                let status = note_cache_stat(st, CacheOutcome::Hit);
+                let status = note_cache_stat(st, bucket, CacheOutcome::Hit);
                 return Ok((res, status));
             }
             let rc2 = match rc {
@@ -800,7 +805,11 @@ async fn render_route_inner(
                 })
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
-            let status = note_cache_stat(st, outcome);
+            if outcome != CacheOutcome::Hit {
+                // 新条目登记到失效组：版本推进时精确移除旧键（0.8.2；未命中的等待者不重复登记）。
+                st.cache.register_key(group, kb.as_str());
+            }
+            let status = note_cache_stat(st, bucket, outcome);
             return Ok((res, status));
         }
     }
@@ -813,6 +822,10 @@ async fn render_route_inner(
         }
     };
     let c = render_uncached(st, route, rc_ref, allow_cache).await?;
+    st.cache
+        .stats()
+        .bypass
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Ok((Arc::new(c), "bypass"))
 }
 
@@ -1315,7 +1328,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            // 浏览器侧 no-store（不落盘）；服务端由 render_route 放进 30s TTL 的搜索结果缓存，并生成 br 压缩体
+            // 浏览器侧 no-store（不落盘）；服务端由 render_route 放进独立的搜索结果缓存（随 epoch 失效），并生成 br 压缩体
             Ok(CachedResponse::html(200, html, "no-store", Some(&csp), rc.br && st.cfg.cache.static_br))
         }
         Route::NotFound => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
@@ -2341,9 +2354,10 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         .is_ok();
     // 启动迁移后 schema 不再变化：直接用启动快照，省一次 PRAGMA user_version 查询。
     let schema = st.schema_version;
-    let entries = st.cache.entry_count();
-    let hits = st.stats.cache_hits.load(std::sync::atomic::Ordering::Relaxed);
-    let misses = st.stats.cache_misses.load(std::sync::atomic::Ordering::Relaxed);
+    let (post_entries, post_bytes, list_entries, list_bytes) = st.cache.bucket_sizes();
+    let entries = post_entries + list_entries;
+    let cs = st.cache.stats();
+    let (hits, misses, waits, evictions, expired, bypass) = cs.totals();
     let rate = if hits + misses > 0 {
         (hits as f64) / ((hits + misses) as f64)
     } else {
@@ -2358,7 +2372,20 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         .collect();
     let (mem_events, mem_login_fails, mem_pending_2fa) = st.mem_stats();
     let comment_vers = st.comment_vers.read().unwrap_or_else(|e| e.into_inner()).len();
-    let cache_waits = st.stats.cache_waits.load(std::sync::atomic::Ordering::Relaxed);
+    // 分桶原始计数（0.8.2 观测补全）：hits/misses/waits 为该桶来源；evictions=容量淘汰，expired=TTL 过期。
+    let bucket_json = |b: &crate::cache::BucketCounters, entries: u64, bytes: u64| {
+        json!({
+            "entries": entries,
+            "weighted_bytes": bytes,
+            "hits": b.hits.load(std::sync::atomic::Ordering::Relaxed),
+            "misses": b.misses.load(std::sync::atomic::Ordering::Relaxed),
+            "waits": b.waits.load(std::sync::atomic::Ordering::Relaxed),
+            "evictions": b.evictions.load(std::sync::atomic::Ordering::Relaxed),
+            "expired": b.expired.load(std::sync::atomic::Ordering::Relaxed),
+        })
+    };
+    let search_entries = st.cache.search_entry_count();
+    let search_bytes = st.cache.search_weighted_size();
     let mut v = json!({
         "status": if db_ok { "ok" } else { "degraded" },
         "version": APP_VERSION,
@@ -2368,15 +2395,24 @@ pub async fn render_healthz(st: &Arc<AppState>) -> Value {
         "db": if db_ok { "ok" } else { "error" },
         "cache_entries": entries,
         "cache_hit_rate": (rate * 1000.0).round() / 1000.0,
-        "cache_waits": cache_waits,
+        "cache_hits": hits,
+        "cache_misses": misses,
+        "cache_waits": waits,
+        "cache_bypass": bypass,
+        "cache_evictions": evictions,
+        "cache_expired": expired,
         "cache_weighted_bytes": st.cache.weighted_size(),
         "cache_max_bytes": st.cache.max_bytes(),
-        "search_entries": st.cache.search_entry_count(),
-        "search_weighted_bytes": st.cache.search_weighted_size(),
+        "cache_post": bucket_json(&cs.post, post_entries, post_bytes),
+        "cache_list": bucket_json(&cs.list, list_entries, list_bytes),
+        "cache_search": bucket_json(&cs.search, search_entries, search_bytes),
+        "search_entries": search_entries,
+        "search_weighted_bytes": search_bytes,
         "mem_events": mem_events,
         "mem_login_fails": mem_login_fails,
         "mem_pending_2fa": mem_pending_2fa,
         "comment_vers": comment_vers,
+        "list_ver": st.list_cache_ver(),
         "uptime_sec": now() - st.started_at,
         "content_types": site_ext::regs().content_types.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
         "taxonomies": site_ext::regs().taxonomies.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),

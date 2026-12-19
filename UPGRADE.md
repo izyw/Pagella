@@ -30,6 +30,22 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.8.1 → 0.8.2：内存与缓存命中优化（无数据库迁移 / 新增一个可选配置）
+
+数据库 schema 仍为 6、主题接口 1、插件接口 1、目录结构不变；`pagella --version` 为 `0.8.2`。属于普通 PATCH 升级，替换二进制或镜像并重启即可，建议升级前照例 `pagella backup`。
+
+- **无需迁移 / 旧配置原样可用**：首启不会执行新迁移脚本。新增一个可选配置 `[cache] render_max_concurrency = 0`（不写即默认 0）：`0` = 自动（工作线程数（`server.workers`，自动时为 CPU 核数）× 2，夹在 2..=16），也可显式指定 1..=256 限制同时渲染的页数；一般无需设置。
+- **内存行为**：
+  - 分配器（mimalloc）改为脏页立即归还（`purge_delay = 0`、`arena_eager_commit = 0`）；服务空闲约 30 秒触发一次全工作线程堆回收，持续有流量时每 60 秒回收工作线程堆。这只影响进程的 RSS，不改变任何页面或接口行为。
+  - 缓存中的 HTML 与 br 压缩体按实际长度占用（不再按预留容量计重），同样 `cache_max_bytes` 下能装的页面更多、峰值内存更低。
+- **缓存行为（会影响观测数字，页面内容不变）**：
+  - 列表页（首页、分类、标签、作者、归档等）缓存不再按 5 秒时间桶过期，改为事件驱动：评论写入 / 浏览计数落盘（或后台改内容、改设置）后最多 2 秒内整体失效并重建，期间列表页稳定命中。静态页模式与此无关。
+  - 搜索缓存取消 30 秒固定过期，改为随内容 epoch 失效并按容量（16MB）淘汰。
+  - 评论 / 列表内容变化时主动移除对应的旧缓存条目（不再等容量淘汰）；因此 `/healthz` 的 `cache_evictions` 只统计容量淘汰，`cache_expired` 只统计过期。
+  - `/healthz` 新增原始计数与分桶：`cache_hits / cache_misses / cache_waits / cache_bypass / cache_evictions / cache_expired`、`cache_post / cache_list / cache_search`（各含 `entries / weighted_bytes / hits / misses / waits / evictions / expired`）、`list_ver`；原有 `cache_entries / cache_hit_rate / cache_waits / search_entries / comment_vers` 等字段保留。
+- **Docker**：换镜像 `izyw/pagella:0.8.2` 后重建容器即可。
+- **裸机**：替换 `/opt/pagella/bin/pagella` 后 `sudo systemctl restart pagella`。
+
 ## 0.8.0 → 0.8.1：性能优化版（无数据库迁移 / 无配置变化）
 
 数据库 schema 仍为 6、主题接口 1、插件接口 1、目录结构与配置字段完全不变；`pagella --version` 为 `0.8.1`。属于普通 PATCH 升级，按上文「PATCH 升级」替换二进制或镜像并重启即可，建议升级前照例 `pagella backup`。

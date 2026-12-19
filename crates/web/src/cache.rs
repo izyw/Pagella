@@ -1,7 +1,16 @@
 //! 页面缓存（§13）：moka 字节计权，value 内含 raw 与 br 两份 body。
+//!
+//! 0.8.2 内存与命中率优化：
+//! - 计重与真实占用对齐：br 缓冲按压缩结果分配并在结尾收紧容量，raw 体进 `Bytes` 前收紧多余容量，
+//!   缓存条目权重按收紧后的实际长度累计（旧实现按 raw/2 预留 br 缓冲，容量可达实际结果的 2–6 倍）；
+//! - 分桶统计（post / list / search）与淘汰监听（moka eviction listener），`/healthz` 输出原始计数；
+//! - 版本变化后的主动失效：缓存键在入缓存时登记（文章按内容 id、列表页统一一组），
+//!   评论/列表版本推进时精确 `invalidate` 旧键，不再等容量淘汰。
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
 use axum::http::{HeaderName, HeaderValue};
@@ -62,6 +71,47 @@ impl std::fmt::Write for KeyBuf {
     }
 }
 
+/// 进入缓存前的响应体类型：`String` / `Vec<u8>` 先收紧多余容量再零拷贝转为 `Bytes`。
+/// 模板渲染输出等缓冲的 capacity 常明显大于 len，若不收紧会在缓存中按 capacity 长期驻留。
+pub trait IntoShrunkBytes {
+    fn into_shrunk_bytes(self) -> Bytes;
+}
+
+/// 仅在余量超过 1/8 且大于 256 字节时收紧（小余量不值得一次重分配与拷贝）。
+fn shrink_vec(v: Vec<u8>) -> Vec<u8> {
+    if v.capacity() > v.len() + (v.len() >> 3) + 256 {
+        let mut v = v;
+        v.shrink_to_fit();
+        v
+    } else {
+        v
+    }
+}
+
+impl IntoShrunkBytes for String {
+    fn into_shrunk_bytes(self) -> Bytes {
+        Bytes::from(shrink_vec(self.into_bytes()))
+    }
+}
+
+impl IntoShrunkBytes for Vec<u8> {
+    fn into_shrunk_bytes(self) -> Bytes {
+        Bytes::from(shrink_vec(self))
+    }
+}
+
+impl IntoShrunkBytes for &'static str {
+    fn into_shrunk_bytes(self) -> Bytes {
+        Bytes::from_static(self.as_bytes())
+    }
+}
+
+impl IntoShrunkBytes for Bytes {
+    fn into_shrunk_bytes(self) -> Bytes {
+        self
+    }
+}
+
 /// 缓存单测可用的统一响应结构。
 /// 0.8.1：响应头在缓存条目创建时一次性解析为 `HeaderName/HeaderValue`（并预生成 Content-Type/ETag
 /// 的头值），命中路径每次应答只做引用计数克隆，不再逐请求解析/校验头部字符串。
@@ -82,7 +132,7 @@ impl CachedResponse {
     pub fn new(
         status: u16,
         content_type: &str,
-        body: impl Into<Bytes>,
+        body: impl IntoShrunkBytes,
         headers: Vec<(String, String)>,
         br_enabled: bool,
     ) -> Self {
@@ -99,7 +149,7 @@ impl CachedResponse {
     pub fn rebuild_body(
         status: u16,
         content_type: &str,
-        body: impl Into<Bytes>,
+        body: impl IntoShrunkBytes,
         headers: Vec<(HeaderName, HeaderValue)>,
         br_enabled: bool,
     ) -> Self {
@@ -109,11 +159,11 @@ impl CachedResponse {
     fn from_parsed(
         status: u16,
         content_type: &str,
-        body: impl Into<Bytes>,
+        body: impl IntoShrunkBytes,
         headers: Vec<(HeaderName, HeaderValue)>,
         br_enabled: bool,
     ) -> Self {
-        let body: Bytes = body.into();
+        let body: Bytes = body.into_shrunk_bytes();
         let etag = etag_of(&body);
         let body_br = if br_enabled && body.len() >= 256 {
             Bytes::from(compress_br(&body, dynamic_br_quality(body.len())))
@@ -201,8 +251,13 @@ pub fn dynamic_br_quality(input_len: usize) -> u32 {
     }
 }
 
+/// 压缩输出容量初始估算：常见中文站 HTML 的 br 输出约为 raw 的 12–25%，按 1/8 起步，
+/// 小输入至少 64 字节、大输入封顶 32KB；结束后 `shrink_to_fit` 收紧到实际长度。
+/// （0.8.1 及以前按 `raw / 2 + 32` 预留：126KB 文章页 br 实际 15.6KB 却占 63.4KB 容量，
+/// 容量又不会被 moka 权重计入，缓存写满 64MB 时实际多占约 50MB。）
 pub fn compress_br(data: &[u8], quality: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() / 2 + 32);
+    let cap = (data.len() / 8).clamp(64, 32 * 1024);
+    let mut out = Vec::with_capacity(cap);
     {
         let mut w = brotli::CompressorWriter::new(&mut out, 4096, quality, lgwin_for(data.len()));
         use std::io::Write;
@@ -213,22 +268,110 @@ pub fn compress_br(data: &[u8], quality: u32) -> Vec<u8> {
             return Vec::new();
         }
     }
+    out.shrink_to_fit();
     out
 }
 
-/// 搜索结果缓存：短 TTL + 独立容量上限，命中后免 FTS/LIKE 查询与模板渲染，并可返回 br 压缩体。
-/// 响应头仍为 `Cache-Control: no-store`（浏览器不缓存），这里只是服务端对相同查询的短期结果缓存。
-pub const SEARCH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// 搜索结果缓存：独立容量上限，命中后免 FTS/LIKE 查询与模板渲染，并可返回 br 压缩体。
+/// 响应头仍为 `Cache-Control: no-store`（浏览器不缓存），这里只是服务端对相同查询的结果缓存。
+/// 0.8.2 去掉原来的 30 秒 TTL：键已含内容 epoch（内容/设置变更即换键并随 `clear()` 清空），
+/// 固定 TTL 只会让热点查询每 30 秒必然未命中一次；改由容量淘汰控制上限。
 pub const SEARCH_CACHE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// moka 页面缓存。
-pub struct PageCache {
-    inner: moka::future::Cache<String, Arc<CachedResponse>>,
-    search: moka::future::Cache<String, Arc<CachedResponse>>,
-    max_bytes: u64,
+/// 缓存桶：文章/其它页（post）、列表页（list）、搜索（search）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CacheBucket {
+    Post,
+    List,
+    Search,
 }
 
-/// 取缓存结果的三种来源（指标口径）：
+impl CacheBucket {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CacheBucket::Post => "post",
+            CacheBucket::List => "list",
+            CacheBucket::Search => "search",
+        }
+    }
+}
+
+/// 单桶计数（hits/misses/waits 由请求路径记录；evictions/expired 由 moka 淘汰监听记录）。
+#[derive(Default)]
+pub struct BucketCounters {
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
+    pub waits: AtomicU64,
+    /// 容量淘汰（RemovalCause::Size）。
+    pub evictions: AtomicU64,
+    /// TTL 过期（RemovalCause::Expired）。
+    pub expired: AtomicU64,
+}
+
+/// 缓存统计：按桶计数 + 绕过缓存的渲染计数（`/healthz` 输出）。
+#[derive(Default)]
+pub struct CacheStats {
+    pub post: BucketCounters,
+    pub list: BucketCounters,
+    pub search: BucketCounters,
+    /// 未经缓存直接渲染的请求计数（allow_cache=false 静态重建、关闭 html_cache、非缓存路由等）。
+    pub bypass: AtomicU64,
+}
+
+impl CacheStats {
+    pub fn bucket(&self, b: CacheBucket) -> &BucketCounters {
+        match b {
+            CacheBucket::Post => &self.post,
+            CacheBucket::List => &self.list,
+            CacheBucket::Search => &self.search,
+        }
+    }
+
+    /// 记录一次缓存查询结果并返回访问日志用的状态字符串（hit / miss / wait）。
+    pub fn note(&self, b: CacheBucket, outcome: CacheOutcome) -> &'static str {
+        let c = self.bucket(b);
+        match outcome {
+            CacheOutcome::Hit => {
+                c.hits.fetch_add(1, Ordering::Relaxed);
+                "hit"
+            }
+            CacheOutcome::Miss => {
+                c.misses.fetch_add(1, Ordering::Relaxed);
+                "miss"
+            }
+            CacheOutcome::Wait => {
+                c.waits.fetch_add(1, Ordering::Relaxed);
+                "wait"
+            }
+        }
+    }
+
+    /// 汇总所有桶：(hits, misses, waits, evictions, expired, bypass)。
+    pub fn totals(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let load = |c: &BucketCounters| {
+            (
+                c.hits.load(Ordering::Relaxed),
+                c.misses.load(Ordering::Relaxed),
+                c.waits.load(Ordering::Relaxed),
+                c.evictions.load(Ordering::Relaxed),
+                c.expired.load(Ordering::Relaxed),
+            )
+        };
+        let (h1, m1, w1, e1, x1) = load(&self.post);
+        let (h2, m2, w2, e2, x2) = load(&self.list);
+        let (h3, m3, w3, e3, x3) = load(&self.search);
+        (
+            h1 + h2 + h3,
+            m1 + m2 + m3,
+            w1 + w2 + w3,
+            e1 + e2 + e3,
+            x1 + x2 + x3,
+            self.bypass.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// 缓存结果的三种来源（指标口径）：
 /// - `Hit`：调用前条目已在缓存中；
 /// - `Miss`：本次调用执行了 `init`（渲染/查询）；
 /// - `Wait`：同 key 已有请求在执行 `init`，本次调用等待并复用了它的结果（单飞等待者）。
@@ -284,6 +427,7 @@ where
 }
 
 /// 单条缓存实际占用估算：key + 响应结构/头部/ETag/Content-Type + 原始体 + br 压缩体 + 固定开销。
+/// raw 与 br 缓冲在入缓存前已收紧容量（见 `IntoShrunkBytes` / `compress_br`），长度即实际占用。
 /// 旧实现只计 `body_raw + body_br + 64`，漏掉 key（含 epoch/主题/查询串）、响应头（CSP 等）与
 /// Vec/HashMap 桶开销；攻击者用大量不同查询串/路径时实际内存可明显超出 64MB 上限。
 pub fn cache_entry_weight(key: &str, v: &CachedResponse) -> u32 {
@@ -303,20 +447,83 @@ pub fn cache_entry_weight(key: &str, v: &CachedResponse) -> u32 {
     total.min(u32::MAX as usize) as u32
 }
 
+/// 列表页缓存键的失效组编号（内容 id 恒为正数，不与文章页分组冲突）。
+pub const LIST_GROUP: i64 = 0;
+/// 键登记表上限：超过后整体清空（只丢失「主动失效」优化，键本身带版本号仍不可达旧条目）。
+const KEY_REGISTRY_MAX: usize = 16_384;
+/// 单个分组最多登记的键数（同一内容在启用 `filter.query_args` 插件时可能有多个查询变体）。
+const GROUP_KEYS_MAX: usize = 16;
+
+#[derive(Default)]
+struct KeyRegistry {
+    groups: HashMap<i64, Vec<String>>,
+    total: usize,
+}
+
+/// moka 页面缓存。
+pub struct PageCache {
+    inner: Arc<moka::future::Cache<String, Arc<CachedResponse>>>,
+    search: Arc<moka::future::Cache<String, Arc<CachedResponse>>>,
+    max_bytes: u64,
+    stats: Arc<CacheStats>,
+    keys: Mutex<KeyRegistry>,
+}
+
 impl PageCache {
     pub fn new(max_bytes: u64) -> Self {
         let mb = max_bytes.max(1024 * 1024);
+        let stats = Arc::new(CacheStats::default());
         let weigher = |k: &String, v: &Arc<CachedResponse>| -> u32 { cache_entry_weight(k, v) };
-        let inner = moka::future::Cache::builder()
-            .weigher(weigher)
-            .max_capacity(mb)
-            .build();
-        let search = moka::future::Cache::builder()
-            .weigher(weigher)
-            .max_capacity(SEARCH_CACHE_MAX_BYTES)
-            .time_to_live(SEARCH_CACHE_TTL)
-            .build();
-        PageCache { inner, search, max_bytes: mb }
+
+        let stats_main = stats.clone();
+        let inner = Arc::new(
+            moka::future::Cache::<String, Arc<CachedResponse>>::builder()
+                .weigher(weigher)
+                .max_capacity(mb)
+                .eviction_listener(move |k: Arc<String>, _v: Arc<CachedResponse>, cause: moka::notification::RemovalCause| {
+                    // 键前缀区分桶：`l:` 列表页，其余为 post（文章/其它页）
+                    let b = if k.starts_with("l:") { &stats_main.list } else { &stats_main.post };
+                    match cause {
+                        moka::notification::RemovalCause::Size => {
+                            b.evictions.fetch_add(1, Ordering::Relaxed);
+                        }
+                        moka::notification::RemovalCause::Expired => {
+                            b.expired.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                })
+                .build(),
+        );
+        let stats_search = stats.clone();
+        let search = Arc::new(
+            moka::future::Cache::<String, Arc<CachedResponse>>::builder()
+                .weigher(weigher)
+                .max_capacity(SEARCH_CACHE_MAX_BYTES)
+                .eviction_listener(move |_k: Arc<String>, _v: Arc<CachedResponse>, cause: moka::notification::RemovalCause| {
+                    match cause {
+                        moka::notification::RemovalCause::Size => {
+                            stats_search.search.evictions.fetch_add(1, Ordering::Relaxed);
+                        }
+                        moka::notification::RemovalCause::Expired => {
+                            stats_search.search.expired.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => {}
+                    }
+                })
+                .build(),
+        );
+        PageCache {
+            inner,
+            search,
+            max_bytes: mb,
+            stats,
+            keys: Mutex::new(KeyRegistry::default()),
+        }
+    }
+
+    pub fn stats(&self) -> &CacheStats {
+        &self.stats
     }
 
     /// 热路径快速命中检查：只做一次 moka 读取，不创建未命中初始化闭包。
@@ -342,7 +549,7 @@ impl PageCache {
         get_or_try_in(&self.inner, key, init).await
     }
 
-    /// 搜索结果缓存（30 秒 TTL）：同查询并发单飞。返回 (值, 来源: hit / miss / wait)。
+    /// 搜索结果缓存：同查询并发单飞。返回 (值, 来源: hit / miss / wait)。
     pub async fn get_or_try_search<F, Fut>(
         &self,
         key: &str,
@@ -355,6 +562,65 @@ impl PageCache {
         get_or_try_in(&self.search, key, init).await
     }
 
+    /// 登记已入缓存的页面键（只在未命中渲染完成后调用）：供版本推进时精确失效旧条目。
+    /// 分组：文章/页面按内容 id，列表页统一 `LIST_GROUP`，其它（404 等）为 0。
+    pub fn register_key(&self, group: i64, key: &str) {
+        let mut g = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        if g.total >= KEY_REGISTRY_MAX {
+            g.groups.clear();
+            g.total = 0;
+        }
+        let removed = {
+            let e = g.groups.entry(group).or_default();
+            if e.iter().any(|k| k == key) {
+                return;
+            }
+            // 单组异常多的查询变体：丢弃旧登记（旧键仍含版本号不可达，最多留待容量淘汰）
+            let removed = if e.len() >= GROUP_KEYS_MAX {
+                let n = e.len();
+                e.clear();
+                n
+            } else {
+                0
+            };
+            e.push(key.to_string());
+            removed
+        };
+        g.total = g.total.saturating_add(1).saturating_sub(removed);
+    }
+
+    /// 主动失效某分组登记的全部键（旧版本的页面/列表条目），释放内存并避免继续占容量。
+    /// moka 的 `invalidate` 是异步方法：在有 tokio 运行时的调用点（请求/维护任务）派生一个小任务
+    /// 逐键移除；没有运行时（纯同步上下文）时仅丢弃登记，旧键因含旧版本号已不可达，等容量淘汰。
+    pub fn invalidate_group(&self, group: i64) {
+        let keys = {
+            let mut g = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+            match g.groups.remove(&group) {
+                Some(v) => {
+                    g.total = g.total.saturating_sub(v.len());
+                    v
+                }
+                None => return,
+            }
+        };
+        if keys.is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner = self.inner.clone();
+            handle.spawn(async move {
+                for k in keys {
+                    inner.invalidate(k.as_str()).await;
+                }
+            });
+        }
+    }
+
+    /// 列表页版本推进：失效全部列表缓存条目。
+    pub fn invalidate_list(&self) {
+        self.invalidate_group(LIST_GROUP);
+    }
+
     pub fn search_entry_count(&self) -> u64 {
         self.search.entry_count()
     }
@@ -363,6 +629,9 @@ impl PageCache {
     pub fn clear(&self) {
         self.inner.invalidate_all();
         self.search.invalidate_all();
+        let mut g = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        g.groups.clear();
+        g.total = 0;
     }
 
     /// 推进 moka 的异步维护任务（容量淘汰 + TTL 过期回收）。
@@ -388,6 +657,26 @@ impl PageCache {
     pub fn weighted_size(&self) -> u64 {
         self.inner.weighted_size()
     }
+
+    /// 页面缓存按前缀拆分桶规模：(post 条目, post 估算字节, list 条目, list 估算字节)。
+    /// 仅在 `/healthz` 等观测接口按需遍历，不在请求热路径调用。
+    pub fn bucket_sizes(&self) -> (u64, u64, u64, u64) {
+        let mut pe = 0u64;
+        let mut pb = 0u64;
+        let mut le = 0u64;
+        let mut lb = 0u64;
+        for (k, v) in self.inner.iter() {
+            let w = cache_entry_weight(k.as_str(), v.as_ref()) as u64;
+            if k.starts_with("l:") {
+                le += 1;
+                lb += w;
+            } else {
+                pe += 1;
+                pb += w;
+            }
+        }
+        (pe, pb, le, lb)
+    }
 }
 
 #[cfg(test)]
@@ -409,11 +698,27 @@ mod tests {
         let br = compress_br(&data, 4);
         assert!(!br.is_empty());
         assert!(br.len() < data.len());
+        // 0.8.2：输出缓冲收紧到实际长度（旧实现预留 raw/2 容量，br 体在缓存里按容量占内存）
+        assert_eq!(br.capacity(), br.len(), "br 输出容量应等于实际长度");
         let mut out = Vec::new();
         let mut r = brotli::Decompressor::new(&br[..], 4096);
         use std::io::Read;
         r.read_to_end(&mut out).unwrap();
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn body_with_excess_capacity_is_shrunk_before_caching() {
+        // 模拟模板输出：容量远大于实际长度
+        let mut s = String::with_capacity(512 * 1024);
+        s.push_str("<html>tiny</html>");
+        let expect_len = s.len();
+        let c = CachedResponse::html(200, s, "no-store", None, true);
+        assert_eq!(c.body_raw.len(), expect_len);
+        let w = cache_entry_weight("k", &c);
+        assert!(w < 2048, "缓存条目权重不应包含未使用的预留容量：{w}");
+        // br 体同样按实际结果计权（压缩后长度 <= 原始长度）
+        assert!(c.body_br.len() <= c.body_raw.len());
     }
 
     #[tokio::test]
@@ -554,5 +859,56 @@ mod tests {
         c.run_pending_tasks().await;
         assert_eq!(c.entry_count(), 0);
         assert_eq!(c.search_entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn invalidate_group_removes_only_registered_keys() {
+        let c = PageCache::new(1024 * 1024);
+        let mk = || async {
+            Ok(CachedResponse::html(200, "body".to_string(), "no-store", None, false))
+        };
+        let _ = c.get_or_try("p:1:1:default:/a/:-:c1", mk).await.unwrap();
+        let _ = c.get_or_try("p:1:1:default:/b/:-:c1", mk).await.unwrap();
+        let _ = c.get_or_try("l:1:1:default:/:-:l1", mk).await.unwrap();
+        c.register_key(11, "p:1:1:default:/a/:-:c1");
+        c.register_key(12, "p:1:1:default:/b/:-:c1");
+        c.register_key(LIST_GROUP, "l:1:1:default:/:-:l1");
+        // 文章 11 的版本推进：只失效它自己登记的键
+        c.invalidate_group(11);
+        tokio::task::yield_now().await;
+        c.run_pending_tasks().await;
+        assert!(c.peek("p:1:1:default:/a/:-:c1").await.is_none());
+        assert!(c.peek("p:1:1:default:/b/:-:c1").await.is_some());
+        assert!(c.peek("l:1:1:default:/:-:l1").await.is_some());
+        // 列表版本推进：清空列表键
+        c.invalidate_list();
+        tokio::task::yield_now().await;
+        c.run_pending_tasks().await;
+        assert!(c.peek("l:1:1:default:/:-:l1").await.is_none());
+        assert!(c.peek("p:1:1:default:/b/:-:c1").await.is_some());
+        // 未知分组无副作用
+        c.invalidate_group(999);
+        c.run_pending_tasks().await;
+        assert!(c.peek("p:1:1:default:/b/:-:c1").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn stats_count_by_bucket_and_weight_buckets() {
+        let c = PageCache::new(1024 * 1024);
+        let mk = || async { Ok(CachedResponse::html(200, "payload".to_string(), "no-store", None, false)) };
+        let (_, o1) = c.get_or_try("p:1:1:default:/a/:-:c0", mk).await.unwrap();
+        let (_, o2) = c.get_or_try("p:1:1:default:/a/:-:c0", mk).await.unwrap();
+        let (_, o3) = c.get_or_try("l:1:1:default:/:-:l0", mk).await.unwrap();
+        let (_, o4) = c.get_or_try_search("s:q", mk).await.unwrap();
+        assert_eq!(c.stats().note(CacheBucket::Post, o1), "miss");
+        assert_eq!(c.stats().note(CacheBucket::Post, o2), "hit");
+        assert_eq!(c.stats().note(CacheBucket::List, o3), "miss");
+        assert_eq!(c.stats().note(CacheBucket::Search, o4), "miss");
+        let (hits, misses, waits, _ev, _exp, bypass) = c.stats().totals();
+        assert_eq!((hits, misses, waits, bypass), (1, 3, 0, 0));
+        c.run_pending_tasks().await;
+        let (pe, pb, le, lb) = c.bucket_sizes();
+        assert_eq!((pe, le), (1, 1));
+        assert!(pb > 0 && lb > 0);
     }
 }

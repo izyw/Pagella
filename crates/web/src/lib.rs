@@ -319,9 +319,7 @@ impl SiteOptions {
 
 #[derive(Default)]
 pub struct Metrics {
-    pub cache_hits: AtomicU64,
-    pub cache_misses: AtomicU64,
-    pub cache_waits: AtomicU64,
+    // 缓存命中/未命中/等待/淘汰计数按 post/list/search 分桶记在 `PageCache::stats()`（0.8.2）。
     pub render_count: AtomicU64,
     pub plugin_calls: AtomicU64,
     pub plugin_failures: AtomicU64,
@@ -340,6 +338,7 @@ pub struct CommentVer {
 /// 评论缓存失效去抖窗口（秒）：同一内容 2 秒内的多次评论合并为一次缓存失效。
 /// 评论高峰（数百条/秒）下逐条 `bump_comment_ver` 会让文章页缓存键持续变化、
 /// 触发单飞重渲染风暴；合并后该文章页每 2 秒最多重渲染一次，评论最多滞后 2 秒可见。
+/// 0.8.2 起列表页缓存版本也用同一去抖窗口。
 pub const COMMENT_VER_DEBOUNCE_SECS: i64 = 2;
 
 #[derive(Default)]
@@ -357,20 +356,22 @@ impl CommentVers {
     }
 
     /// 读取版本号；若有待生效写入且距上次生效已超过防抖窗口，在这里惰性递增（无需后台任务）。
-    pub fn get(&mut self, cid: i64, now: i64) -> u64 {
+    /// 返回 `(当前版本号, 本次读取是否让版本生效)`：生效时调用方负责失效该内容的旧缓存键。
+    pub fn get(&mut self, cid: i64, now: i64) -> (u64, bool) {
         let Some(cv) = self.map.get_mut(&cid) else {
-            return 0;
+            return (0, false);
         };
         if cv.pending_at > cv.applied_at && now - cv.applied_at >= COMMENT_VER_DEBOUNCE_SECS {
             cv.ver = cv.ver.wrapping_add(1);
             cv.applied_at = now;
+            return (cv.ver, true);
         }
-        cv.ver
+        (cv.ver, false)
     }
 
     /// 登记一次评论写入：窗口外立即生效（版本 +1），窗口内只记 pending。
-    /// 返回 (当前版本号, 是否触发整体重置)。
-    pub fn bump(&mut self, cid: i64, now: i64) -> (u64, bool) {
+    /// 返回 `(当前版本号, 版本是否立即生效, 是否触发整体重置)`。
+    pub fn bump(&mut self, cid: i64, now: i64) -> (u64, bool, bool) {
         let mut reset = false;
         if self.map.len() > 65_536 {
             // 版本号只会递增、条目不会自然消失：超上限时整体重置并清空页面缓存，
@@ -379,12 +380,14 @@ impl CommentVers {
             reset = true;
         }
         let cv = self.map.entry(cid).or_insert(CommentVer { ver: 0, applied_at: 0, pending_at: 0 });
+        let mut applied = false;
         if cv.applied_at == 0 || now - cv.applied_at >= COMMENT_VER_DEBOUNCE_SECS {
             cv.ver = cv.ver.wrapping_add(1);
             cv.applied_at = now;
+            applied = true;
         }
         cv.pending_at = now;
-        (cv.ver, reset)
+        (cv.ver, applied, reset)
     }
 }
 
@@ -531,6 +534,17 @@ pub struct AppState {
     pub permalink_index: RwLock<Option<(i64, Arc<HashMap<String, i64>>)>>,
     /// 每条内容的评论版本号：评论增/删/审核后按 2 秒窗口去抖递增，仅使该内容页的 moka 键失效。
     pub comment_vers: RwLock<CommentVers>,
+    /// 列表页（首页/分类/标签/归档）缓存版本：评论写入或浏览计数落盘时按 2 秒去抖递增，
+    /// 版本变化即失效全部列表缓存（键为 `l:...:-:l{ver}`）。
+    /// 旧实现用 `now() / 5` 时间桶：低频站每 5 秒必换新键，列表页命中率约 0 且过期条目滞留到容量淘汰。
+    list_ver: AtomicU64,
+    list_ver_pending_at: AtomicI64,
+    list_ver_applied_at: AtomicI64,
+    list_ver_lock: Mutex<()>,
+    /// tokio 工作线程数（`server.workers=0` 时取 CPU 核数）：渲染并发闸门自动值与此一致。
+    pub workers: usize,
+    /// 空闲检测状态：(上次维护看到的请求计数, 连续无新请求的 tick 数)。维护任务每 5 秒更新。
+    idle_probe: Mutex<(u64, u32)>,
     /// 静态落盘后台队列（去重 + 防抖 + 单飞，独立线程执行）。
     pub rebuild_q: Mutex<static_pages::RebuildQueue>,
     /// argon2 口令校验/哈希的全局并发闸门（防并发放大）。
@@ -602,6 +616,18 @@ impl AppState {
         let enabled = plugins.reload(&db).await?;
         tracing::info!("插件：已启用且可执行 {enabled} 个");
         let cache = PageCache::new(cfg.cache.cache_max_bytes);
+        // 渲染并发闸门：自动值 = 工作线程数 ×2（夹在 2..=16）。旧实现固定 32，实测满载仅用 1.6–4.5 核，
+        // 32 路并发渲染/压缩把峰值内存抬高到缓存量数十倍，收紧到线程数两倍以内不损吞吐（见 0.8.2 实测）。
+        let workers = if cfg.server.workers > 0 {
+            cfg.server.workers
+        } else {
+            std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4)
+        };
+        let render_permits = if cfg.cache.render_max_concurrency > 0 {
+            cfg.cache.render_max_concurrency.clamp(1, 256)
+        } else {
+            (workers.saturating_mul(2)).clamp(2, 16)
+        };
         let pw_permits = cfg.security.argon2_max_concurrency.clamp(1, 64);
         let (comment_tx, comment_rx) = tokio::sync::mpsc::channel::<CommentJob>(1024);
         tokio::spawn(comment_writer_loop(db.clone(), comment_rx));
@@ -633,9 +659,15 @@ impl AppState {
             views_pending: Mutex::new(HashMap::new()),
             permalink_index: RwLock::new(None),
             comment_vers: RwLock::new(CommentVers::default()),
+            list_ver: AtomicU64::new(0),
+            list_ver_pending_at: AtomicI64::new(0),
+            list_ver_applied_at: AtomicI64::new(0),
+            list_ver_lock: Mutex::new(()),
+            workers,
+            idle_probe: Mutex::new((0, 0)),
             rebuild_q: Mutex::new(static_pages::RebuildQueue::default()),
             pw_sem: Arc::new(tokio::sync::Semaphore::new(pw_permits)),
-            render_sem: Arc::new(tokio::sync::Semaphore::new(32)),
+            render_sem: Arc::new(tokio::sync::Semaphore::new(render_permits)),
             started_at: now(),
             req_counter: AtomicU64::new(0),
             stats: Metrics::default(),
@@ -722,12 +754,20 @@ impl AppState {
             }
             g.drain().collect()
         };
-        if let Err(e) = repo::add_views_batch(&self.db, &batch).await {
-            let mut g = self.views_pending.lock().unwrap_or_else(|e| e.into_inner());
-            for (id, n) in batch {
-                *g.entry(id).or_insert(0) += n;
+        match repo::add_views_batch(&self.db, &batch).await {
+            Ok(()) => {
+                // 浏览数已写入 DB：列表卡片展示的 views 变了，按 2 秒去抖刷新列表缓存版本。
+                if !batch.is_empty() {
+                    self.bump_list_ver();
+                }
             }
-            tracing::warn!("views 批量落盘失败（下次重试）: {e:#}");
+            Err(e) => {
+                let mut g = self.views_pending.lock().unwrap_or_else(|e| e.into_inner());
+                for (id, n) in batch {
+                    *g.entry(id).or_insert(0) += n;
+                }
+                tracing::warn!("views 批量落盘失败（下次重试）: {e:#}");
+            }
         }
     }
 
@@ -835,36 +875,95 @@ impl AppState {
     }
 
     /// 内容级评论版本号（moka 缓存键的一部分）。未评论过的内容为 0。
-    /// 评论高峰时版本号按 2 秒窗口去抖，窗口内的待生效写入在读取时惰性递增。
+    /// 评论高峰时版本号按 2 秒窗口去抖，窗口内的待生效写入在读取时惰性递增；
+    /// 递增生效时立即失效该内容页的旧缓存键（不等容量淘汰）。
     pub fn comment_ver(&self, cid: i64) -> u64 {
         let t = now();
-        {
+        let (ver, settled) = {
             let g = self.comment_vers.read().unwrap_or_else(|e| e.into_inner());
             match g.map.get(&cid) {
                 None => return 0,
-                Some(cv)
-                    if cv.pending_at <= cv.applied_at
-                        || t - cv.applied_at < COMMENT_VER_DEBOUNCE_SECS =>
-                {
-                    return cv.ver;
-                }
-                _ => {}
+                Some(cv) => (cv.ver, cv.pending_at <= cv.applied_at || t - cv.applied_at < COMMENT_VER_DEBOUNCE_SECS),
             }
+        };
+        if settled {
+            return ver;
         }
-        let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
-        g.get(cid, t)
+        let (v, applied_now) = {
+            let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
+            g.get(cid, t)
+        };
+        if applied_now {
+            self.cache.invalidate_group(cid);
+        }
+        v
+    }
+
+    /// 列表页缓存版本：读取时若有待生效写入且距上次生效已过防抖窗口，先推进版本并清空列表缓存。
+    /// 快路径只做三次原子读，不进入锁。
+    pub fn list_cache_ver(&self) -> u64 {
+        let v = self.list_ver.load(Ordering::Acquire);
+        let pending = self.list_ver_pending_at.load(Ordering::Relaxed);
+        let applied = self.list_ver_applied_at.load(Ordering::Relaxed);
+        if pending <= applied {
+            return v;
+        }
+        if now() - applied < COMMENT_VER_DEBOUNCE_SECS {
+            return v;
+        }
+        self.apply_list_ver()
+    }
+
+    /// 在锁内复查后推进列表版本并失效全部列表缓存（惰性生效路径与窗口外立即生效路径共用）。
+    fn apply_list_ver(&self) -> u64 {
+        let _g = self.list_ver_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let applied = self.list_ver_applied_at.load(Ordering::Relaxed);
+        let pending = self.list_ver_pending_at.load(Ordering::Relaxed);
+        let t = now();
+        if pending > applied && (applied == 0 || t - applied >= COMMENT_VER_DEBOUNCE_SECS) {
+            let nv = self.list_ver.fetch_add(1, Ordering::AcqRel) + 1;
+            self.list_ver_applied_at.store(t, Ordering::Release);
+            self.cache.invalidate_list();
+            return nv;
+        }
+        self.list_ver.load(Ordering::Acquire)
+    }
+
+    /// 登记一次列表内容变化（评论写入 / 浏览计数落盘）：窗口外立即生效，窗口内只记待生效。
+    pub fn bump_list_ver(&self) {
+        let t = now();
+        let applied = self.list_ver_applied_at.load(Ordering::Relaxed);
+        if applied == 0 || t - applied >= COMMENT_VER_DEBOUNCE_SECS {
+            let _g = self.list_ver_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let t2 = now();
+            let applied2 = self.list_ver_applied_at.load(Ordering::Relaxed);
+            if applied2 == 0 || t2 - applied2 >= COMMENT_VER_DEBOUNCE_SECS {
+                self.list_ver.fetch_add(1, Ordering::AcqRel);
+                self.list_ver_applied_at.store(t2, Ordering::Release);
+                self.list_ver_pending_at.store(t2, Ordering::Relaxed);
+                self.cache.invalidate_list();
+                return;
+            }
+            drop(_g);
+            self.list_ver_pending_at.fetch_max(t, Ordering::Relaxed);
+            return;
+        }
+        self.list_ver_pending_at.fetch_max(t, Ordering::Relaxed);
     }
 
     /// 评论增/删/审核后调用：只让该内容页的缓存键失效（2 秒内多次写入合并为一次），
-    /// 不写库、不 bump 全站 epoch、不重建索引。
+    /// 不写库、不 bump 全站 epoch、不重建索引；同时按 2 秒窗口刷新列表页缓存（卡片评论数）。
     pub fn bump_comment_ver(&self, cid: i64) -> u64 {
-        let (v, reset) = {
+        let (v, applied, reset) = {
             let mut g = self.comment_vers.write().unwrap_or_else(|e| e.into_inner());
             g.bump(cid, now())
         };
         if reset {
             self.cache.clear();
+        } else if applied {
+            self.cache.invalidate_group(cid);
         }
+        self.bump_list_ver();
         v
     }
 
@@ -909,9 +1008,12 @@ impl AppState {
         (g.events.len(), g.login_fails.len(), g.pending_2fa.len())
     }
 
-    /// 缓存与内存状态维护：推进 moka 异步淘汰/TTL 回收 + 清理限频表。由 `serve` 后台每 5 秒调用一次。
-    /// `tick` 为从 0 开始的维护序号：堆回收（Barrier 聚齐全部工作线程 + 每线程 `mi_collect`）较贵，
-    /// 从每 5 秒一次降为每 60 秒一次（`tick % 12 == 0`），其余轻量维护仍每 5 秒执行。
+    /// 缓存与内存状态维护：推进 moka 异步淘汰回收 + 清理限频表。由 `serve` 后台每 5 秒调用一次。
+    /// `tick` 为从 0 开始的维护序号。
+    /// 堆回收（0.8.2）：持续有流量时每 60 秒（`tick % 12 == 0`）回收一次工作线程堆；
+    /// 连续 30 秒（6 个 tick）无新请求视为空闲，此时对全部常驻线程做一次回收
+    /// （工作线程直接并行 collect，主线程 accept 循环与访问日志线程按回收代际自检），
+    /// 让压测/高峰过后闲置的空闲页真正归还系统，而不是滞留在线程堆里。
     pub async fn maintenance(self: &Arc<Self>, tick: u64) {
         self.flush_views().await;
         self.cache.run_pending_tasks().await;
@@ -919,11 +1021,33 @@ impl AppState {
         public::maintain_media_cache().await;
         self.run_due_tasks().await;
         self.prune_mem_state();
-        if tick % 12 == 0 {
-            // 高压后主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
+        let reqs = self.req_counter.load(Ordering::Relaxed);
+        let idle_ticks = {
+            let mut g = self.idle_probe.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0 == reqs {
+                g.1 = g.1.saturating_add(1);
+            } else {
+                g.0 = reqs;
+                g.1 = 0;
+            }
+            g.1
+        };
+        if idle_ticks == IDLE_RECLAIM_TICKS || (idle_ticks > IDLE_RECLAIM_TICKS && idle_ticks % 12 == 0) {
+            // 空闲满 30 秒做第一次全线程回收；持续空闲时每 60 秒再回收一次（兜底维护任务自身的小额分配）。
+            self.reclaim_idle_heaps().await;
+        } else if tick % 12 == 0 {
+            // 高压持续期间主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
             // 需要在各 tokio 工作线程上分别 collect 才能 decommit 归还给系统。
-            collect_worker_heaps().await;
+            collect_worker_heaps(self.workers).await;
         }
+    }
+
+    /// 空闲回收：发布回收代际让主线程/访问日志线程等常驻线程各自归还线程堆，
+    /// 再在当前全部 tokio 工作线程上并行执行一次强制回收。
+    async fn reclaim_idle_heaps(self: &Arc<Self>) {
+        request_heap_reclaim();
+        collect_worker_heaps(self.workers).await;
+        tracing::debug!("空闲 ≥{} 秒：已执行全线程 mimalloc 堆回收", IDLE_RECLAIM_TICKS * 5);
     }
 
     /// 到点事件：定时内容转发布（并发 `action.post.published`）与插件任务（`action.cron.task`）。
@@ -1366,21 +1490,66 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
     let app = build_router(state.clone());
     spawn_daily_cron(state.clone());
     spawn_maintenance(state.clone());
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP 服务异常退出")?;
+    // 主线程（accept 循环所在的线程）同样持有自己的 mimalloc 线程堆：每 5 秒轮询一次回收代际，
+    // 让维护任务触发的空闲回收也覆盖主线程（0.8.2）。
+    let serve_fut = std::future::IntoFuture::into_future(
+        axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()),
+    );
+    tokio::pin!(serve_fut);
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            r = &mut serve_fut => {
+                r.context("HTTP 服务异常退出")?;
+                break;
+            }
+            _ = tick.tick() => {
+                let _ = reclaim_if_requested();
+            }
+        }
+    }
     // 优雅停机前把内存里的浏览计数增量落盘，避免最后几秒计数丢失。
     state.flush_views().await;
     Ok(())
 }
 
+/// 空闲回收判定阈值：维护循环每 5 秒一次，连续 6 个 tick 无新请求即 30 秒空闲。
+const IDLE_RECLAIM_TICKS: u32 = 6;
+
+/// 全进程空闲堆回收代际：递增后，主线程（accept 循环）与访问日志线程等按代际自检并各自
+/// 对本线程堆执行 `mi_collect(true)`；tokio 工作线程由 `collect_worker_heaps` 直接并行回收。
+static HEAP_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static HEAP_RECLAIM_SEEN: std::cell::Cell<u64> = std::cell::Cell::new(0);
+}
+
+/// 发布一次全线程堆回收请求（见 `reclaim_if_requested`）。
+pub fn request_heap_reclaim() {
+    HEAP_RECLAIM_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// 当前线程检测到新的回收代际时执行一次 mimalloc 强制回收并返回 true；否则 false。
+/// 供主线程 accept 循环 tick 与访问日志线程等常驻线程周期性调用（每次只读一个原子变量）。
+pub fn reclaim_if_requested() -> bool {
+    let gen = HEAP_RECLAIM_GEN.load(Ordering::Acquire);
+    let seen = HEAP_RECLAIM_SEEN.with(|c| c.get());
+    if gen == seen {
+        return false;
+    }
+    HEAP_RECLAIM_SEEN.with(|c| c.set(gen));
+    unsafe {
+        libmimalloc_sys::mi_collect(true);
+    }
+    true
+}
+
 /// 在所有 tokio 工作线程上执行一次 mimalloc 强制回收（跨线程释放的页滞留在线程堆中）。
-async fn collect_worker_heaps() {
-    let n = std::thread::available_parallelism()
-        .map(|v| v.get())
-        .unwrap_or(4)
-        .clamp(2, 64);
+/// `workers` 为运行时实际工作线程数（`AppState::workers`），保证 Barrier 恰好覆盖全部工作线程。
+async fn collect_worker_heaps(workers: usize) {
+    let n = workers.clamp(1, 64);
     let barrier = Arc::new(tokio::sync::Barrier::new(n));
     let mut tasks = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1392,8 +1561,14 @@ async fn collect_worker_heaps() {
             }
         }));
     }
-    for t in tasks {
-        let _ = t.await;
+    // 极端情况下若有工作线程被长任务占满导致屏障迟迟不齐，最多等 15 秒，不阻塞维护循环。
+    let joined = async {
+        for t in tasks {
+            let _ = t.await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(15), joined).await.is_err() {
+        tracing::debug!("工作线程堆回收等待屏障超时（跳过本轮）");
     }
 }
 
@@ -1569,32 +1744,31 @@ mod tests {
     fn comment_vers_debounce_merges_bursts_and_applies_lazily() {
         let mut cv = CommentVers::default();
         // 首次写入立即生效（0 -> 1）
-        let (v, reset) = cv.bump(7, 1000);
-        assert_eq!(v, 1);
-        assert!(!reset);
-        assert_eq!(cv.get(7, 1000), 1);
+        let (v, applied, reset) = cv.bump(7, 1000);
+        assert_eq!((v, applied, reset), (1, true, false));
+        assert_eq!(cv.get(7, 1000), (1, false));
         // 防抖窗口内连续写入：版本不变，只登记 pending
-        let (v, _) = cv.bump(7, 1001);
-        assert_eq!(v, 1);
-        let (v, _) = cv.bump(7, 1001);
-        assert_eq!(v, 1);
-        assert_eq!(cv.get(7, 1001), 1);
-        // 距上次生效满 2 秒后读取：惰性生效（1 -> 2）
-        assert_eq!(cv.get(7, 1002), 2);
-        assert_eq!(cv.get(7, 1003), 2, "pending 已消化，不应重复递增");
+        let (v, applied, _) = cv.bump(7, 1001);
+        assert_eq!((v, applied), (1, false));
+        let (v, applied, _) = cv.bump(7, 1001);
+        assert_eq!((v, applied), (1, false));
+        assert_eq!(cv.get(7, 1001), (1, false));
+        // 距上次生效满 2 秒后读取：惰性生效（1 -> 2），并告知调用方需要失效旧键
+        assert_eq!(cv.get(7, 1002), (2, true));
+        assert_eq!(cv.get(7, 1003), (2, false), "pending 已消化，不应重复递增");
         // 窗口外的新写入立即生效（2 -> 3）
-        let (v, _) = cv.bump(7, 1004);
-        assert_eq!(v, 3);
+        let (v, applied, _) = cv.bump(7, 1004);
+        assert_eq!((v, applied), (3, true));
         // 其它内容互不影响
-        assert_eq!(cv.get(8, 1004), 0);
+        assert_eq!(cv.get(8, 1004), (0, false));
         assert_eq!(cv.bump(8, 1004).0, 1);
         // 超过上限整体重置
         let mut big = CommentVers::default();
         for cid in 0..=65_536 {
-            let (_, r) = big.bump(cid, 1000);
+            let (_, _, r) = big.bump(cid, 1000);
             assert!(!r, "未超上限不应重置");
         }
-        let (_, r) = big.bump(1, 1000);
+        let (_, _, r) = big.bump(1, 1000);
         assert!(r, "条目数超过 65,536 应触发整体重置");
         assert_eq!(big.len(), 1);
     }

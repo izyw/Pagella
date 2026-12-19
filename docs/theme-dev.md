@@ -1,6 +1,6 @@
 # 主题开发与 WordPress / Typecho 主题移植指南
 
-适用版本：Pagella 0.8.1（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
+适用版本：Pagella 0.8.2（主题 API `api = 1`）。模板引擎为 minijinja（语法接近 Jinja2 / Twig），自动转义默认开启，输出 HTML 时加 `|safe`。
 
 ## 1. 目录结构与 `theme.toml`
 

@@ -1440,11 +1440,12 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
 name = "pagella-cli"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "libmimalloc-sys",
  "mimalloc",
  "pagella-core",
  "pagella-plugin",
@@ -1460,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "pagella-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1484,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "pagella-plugin"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1504,11 +1505,11 @@ dependencies = [
 
 [[package]]
 name = "pagella-plugin-sdk"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "pagella-render"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -1523,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "pagella-theme"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1541,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "pagella-web"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "axum",

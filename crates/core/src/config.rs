@@ -42,6 +42,9 @@ pub struct CacheConfig {
     pub cache_max_bytes: u64,
     pub html_cache: bool,
     pub static_br: bool,
+    /// 动态渲染并发上限（同时进行的缓存未命中渲染 + br 压缩数）。
+    /// 0 = 自动：tokio 工作线程数 ×2，夹在 2..=16（0.8.2 起取代原先固定 32）。
+    pub render_max_concurrency: usize,
     /// Tier 0：发布时静态页落盘（§13.6，v11 起默认开）。
     pub static_pages: bool,
     pub static_dir: String,
@@ -149,6 +152,7 @@ impl Default for CacheConfig {
             cache_max_bytes: 67_108_864,
             html_cache: true,
             static_br: true,
+            render_max_concurrency: 0,
             static_pages: true,
             static_dir: "/opt/pagella/var/static".into(),
         }
