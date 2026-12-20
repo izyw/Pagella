@@ -12,10 +12,20 @@ use std::time::Duration;
 pub struct Db {
     pub pool: SqlitePool,
     write_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 单写锁等待上限（毫秒，已折算 `max(busy, write_lock, 30s)`）；`Db::connect[_with]` 写入。
+    write_timeout_ms: u64,
 }
 
 impl Db {
+    /// 连接（旧签名保留，审计 #5 前的全部调用点不变）：写锁上限取 `max(busy_timeout_ms, 30s)`。
     pub async fn connect(path: &Path, busy_timeout_ms: u64) -> Result<Db> {
+        Self::connect_with(path, busy_timeout_ms, 0).await
+    }
+
+    /// 连接并指定单写锁等待上限（毫秒，0 = 不指定）：生效上限取
+    /// `max(busy_timeout_ms, write_lock_timeout_ms, 30s)`。Web 进程启动时传入
+    /// `config.database.write_lock_timeout_ms`；CLI 一次性命令走 [`Db::connect`] 即可。
+    pub async fn connect_with(path: &Path, busy_timeout_ms: u64, write_lock_timeout_ms: u64) -> Result<Db> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent).with_context(|| format!("创建数据目录失败：{}", parent.display()))?;
@@ -39,12 +49,49 @@ impl Db {
             .connect_with(opts)
             .await
             .with_context(|| format!("打开数据库失败：{}", path.display()))?;
-        Ok(Db { pool, write_lock: Arc::new(tokio::sync::Mutex::new(())) })
+        Ok(Db {
+            pool,
+            write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            write_timeout_ms: busy_timeout_ms.max(write_lock_timeout_ms).max(30_000),
+        })
     }
 
     /// 单写通道：写事务先拿它再 `BEGIN IMMEDIATE`（读走 WAL 并发）。
+    ///
+    /// 保持旧签名（审计 #5）：全仓约 84 处 `self.write().await` 不改调用点——
+    /// 把签名改成 `Result` 的波及面过大（repo.rs 数百处），且超时不可能 panic
+    /// （unwind 后 spawn 的任务会死）。改为：先 `timeout(上限)` 等锁，超时后
+    /// `tracing::error!` 告警并继续等待（降级日志而非假死）——真正卡住时运维
+    /// 能在告警里看到写锁被谁长期持有。硬上限路径见 [`Db::write_timeout`]。
     pub async fn write(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.write_lock.clone().lock_owned().await
+        let arc = self.write_lock.clone();
+        let limit = Duration::from_millis(self.write_timeout_ms);
+        match tokio::time::timeout(limit, arc.clone().lock_owned()).await {
+            Ok(guard) => guard,
+            Err(_) => {
+                tracing::error!(
+                    "等待数据库单写锁超过 {:?}，继续等待（可能有长事务未释放；新代码请用 write_timeout 硬上限）",
+                    limit
+                );
+                arc.lock_owned().await
+            }
+        }
+    }
+
+    /// 带硬超时的单写锁：`waiting` 内拿不到锁返回 `Err`，调用方按错误传播
+    /// （而非继续无限等待或 panic）。新代码/停机等可失败路径优先用这个。
+    pub async fn write_timeout(
+        &self,
+        waiting: Duration,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::time::timeout(waiting, self.write_lock.clone().lock_owned())
+            .await
+            .map_err(|_| anyhow::anyhow!("等待数据库单写锁超时（{:?}）", waiting))
+    }
+
+    /// 配置的单写锁等待上限（毫秒）：`max(busy, 配置 write_lock_timeout_ms, 30s)`。
+    pub fn write_timeout_ms(&self) -> u64 {
+        self.write_timeout_ms
     }
 
     pub async fn fts5_enabled(&self) -> Result<bool> {
@@ -190,5 +237,38 @@ impl Db {
         let sql = format!("VACUUM INTO '{}'", lit);
         sqlx::query(&sql).execute(&self.pool).await.with_context(|| format!("备份失败：{}", path.display()))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 写锁硬上限（审计 #5）：持锁期间 write_timeout 短超时必须返回 Err 而非 hang/panic；
+    // 释放后立刻可再次获取；旧 write() 签名在无争用时行为不变。
+    #[tokio::test]
+    async fn write_lock_timeout_errors_then_recovers() {
+        let dir = std::env::temp_dir().join(format!("pagella-db-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = Db::connect(&dir.join("blog.db"), 5000).await.expect("连接测试库");
+        assert_eq!(db.write_timeout_ms(), 30_000, "上限取 max(busy, 30s)");
+        // 指定 write_lock_timeout_ms 时取三者最大值（审计 #5 配置接线）。
+        let db2 = Db::connect_with(&dir.join("blog2.db"), 5000, 45_000).await.expect("连接测试库2");
+        assert_eq!(db2.write_timeout_ms(), 45_000, "上限取 max(busy, write_lock, 30s)");
+
+        let _held = db.write().await;
+        let err = db
+            .write_timeout(Duration::from_millis(50))
+            .await
+            .expect_err("持锁时短超时应返回 Err");
+        assert!(err.to_string().contains("单写锁"), "错误信息应指明写锁：{err}");
+        drop(_held);
+
+        // 释放后立即可重新获取（旧 write() 与 write_timeout 均可用）。
+        let _g2 = db.write_timeout(Duration::from_secs(2)).await.expect("释放后应可获取");
+        drop(_g2);
+        let _g3 = db.write().await;
+        drop(_g3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

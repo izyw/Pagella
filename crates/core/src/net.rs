@@ -21,10 +21,13 @@ pub const REQUEST_MAX_BYTES: usize = 1024 * 1024;
 pub async fn curl_version() -> Result<String, String> {
     let out = Command::new("curl")
         .arg("--version")
+        .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(10), out)
         .await
+        .map_err(|_| "curl --version 超时（10 秒）".to_string())?
         .map_err(|e| format!("未找到 curl 命令（HTTPS/SMTP 依赖系统 curl）：{e}"))?;
     if !out.status.success() {
         return Err("curl --version 退出码非 0".to_string());
@@ -137,6 +140,9 @@ async fn request_inner(
         cmd.arg("--data-binary").arg("@-");
     }
     cmd.arg("--").arg(url.trim());
+    // stdin 已 take 交给写任务后，wait_with_output() 仍拥有 child；timeout 丢弃时
+    // 靠 kill_on_drop 杀掉 curl，避免僵尸进程继续往对端发请求（审计 #5）。
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| format!("启动 curl 失败：{e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let data = body.unwrap_or(&[]).to_vec();
@@ -183,6 +189,7 @@ pub async fn download(url: &str, dest: &Path, max_bytes: u64, timeout_secs: u64)
         Duration::from_secs(timeout + 5),
         Command::new("curl")
             .arg("-fsSL")
+            .kill_on_drop(true)
             .arg("--max-time")
             .arg(timeout.to_string())
             .arg("--max-filesize")
@@ -227,9 +234,12 @@ pub async fn verify_signature_openssl(pubkey_pem: &Path, sig: &Path, data: &Path
         .arg("-signature")
         .arg(sig)
         .arg(data)
+        .kill_on_drop(true)
         .stdin(Stdio::null())
-        .output()
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(15), out)
         .await
+        .map_err(|_| "openssl 签名校验超时（15 秒）".to_string())?
         .map_err(|e| format!("未找到 openssl 命令（签名校验需要系统 openssl）：{e}"))?;
     if out.status.success() && String::from_utf8_lossy(&out.stdout).contains("Verified OK") {
         Ok(())

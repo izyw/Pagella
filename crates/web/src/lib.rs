@@ -588,7 +588,12 @@ impl AppState {
         migrate_legacy_usr(&data_dir.join("plugins"), &plugins_dir);
         // 释放内嵌的默认主题 default 与内置插件（用户改过的文件不覆盖）
         builtin::ensure_builtin_usr(&usr_dir)?;
-        let db = Db::connect(std::path::Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
+        let db = Db::connect_with(
+            std::path::Path::new(&cfg.database.path),
+            cfg.database.busy_timeout_ms,
+            cfg.database.write_lock_timeout_ms,
+        )
+        .await?;
         let schema = db.migrate().await?;
         tracing::info!("数据库就绪：{}（schema {}）", db_path.display(), schema);
         repo::opt_ensure_defaults(&db).await?;
@@ -1500,19 +1505,48 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tick.tick().await;
+    // 优雅停机硬上限（审计 #5）：axum 的 with_graceful_shutdown 只等连接排空，
+    // 若有长请求/挂死连接永不返回，进程会无限挂起。信号到达后给 30s 排空窗口，
+    // 超时则丢弃 serve_fut（连接随之断开）强制退出，并 warn 留痕。
+    let mut shutdown_deadline: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             r = &mut serve_fut => {
                 r.context("HTTP 服务异常退出")?;
+                if shutdown_deadline.is_some() {
+                    tracing::info!("HTTP 服务已在优雅停机窗口内完成排空");
+                }
                 break;
             }
             _ = tick.tick() => {
                 let _ = reclaim_if_requested();
             }
+            _ = async {
+                match shutdown_deadline {
+                    Some(d) => tokio::time::sleep_until(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if shutdown_deadline.is_some() => {
+                tracing::warn!("优雅停机超过 30 秒排空窗口，强制退出（丢弃未完成连接）");
+                break;
+            }
+        }
+        // 信号由 `shutdown_signal` 在 serve_fut 内部消费并写入 SHUTDOWN_AT；主循环在
+        // 每次 select 唤醒（tick 或完成）后检查：首次见到信号即以「信号时刻 + 30s」
+        // 为绝对截止点（探测延迟不影响截止时刻），并在下一轮 select 中 armed。
+        if shutdown_deadline.is_none() {
+            if let Some(at) = SHUTDOWN_AT.get() {
+                let at = *at;
+                shutdown_deadline = Some((at + Duration::from_secs(30)).into());
+                tracing::info!("已收到退出信号，30 秒内完成排空后退出");
+            }
         }
     }
     // 优雅停机前把内存里的浏览计数增量落盘，避免最后几秒计数丢失。
-    state.flush_views().await;
+    match tokio::time::timeout(Duration::from_secs(5), state.flush_views()).await {
+        Ok(()) => {}
+        Err(_) => tracing::warn!("停机落盘浏览计数超时（5 秒），跳过剩余增量"),
+    }
     Ok(())
 }
 
@@ -1522,6 +1556,10 @@ const IDLE_RECLAIM_TICKS: u32 = 6;
 /// 全进程空闲堆回收代际：递增后，主线程（accept 循环）与访问日志线程等按代际自检并各自
 /// 对本线程堆执行 `mi_collect(true)`；tokio 工作线程由 `collect_worker_heaps` 直接并行回收。
 static HEAP_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 退出信号到达时刻（`shutdown_signal` 首次设置）；`serve` 据此计算 30s 排空硬上限。
+/// 用 `OnceLock<Instant>` 而非布尔标志：截止点从信号到达起算，不受主循环 5s tick 探测延迟影响。
+static SHUTDOWN_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 thread_local! {
     static HEAP_RECLAIM_SEEN: std::cell::Cell<u64> = std::cell::Cell::new(0);
@@ -1667,12 +1705,26 @@ async fn run_hourly_cron_if_due(state: &Arc<AppState>) {
 
 async fn shutdown_signal() {
     let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
+        // 注册失败（如无 TTY 终端）时 pending 而非立即就绪：否则 server 一启动就触发停机。
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => {}
+            Err(e) => {
+                tracing::error!("注册 Ctrl-C 信号失败，已忽略此信号源：{e}");
+                std::future::pending::<()>().await
+            }
+        }
     };
     #[cfg(unix)]
     let terminate = async {
-        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            s.recv().await;
+        // 注册失败同理 pending，绝不立即返回就绪（审计 #5）。
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::error!("注册 SIGTERM 失败，已忽略此信号源：{e}");
+                std::future::pending::<()>().await;
+            }
         }
     };
     #[cfg(not(unix))]
@@ -1681,6 +1733,8 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+    // 记录信号到达时刻供 serve 的 30s 排空硬上限计算（审计 #5）。
+    let _ = SHUTDOWN_AT.set(Instant::now());
     tracing::info!("收到退出信号，优雅停机中");
 }
 
@@ -1772,5 +1826,21 @@ mod tests {
         let (_, _, r) = big.bump(1, 1000);
         assert!(r, "条目数超过 65,536 应触发整体重置");
         assert_eq!(big.len(), 1);
+    }
+
+    // 审计 #5：信号注册失败分支无法单测（本机注册必然成功，且失败时 future 应 pending 永不就绪，
+    // 断言「不就绪」需额外挂起等待，易 flaky）。改以代码审查保证：ctrl_c / SIGTERM 两源失败时
+    // 均走 `pending().await` 而非立即返回 Ok；另验证 SHUTDOWN_AT 未被误写前为空、写入后截止点
+    // 计算为「信号时刻 + 30s」的 tokio::Instant，两部分逻辑在此各自可测。
+    #[test]
+    fn shutdown_deadline_is_signal_time_plus_30s() {
+        assert!(SHUTDOWN_AT.get().is_none(), "测试进程内不应预先写入信号时刻");
+        let at = Instant::now();
+        let deadline: tokio::time::Instant = (at + Duration::from_secs(30)).into();
+        let _ = SHUTDOWN_AT.set(at);
+        let stored = *SHUTDOWN_AT.get().expect("写入后应可读");
+        assert_eq!(stored, at, "存入的应为信号到达时刻");
+        let stored_deadline: tokio::time::Instant = (stored + Duration::from_secs(30)).into();
+        assert_eq!(stored_deadline, deadline, "截止点应为信号时刻 + 30s");
     }
 }

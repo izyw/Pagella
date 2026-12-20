@@ -48,6 +48,9 @@ pub struct ServerConfig {
 pub struct DatabaseConfig {
     pub path: String,
     pub busy_timeout_ms: u64,
+    /// 单写锁（`Db::write`）等待上限（毫秒）；实际生效取 `max(busy_timeout_ms, 本值, 30s)`。
+    /// 0 = 仅取 `max(busy_timeout_ms, 30s)`。
+    pub write_lock_timeout_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +161,7 @@ impl Default for ServerConfig {
 }
 impl Default for DatabaseConfig {
     fn default() -> Self {
-        Self { path: "/opt/pagella/var/blog.db".into(), busy_timeout_ms: 5000 }
+        Self { path: "/opt/pagella/var/blog.db".into(), busy_timeout_ms: 5000, write_lock_timeout_ms: 30_000 }
     }
 }
 impl Default for CacheConfig {
@@ -354,7 +357,7 @@ impl Config {
 /// 已知配置键（用于未知键诊断与 `pagella config show` 来源标注）。
 pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ("server", &["bind", "workers", "public_url", "trust_proxy", "max_body_mb", "x_powered_by"]),
-    ("database", &["path", "busy_timeout_ms"]),
+    ("database", &["path", "busy_timeout_ms", "write_lock_timeout_ms"]),
     (
         "cache",
         &["cache_max_bytes", "html_cache", "static_br", "render_max_concurrency", "static_pages", "static_dir"],

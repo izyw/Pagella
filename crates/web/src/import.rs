@@ -1025,11 +1025,15 @@ fn parse_xml(input: &str, html_mode: bool) -> Result<XNode> {
                 let rest = &input[i + 9..];
                 match rest.find("]]>") {
                     Some(p) => {
-                        push_text(stack.last_mut().unwrap(), &rest[..p]);
+                        if let Some(f) = stack.last_mut() {
+                            push_text(f, &rest[..p]);
+                        }
                         i = i + 9 + p + 3;
                     }
                     None => {
-                        push_text(stack.last_mut().unwrap(), rest);
+                        if let Some(f) = stack.last_mut() {
+                            push_text(f, rest);
+                        }
                         i = n;
                     }
                 }
@@ -1074,9 +1078,11 @@ fn parse_xml(input: &str, html_mode: bool) -> Result<XNode> {
                     if let Some(pos) = stack.iter().rposition(|f| f.name == cname) {
                         let target = pos.max(1);
                         while stack.len() > target {
-                            let f = stack.pop().unwrap();
+                            let Some(f) = stack.pop() else { break };
                             let node = XNode::Elem { name: f.name, attrs: f.attrs, children: f.children };
-                            stack.last_mut().unwrap().children.push(node);
+                            if let Some(parent) = stack.last_mut() {
+                                parent.children.push(node);
+                            }
                         }
                     }
                 } else {
@@ -1099,7 +1105,9 @@ fn parse_xml(input: &str, html_mode: bool) -> Result<XNode> {
                             "br" | "img" | "hr" | "meta" | "link" | "input" | "source" | "area" | "base" | "col" | "embed" | "param" | "track" | "wbr"
                         );
                     if self_close || is_void {
-                        stack.last_mut().unwrap().children.push(XNode::Elem { name, attrs, children: Vec::new() });
+                        if let Some(top) = stack.last_mut() {
+                            top.children.push(XNode::Elem { name, attrs, children: Vec::new() });
+                        }
                     } else {
                         stack.push(Frame { name, attrs, children: Vec::new() });
                     }
@@ -1109,16 +1117,22 @@ fn parse_xml(input: &str, html_mode: bool) -> Result<XNode> {
             let next = input[i..].find('<').map(|p| i + p).unwrap_or(n);
             let txt = &input[i..next];
             let decoded = decode_entities(txt);
-            push_text(stack.last_mut().unwrap(), &decoded);
+            if let Some(top) = stack.last_mut() {
+                push_text(top, &decoded);
+            }
             i = next;
         }
     }
     while stack.len() > 1 {
-        let f = stack.pop().unwrap();
+        let Some(f) = stack.pop() else { break };
         let node = XNode::Elem { name: f.name, attrs: f.attrs, children: f.children };
-        stack.last_mut().unwrap().children.push(node);
+        if let Some(parent) = stack.last_mut() {
+            parent.children.push(node);
+        }
     }
-    let root = stack.pop().unwrap();
+    let Some(root) = stack.pop() else {
+        bail!("XML 解析失败：文档为空");
+    };
     Ok(XNode::Elem { name: root.name, attrs: root.attrs, children: root.children })
 }
 

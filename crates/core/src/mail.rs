@@ -163,6 +163,7 @@ pub async fn send(cfg: &MailConfig, to: &str, subject: &str, body: &str) -> Resu
     let (conf, extra) = curl_config(cfg, &from_addr, to, &msg_path.to_string_lossy())?;
     write_private(&conf_path, conf.as_bytes())?;
     let mut cmd = Command::new("curl");
+    cmd.kill_on_drop(true);
     cmd.arg("-sS").arg("-K").arg(&conf_path);
     for a in &extra {
         cmd.arg(a);

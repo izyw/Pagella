@@ -51,10 +51,13 @@ fn highlight_theme() -> &'static Theme {
     static T: OnceLock<Theme> = OnceLock::new();
     T.get_or_init(|| {
         let ts = ThemeSet::load_defaults();
+        // 主题集为空时回退到空 Theme（Palette 全 None、高亮走默认前景色），不要 panic（审计 #5）：
+        // syntect 自带主题理应非空，但空集不应让整个渲染任务崩溃。
         ts.themes
             .get(HIGHLIGHT_THEME)
             .cloned()
-            .unwrap_or_else(|| ts.themes.values().next().cloned().expect("syntect 内置主题集非空"))
+            .or_else(|| ts.themes.values().next().cloned())
+            .unwrap_or_default()
     })
 }
 
@@ -347,7 +350,7 @@ pub(crate) fn rewrite_imgs(html: &str, img_index: &mut usize) -> String {
                 continue;
             }
         }
-        let ch = html[i..].chars().next().unwrap();
+        let Some(ch) = html[i..].chars().next() else { break };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -438,7 +441,7 @@ fn post_process(raw: &str) -> (String, Vec<TocItem>) {
                 continue;
             }
         }
-        let ch = raw[i..].chars().next().unwrap();
+        let Some(ch) = raw[i..].chars().next() else { break };
         out.push(ch);
         i += ch.len_utf8();
     }

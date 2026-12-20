@@ -1087,7 +1087,8 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 Route::Category { .. } => ("category", Some("category")),
                 Route::Tag { .. } => ("tag", Some("tag")),
                 Route::TaxTerm { tax, .. } => (tax.as_str(), None),
-                _ => unreachable!(),
+                // 本分支只应进入三种 taxonomy 路由；防御性回 404，不要 unreachable panic（审计 #5）。
+                _ => return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
             };
             let Some(meta) = repo::meta_by_slug(&st.db, tax, slug).await? else {
                 return render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await;

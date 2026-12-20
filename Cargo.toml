@@ -55,5 +55,8 @@ libmimalloc-sys = { version = "0.1", features = ["extended"] }
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# unwind 而非 abort（审计 #5）：panic 只终止出错的 tokio 任务（任务级隔离），
+# 其余任务与 HTTP 服务继续运行；栈展开还保证 RAII 析构执行（临时文件删除、
+# 写锁释放、连接回收）。abort 会直接杀掉整个进程并跳过这些清理。
+panic = "unwind"
 strip = "symbols"
