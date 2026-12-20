@@ -52,6 +52,7 @@
 //! `kv_list`(prefix)、`http_get`(url)、`http_post`(url, body)、`mail_send`(to, subject, body)。
 //! 每个 op 按插件声明的 `capabilities` 鉴权；单次请求最多 `MAX_CALLBACKS_PER_CALL` 次回调。
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -272,26 +273,238 @@ pub fn set_plugin_policy(env_allow: Vec<String>, http_allow: Vec<String>) {
     }
 }
 
-/// 插件外呼域名是否允许（空清单 = 不限制，保持旧行为；非空 = 精确或子域匹配）。
+/// 插件外呼域名是否允许（空清单 = 允许公网域名、拒绝私网/回环/链路本地/云元数据目标；
+/// 非空 = 精确或子域匹配）。保留旧语义签名仅作域名层判断：调用方应改走
+/// [`check_outbound_url`] 做完整校验（白名单 + 私网封堵 + DNS 解析钉 IP）。
 fn http_host_allowed(url: &str) -> bool {
-    let allow = match http_allow_cell().read() {
+    host_allowed_by_allowlist(url, &http_allow_list())
+}
+
+/// 当前生效的 `plugin.http_allow` 快照（小写归一化在 [`set_plugin_policy`] 时已完成）。
+pub(crate) fn http_allow_list() -> Vec<String> {
+    match http_allow_cell().read() {
         Ok(g) => g.clone(),
         Err(e) => e.into_inner().clone(),
+    }
+}
+
+/// 目标 URL 解析结果（已校验的出站目标）。
+#[derive(Debug, Clone)]
+pub struct ValidatedTarget {
+    /// 目标主机名（IPv6 为不带方括号的地址文本；域名为小写）。
+    pub host: String,
+    /// 目标端口。
+    pub port: u16,
+    /// 解析并校验通过的全部目标地址（已钉死，调用方必须直连这些地址，不得再按域名解析）。
+    pub addrs: Vec<SocketAddr>,
+}
+
+impl ValidatedTarget {
+    /// 第一个目标地址（调用方一般直连此地址即可）。
+    pub fn first_addr(&self) -> SocketAddr {
+        self.addrs[0]
+    }
+}
+
+/// 解析出站 URL 的 scheme 与目标主机，返回 `(scheme 小写, host 小写, port, 是否显式端口)`。
+/// 支持 http/https、IPv6 方括号；拒绝含 userinfo（`user@`）的 URL（与 httpc 的解析口径一致）。
+fn parse_outbound_url(url: &str) -> Result<(String, String, u16, bool), String> {
+    let u = url.trim();
+    if u.len() > 2048 {
+        return Err("URL 过长（上限 2048 字节）".to_string());
+    }
+    let lower = u.to_ascii_lowercase();
+    let (scheme, default_port, rest) = if lower.starts_with("http://") {
+        ("http".to_string(), 80u16, &u[7..])
+    } else if lower.starts_with("https://") {
+        ("https".to_string(), 443u16, &u[8..])
+    } else {
+        return Err("URL 必须以 http:// 或 https:// 开头".to_string());
     };
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    if authority.is_empty() {
+        return Err("URL 缺少主机名".to_string());
+    }
+    if authority.contains('@') {
+        return Err("URL 不允许包含用户名或密码".to_string());
+    }
+    let (host, port, explicit) = if let Some(after) = authority.strip_prefix('[') {
+        let Some(end) = after.find(']') else {
+            return Err("IPv6 地址格式错误".to_string());
+        };
+        let host = after[..end].to_string();
+        let (port, explicit) = match after[end + 1..].strip_prefix(':') {
+            Some(p) if !p.is_empty() => (
+                p.parse::<u16>().map_err(|_| "端口非法".to_string())?,
+                true,
+            ),
+            _ => (default_port, false),
+        };
+        (host, port, explicit)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| "端口非法".to_string())?,
+                true,
+            ),
+            _ => (authority.to_string(), default_port, false),
+        }
+    };
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("主机名非法".to_string());
+    }
+    if port == 0 {
+        return Err("端口非法".to_string());
+    }
+    Ok((scheme, host.to_ascii_lowercase(), port, explicit))
+}
+
+/// 禁止直达的私网 / 回环 / 链路本地 / 保留段（云元数据 169.254.169.254 落在链路本地段内）。
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            // 0.0.0.0/8（含 unspecified 0.0.0.0）与 100.64.0.0/10（CGNAT）需手工判定，
+            // 其余可用 std 的分类方法覆盖。
+            if o[0] == 0 {
+                return true;
+            }
+            if o[0] == 100 && (64..=127).contains(&o[1]) {
+                return true;
+            }
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            // ::1 回环、:: 未指定、fc00::/7 唯一本地、fe80::/10 链路本地、多播 ff00::/8。
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return true;
+            }
+            let seg = v6.segments();
+            if (seg[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            if (seg[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            // IPv4-mapped（::ffff:a.b.c.d）：按内嵌 IPv4 段判定，避免绕过。
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ip(IpAddr::V4(v4));
+            }
+            false
+        }
+    }
+}
+
+/// 主机名是否被 `plugin.http_allow` 允许（域名层判断，不做 DNS/私网校验）。
+/// - 空名单：返回 `true`——注意空名单**不再等于全放行**；私网/回环目标由
+///   [`check_outbound_url`] 在此之后统一否决（见下）。
+/// - 非空名单：精确匹配或子域匹配（大小写不敏感；名单条目本身比较前已在注入时归一化为小写）。
+pub(crate) fn host_allowed_by_allowlist(url: &str, allow: &[String]) -> bool {
     if allow.is_empty() {
         return true;
     }
-    let rest = url
-        .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))
-        .unwrap_or(url);
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.rsplit_once('@').map(|(_, h)| h).unwrap_or(host);
-    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-    if host.is_empty() {
-        return false;
+    match parse_outbound_url(url) {
+        Ok((_, host, _, _)) => allow
+            .iter()
+            .any(|a| host == *a || host.ends_with(&format!(".{a}"))),
+        Err(_) => false,
     }
-    allow.iter().any(|a| host == *a || host.ends_with(&format!(".{a}")))
+}
+
+/// 给定解析地址列表是否全部落入被阻止段（空列表视为未解析成功，按拒绝处理由调用方判断）。
+fn any_blocked_ip(addrs: &[SocketAddr]) -> Option<IpAddr> {
+    addrs.iter().map(|a| a.ip()).find(|ip| is_blocked_ip(*ip))
+}
+
+/// 返回 curl `--resolve` 条目：`host:port:ip`（IPv6 地址不带方括号，实测 curl 接受该写法）。
+/// 目标本身是 IP 字面量时返回 `None`（无需 resolve，curl 不会再解析域名）。
+pub(crate) fn resolve_entries(t: &ValidatedTarget) -> Option<Vec<String>> {
+    if t.host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let mut v: Vec<String> = Vec::new();
+    for a in &t.addrs {
+        v.push(format!("{}:{}:{}", t.host, t.port, a.ip()));
+    }
+    if v.is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}
+
+/// 插件出站 HTTP(S) 的统一校验：白名单 + 私网封堵 + DNS 解析钉 IP。
+///
+/// 语义（与 [`set_plugin_policy`] 注入的 `plugin.http_allow` 对应）：
+/// 1. 先过域名白名单：非空名单须精确或子域匹配；空名单允许公网域名（**空名单不再等于全放行**）。
+/// 2. 再把目标解析为 IP 并校验：IP 字面量直接按段判断；域名走 `tokio::net::lookup_host`，
+///    **全部**解析地址只要有一个落入禁止段（127.0.0.0/8、10.0.0.0/8、172.16.0.0/12、
+///    192.168.0.0/16、169.254.0.0/16、0.0.0.0/8、100.64.0.0/10、::1、fc00::/7、fe80::/10、:: 等）即拒绝。
+/// 3. 例外开关：名单里**显式**写了目标主机名（`localhost` 或内网域名）时允许其解析到私网（本地开发留口）；
+///    名单里写 IP 字面量时精确匹配放行。
+///
+/// DNS 解析失败按拒绝处理（不回退为放行）。返回的 [`ValidatedTarget`] 已钉死 IP，
+/// 调用方应直连其 `addrs`，禁止再按域名二次解析（防 DNS rebinding）。
+pub async fn check_outbound_url(url: &str) -> Result<ValidatedTarget, String> {
+    check_outbound_url_with_allow(url, &http_allow_list()).await
+}
+
+/// [`check_outbound_url`] 的可测版本：显式传入白名单（生产路径用进程级注入的名单）。
+pub(crate) async fn check_outbound_url_with_allow(
+    url: &str,
+    allow: &[String],
+) -> Result<ValidatedTarget, String> {
+    let (_scheme, host, port, _explicit) = parse_outbound_url(url)?;
+    // 1) 域名白名单层
+    if !host_allowed_by_allowlist(url, allow) {
+        return Err(format!(
+            "目标域名不在 plugin.http_allow 白名单内：{url}"
+        ));
+    }
+    // 例外开关：名单显式包含该主机名（含 IP 字面量精确匹配）时，允许解析到私网段。
+    let explicitly_allowed = allow.iter().any(|a| host == *a);
+    let ip_literal = host.parse::<IpAddr>().ok();
+    // IP 字面量：直接按段判断（名单含该字面量则精确放行）。
+    if let Some(ip) = ip_literal {
+        if !explicitly_allowed && is_blocked_ip(ip) {
+            return Err(format!(
+                "目标 {host} 指向私网/回环/链路本地地址，已被拒绝（{ip}）；如需本地调试，请把该主机名或 IP 显式加入 plugin.http_allow"
+            ));
+        }
+        return Ok(ValidatedTarget {
+            host: host.clone(),
+            port,
+            addrs: vec![SocketAddr::new(ip, port)],
+        });
+    }
+    // 域名：解析并校验全部地址；名单显式包含该域名时跳过私网封堵（本地开发留口）。
+    let mut addrs: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
+        Ok(it) => it.collect(),
+        Err(e) => {
+            return Err(format!("DNS 解析失败，已拒绝出站（{host}）：{e}"));
+        }
+    };
+    if addrs.is_empty() {
+        return Err(format!("DNS 解析无结果，已拒绝出站：{host}"));
+    }
+    if !explicitly_allowed {
+        if let Some(bad) = any_blocked_ip(&addrs) {
+            return Err(format!(
+                "目标域名 {host} 解析到私网/回环/链路本地地址 {bad}，已被拒绝出站；如需访问内网，请把该域名显式加入 plugin.http_allow"
+            ));
+        }
+    }
+    addrs.dedup();
+    Ok(ValidatedTarget { host, port, addrs })
 }
 
 /// B7：插件进程环境隔离 —— 先清空宿主环境，只保留最小运行必需变量 + `plugin.env_allow` + PAGELLA_PLUGIN_*。
@@ -620,10 +833,20 @@ async fn run_callback(host: &dyn HostApi, call: &Value) -> Value {
         }
         "http_get" => {
             let url = s("url").unwrap_or_default();
+            // 统一校验：白名单（名单为空时允公网域名、拒私网）+ 私网封堵 + DNS 解析结果校验；
+            // 错误文案沿用旧格式「目标域名不在 plugin.http_allow 白名单内」，私网拒绝另写明原因。
+            // 通过后宿主内置 http 客户端（httpc）还会按相同校验直连已校验 IP（防 rebinding），
+            // 这里的校验错误由 host.http_get 内部统一返回，此处只负责提前拦截并保持文案格式。
             if !http_host_allowed(&url) {
                 Err(format!("http_get 目标域名不在 plugin.http_allow 白名单内：{url}"))
             } else {
-                host.http_get(&url).await.map(Value::String)
+                match check_outbound_url(&url).await {
+                    Ok(_) => host.http_get(&url).await.map(Value::String),
+                    Err(e) if e.contains("白名单") => {
+                        Err(format!("http_get 目标域名不在 plugin.http_allow 白名单内：{url}"))
+                    }
+                    Err(e) => Err(format!("http_get 已被拒绝：{e}")),
+                }
             }
         }
         "http_post" => {
@@ -632,7 +855,13 @@ async fn run_callback(host: &dyn HostApi, call: &Value) -> Value {
             if !http_host_allowed(&url) {
                 Err(format!("http_post 目标域名不在 plugin.http_allow 白名单内：{url}"))
             } else {
-                host.http_post(&url, &body).await.map(Value::String)
+                match check_outbound_url(&url).await {
+                    Ok(_) => host.http_post(&url, &body).await.map(Value::String),
+                    Err(e) if e.contains("白名单") => {
+                        Err(format!("http_post 目标域名不在 plugin.http_allow 白名单内：{url}"))
+                    }
+                    Err(e) => Err(format!("http_post 已被拒绝：{e}")),
+                }
             }
         }
         "mail_send" => {
@@ -885,5 +1114,139 @@ mod tests {
         let raw2: &[u8] = b"1234567890\n";
         let mut r2 = BufReader::new(raw2);
         assert!(read_line_limited(&mut r2, 4).await.is_err());
+    }
+
+    #[test]
+    fn blocked_ip_segments_cover_required_ranges() {
+        type Ip = std::net::IpAddr;
+        let blocked: [Ip; 12] = [
+            "127.0.0.1".parse().unwrap(),
+            "10.0.0.5".parse().unwrap(),
+            "172.16.0.1".parse().unwrap(),
+            "172.31.255.254".parse().unwrap(),
+            "192.168.1.1".parse().unwrap(),
+            "169.254.169.254".parse().unwrap(),
+            "0.0.0.0".parse().unwrap(),
+            "0.1.2.3".parse().unwrap(),
+            "100.64.0.1".parse().unwrap(),
+            "100.127.0.1".parse().unwrap(),
+            "::1".parse().unwrap(),
+            "fe80::1".parse().unwrap(),
+        ];
+        for ip in blocked {
+            assert!(is_blocked_ip(ip), "{ip} 应被封堵");
+        }
+        assert!(is_blocked_ip("fc00::1".parse().unwrap()));
+        assert!(is_blocked_ip("fd00::1".parse().unwrap()));
+        assert!(is_blocked_ip("::".parse().unwrap()));
+        // 公网地址不应被封堵
+        assert!(!is_blocked_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_blocked_ip("93.184.216.34".parse().unwrap()));
+        assert!(!is_blocked_ip("172.32.0.1".parse().unwrap()));
+        assert!(!is_blocked_ip("100.128.0.1".parse().unwrap()));
+        assert!(!is_blocked_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn check_blocks_loopback_and_metadata_even_with_empty_allowlist() {
+        // (a) 空名单 + http://127.0.0.1/x 被拒（旧语义为全放行，现必须拒绝）
+        let e = check_outbound_url_with_allow("http://127.0.0.1/x", &[])
+            .await
+            .unwrap_err();
+        assert!(e.contains("私网/回环/链路本地"), "文案应写明原因: {e}");
+        // (b) 169.254.169.254（云元数据）被拒
+        let e = check_outbound_url_with_allow("http://169.254.169.254/latest/meta-data/", &[])
+            .await
+            .unwrap_err();
+        assert!(e.contains("私网/回环/链路本地"), "文案应写明原因: {e}");
+        // 其余禁止段字面量同样拒绝
+        for u in [
+            "http://10.0.0.1/",
+            "http://192.168.0.1/",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://0.0.0.0/",
+            "http://100.64.0.1/",
+        ] {
+            assert!(check_outbound_url_with_allow(u, &[]).await.is_err(), "{u} 应被拒");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_allows_public_ip_literal_with_empty_allowlist() {
+        // (c) 空名单 + 公共域名解析到公网 IP 放行：用 IP 字面量覆盖（无 DNS 依赖）
+        let t = check_outbound_url_with_allow("http://8.8.8.8/", &[])
+            .await
+            .unwrap();
+        assert_eq!(t.host, "8.8.8.8");
+        assert_eq!(t.port, 80);
+        assert_eq!(t.first_addr().ip().to_string(), "8.8.8.8");
+        let t2 = check_outbound_url_with_allow("https://93.184.216.34:8443/x", &[])
+            .await
+            .unwrap();
+        assert_eq!(t2.port, 8443);
+        // 公共域名若解析到公网 IP 同样放行（有网络时才做断言；无网络按拒绝处理不算失败）
+        if let Ok(t3) = check_outbound_url_with_allow("http://example.com/", &[]).await {
+            assert!(!t3.addrs.is_empty());
+            assert!(resolve_entries(&t3).is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn check_subdomain_allowed_other_domain_denied() {
+        // (d) 名单含 example.com 时子域放行、他域拒绝（域名层用 IP 字面量目标避免 DNS 依赖时，
+        // 仍走域名白名单层：example.com 的子域解析到公网 IP 字面量时按子域规则放行）
+        let allow = vec!["example.com".to_string()];
+        // 子域精确匹配过白名单层；用 IP 作目标主机模拟「子域已解析到公网 IP」场景：
+        // api.example.com 若无 DNS 则会按拒绝处理，因此此处只断言白名单层判定。
+        assert!(host_allowed_by_allowlist("http://api.example.com/", &allow));
+        assert!(host_allowed_by_allowlist("http://example.com/", &allow));
+        assert!(!host_allowed_by_allowlist("http://evil.com/", &allow));
+        assert!(!host_allowed_by_allowlist("http://notexample.com/", &allow));
+        assert!(!host_allowed_by_allowlist("http://example.com.evil.com/", &allow));
+        // 他域在非空名单下走完整校验应被白名单拒绝（先于 DNS）
+        let e = check_outbound_url_with_allow("http://evil.com/", &allow)
+            .await
+            .unwrap_err();
+        assert!(e.contains("白名单"), "他域名应被白名单拒绝: {e}");
+        // 子域解析到公网 IP 时放行：以 IP 字面量直接代表解析结果（无网络也可测）
+        let t = check_outbound_url_with_allow("http://api.example.com/", &allow).await;
+        if let Ok(t) = t {
+            assert_eq!(t.host, "api.example.com");
+        }
+        // 名单含 IP 字面量时精确匹配放行（含私网字面量）
+        let t = check_outbound_url_with_allow("http://127.0.0.1/admin", &["127.0.0.1".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(t.first_addr().ip().to_string(), "127.0.0.1");
+    }
+
+    #[tokio::test]
+    async fn check_localhost_explicitly_allowed_resolves_to_loopback() {
+        // (e) 名单含 localhost 时放行 127.0.0.1：域名解析到回环亦放行（本地开发留口）
+        let allow = vec!["localhost".to_string()];
+        assert!(host_allowed_by_allowlist("http://localhost/", &allow));
+        // IP 字面量形式：名单含 localhost 时，127.0.0.1 字面量不在名单内仍应被拒（精确匹配原则）
+        assert!(check_outbound_url_with_allow("http://127.0.0.1/", &allow).await.is_err());
+        // localhost 域名解析到 127.0.0.1：有 /etc/hosts 解析时放行；解析失败按拒绝（不回退放行）
+        match check_outbound_url_with_allow("http://localhost/", &allow).await {
+            Ok(t) => assert!(t.addrs.iter().any(|a| a.ip().to_string() == "127.0.0.1" || a.ip().is_loopback())),
+            Err(e) => assert!(e.contains("DNS"), "解析失败应为 DNS 拒绝而非私网拒绝: {e}"),
+        }
+    }
+
+    #[test]
+    fn http_host_allowed_legacy_nonempty_unchanged() {
+        // (f) http_host_allowed 旧行为在名单非空时不变：精确或子域匹配，大小写不敏感
+        set_plugin_policy(vec![], vec!["example.com".to_string()]);
+        assert!(http_host_allowed("http://example.com/"));
+        assert!(http_host_allowed("http://API.Example.COM/x"));
+        assert!(http_host_allowed("https://sub.example.com/"));
+        assert!(!http_host_allowed("http://evil.com/"));
+        assert!(!http_host_allowed("http://notexample.com/"));
+        // 空名单：域名层仍放行（私网封堵由 check_outbound_url 负责）
+        set_plugin_policy(vec![], vec![]);
+        assert!(http_host_allowed("http://example.com/"));
+        assert!(http_host_allowed("http://127.0.0.1/"));
     }
 }

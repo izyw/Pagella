@@ -112,5 +112,5 @@ access = true
 # 插件子进程默认清空环境变量（仅保留 PATH/HOME/TMPDIR/LANG/TZ/LC_ALL/USER 与 PAGELLA_PLUGIN_*）
 # 插件需要额外环境变量时在此列出变量名（如 ["MY_API_KEY"]）
 env_allow = []
-# 常驻回调 http_get/http_post 的目标主机白名单；空 = 不限制；非空时仅允许所列主机及其子域
+# 插件 http_get/http_post 与扩展 http_request 回调的目标主机白名单；空 = 允许公网域名但拒绝私网/回环/链路本地/云元数据目标；非空时仅允许所列主机及其子域，显式写 localhost 或内网域名可作本地开发例外
 http_allow = []

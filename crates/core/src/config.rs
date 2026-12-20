@@ -26,7 +26,9 @@ pub struct Config {
 pub struct PluginConfig {
     /// 额外放行给插件子进程的环境变量名（默认只传 PATH/HOME/TMPDIR/LANG/TZ 等最小集合）。
     pub env_allow: Vec<String>,
-    /// 插件 `http_get/http_post` 回调允许访问的域名后缀（空 = 不限制，保持兼容）。
+    /// 插件 `http_get/http_post` 与扩展 `http_request` 回调允许访问的域名后缀。
+    /// 空 = 允许公网域名但拒绝私网/回环/链路本地/云元数据目标（解析到内网 IP 的域名亦拒）；
+    /// 非空 = 仅精确或子域匹配；名单里显式写某主机名（如 `localhost` 或内网域名）时允许其解析到私网（本地开发例外）。
     pub http_allow: Vec<String>,
 }
 

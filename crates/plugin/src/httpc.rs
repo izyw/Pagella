@@ -1,13 +1,15 @@
 //! 插件宿主内置的最小 HTTP/1.1 客户端（用于 `capability http` 的 http_get / http_post 回调）。
 //!
 //! 约束：
-//! - 仅支持明文 `http://`（当前构建未链接 TLS 库；`https://` 返回明确错误，进程插件可在插件
-//!   进程内自行请求，无沙箱限制）；
+//! - 仅支持明文 `http://`；`https://` 经系统 curl（core::net 带 `--resolve` 钉 IP），仍不跟随 3xx；
 //! - 不自动跟随 3xx 重定向（3xx 视为错误并返回状态码与 Location 提示）；
 //! - 整个请求（连接 + 写入 + 读完响应）超时 `HTTP_TIMEOUT`（5 秒）；
 //! - 原始响应上限 4MB、解出的响应体上限 `MAX_HTTP_BODY`（1MB）；
 //! - 只发 `Connection: close`，支持 `Transfer-Encoding: chunked` 响应解码；
-//! - 与进程插件的信任假设一致（插件本身无沙箱），不做内网地址过滤。
+//! - 出站前统一经 [`crate::process::check_outbound_url`] 校验（白名单 + 私网封堵 + DNS 解析），
+//!   并直连已校验 `SocketAddr` / curl `--resolve` 钉死 IP，禁止二次域名解析（防 DNS rebinding）；
+//!   空名单时允许公网域名但拒绝私网/回环/链路本地/云元数据目标（显式把域名写入 `plugin.http_allow`
+//!   可作本地开发例外）。
 
 use std::time::Duration;
 
@@ -122,9 +124,32 @@ fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
 
 async fn request_inner(method: &str, url: &str, body: Option<&str>) -> Result<String, String> {
     let parsed = parse_http_url(url)?;
-    let mut stream = TcpStream::connect((parsed.host.as_str(), parsed.port))
-        .await
-        .map_err(|e| format!("capability http: 连接 {}:{} 失败: {e}", parsed.host, parsed.port))?;
+    // 统一出站校验：白名单 + 私网封堵 + DNS 解析；直连已校验 SocketAddr，禁止二次域名解析（防 rebinding）。
+    // Host 头保持原 authority（parsed.host_header），仅连接目标改为已校验 IP。
+    let target = crate::process::check_outbound_url(url).await?;
+    if target.host != parsed.host.to_ascii_lowercase() || target.port != parsed.port {
+        return Err("capability http: URL 校验结果与请求主机不一致".to_string());
+    }
+    let mut last_err: Option<String> = None;
+    let mut stream = None;
+    for addr in &target.addrs {
+        match TcpStream::connect(*addr).await {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(format!(
+                    "capability http: 连接 {}:{} 失败: {e}",
+                    parsed.host, parsed.port
+                ));
+            }
+        }
+    }
+    let mut stream = match stream {
+        Some(s) => s,
+        None => return Err(last_err.unwrap_or_else(|| "capability http: 无可用目标地址".to_string())),
+    };
     let mut req = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Pagella-Plugin/1\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
         parsed.path, parsed.host_header
@@ -212,9 +237,21 @@ async fn request_inner(method: &str, url: &str, body: Option<&str>) -> Result<St
 pub async fn request(method: &str, url: &str, body: Option<&str>) -> Result<String, String> {
     let u = url.trim();
     if u.to_ascii_lowercase().starts_with("https://") {
-        // 0.8.1：HTTPS 交给系统 curl（core::net），不再直接拒绝；仍不跟随 3xx。
-        let (status, body) = pagella_core::net::request(method, u, &[], body.as_deref().map(str::as_bytes), (HTTP_TIMEOUT.as_secs()).max(1))
-            .await?;
+        // 0.8.1：HTTPS 交给系统 curl（core::net）；仍不跟随 3xx。
+        // 出站校验：先 check_outbound_url（白名单 + 私网封堵 + DNS 解析），再用 --resolve 把
+        // curl 钉死到已校验 IP（禁止 curl 二次解析，防 DNS rebinding）。校验在拼 curl 前完成，
+        // 因此私网域名解析结果在到达 curl 前即被拒绝。
+        let target = crate::process::check_outbound_url(u).await?;
+        let resolves = crate::process::resolve_entries(&target);
+        let (status, body) = pagella_core::net::request_with_resolve(
+            method,
+            u,
+            &[],
+            body.as_deref().map(str::as_bytes),
+            (HTTP_TIMEOUT.as_secs()).max(1),
+            resolves.as_deref(),
+        )
+        .await?;
         if (300..400).contains(&status) {
             return Err(format!("capability http: 不跟随重定向（HTTP {status}）；请在插件内自行处理或改用最终地址"));
         }

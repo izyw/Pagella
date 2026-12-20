@@ -411,7 +411,19 @@ async fn dispatch(h: &HostCtx, op: &str, a: &Value) -> Result<Value, String> {
             } else {
                 Some(body_text.as_bytes())
             };
-            let (status, bytes) = pagella_core::net::request(&method, &url, &headers, body, timeout).await?;
+            // 出站统一校验：白名单 + 私网封堵 + DNS 解析，并用 --resolve 把 curl 钉死到已校验 IP
+            // （禁止二次解析，防 DNS rebinding）；空名单默认拒绝私网/回环/云元数据目标。
+            let target = crate::process::check_outbound_url(&url).await?;
+            let resolves = crate::process::resolve_entries(&target);
+            let (status, bytes) = pagella_core::net::request_with_resolve(
+                &method,
+                &url,
+                &headers,
+                body,
+                timeout,
+                resolves.as_deref(),
+            )
+            .await?;
             let text = String::from_utf8_lossy(&bytes).to_string();
             Ok(json!({"status": status, "body": text}))
         }

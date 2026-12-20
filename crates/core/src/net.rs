@@ -71,6 +71,31 @@ pub async fn request(
     body: Option<&[u8]>,
     timeout_secs: u64,
 ) -> Result<(u16, Vec<u8>), String> {
+    request_inner(method, url, headers, body, timeout_secs, None).await
+}
+
+/// 同 [`request`]，但额外用 curl `--resolve host:port:ip` 把目标钉死为调用方已校验的 IP，
+/// 避免 curl 再次解析域名（防 DNS rebinding）。`resolve` 条目形如 `example.com:443:93.184.216.34`
+/// （IPv6 地址不带方括号）。原签名保持不变，内部调用方按需选用带 resolve 的版本。
+pub async fn request_with_resolve(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    resolve: Option<&[String]>,
+) -> Result<(u16, Vec<u8>), String> {
+    request_inner(method, url, headers, body, timeout_secs, resolve).await
+}
+
+async fn request_inner(
+    method: &str,
+    url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    resolve: Option<&[String]>,
+) -> Result<(u16, Vec<u8>), String> {
     valid_http_url(url)?;
     let m = method.to_ascii_uppercase();
     if !matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD") {
@@ -95,6 +120,13 @@ pub async fn request(
         .stderr(Stdio::piped());
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
+    }
+    if let Some(entries) = resolve {
+        for r in entries {
+            if !r.is_empty() {
+                cmd.arg("--resolve").arg(r);
+            }
+        }
     }
     if let Some(b) = body {
         if b.len() > REQUEST_MAX_BYTES {
