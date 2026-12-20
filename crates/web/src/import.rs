@@ -21,7 +21,7 @@ use chrono::{NaiveDate, NaiveDateTime, TimeZone};
 use chrono_tz::Tz;
 use pagella_core::repo;
 use pagella_core::util::{ip_prefix, now, slugify_ascii};
-use pagella_render::{excerpt_from_html, html_hash, render_markdown};
+use pagella_render::{excerpt_from_html, html_hash, render_markdown, sanitize};
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -1707,7 +1707,8 @@ pub async fn run_import(
         let rendered = render_markdown(&draft.text);
         let content_arg = json!({"post_id": 0, "html": rendered.html}).to_string();
         let content_out = st.plugins.run_filter("filter.content", db, &content_arg).await;
-        let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
+        // 审计 #6 补漏：与正文保存路径一致，插件输出入库前二次清洗。
+        let html = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
         let ex_raw = excerpt_from_html(&html, 150);
         let ex_arg = json!({"post_id": 0, "excerpt": ex_raw}).to_string();
         let ex_out = st.plugins.run_filter("filter.excerpt", db, &ex_arg).await;

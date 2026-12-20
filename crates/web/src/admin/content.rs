@@ -3,7 +3,7 @@
 use super::*;
 
 use pagella_core::util::slugify_ascii;
-use pagella_render::{excerpt_from_html, html_hash, render_markdown};
+use pagella_render::{excerpt_from_html, html_hash, render_markdown, sanitize};
 
 /// 内容类型的权限分区：post 归 posts，page 归 pages，自定义类型归 posts。
 fn kind_section(kind: &str) -> &'static str {
@@ -2404,7 +2404,8 @@ async fn rerender_all_contents(st: &Arc<AppState>) -> usize {
         let rendered = render_markdown(&r.text);
         let content_arg = json!({"post_id": r.id, "html": rendered.html}).to_string();
         let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
-        let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
+        // 审计 #6 补漏：重放路径与保存路径一致，插件输出写回前二次清洗。
+        let html = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
         let excerpt_raw = excerpt_from_html(&html, 150);
         let excerpt_arg = json!({"post_id": r.id, "excerpt": excerpt_raw}).to_string();
         let excerpt_out = st.plugins.run_filter("filter.excerpt", &st.db, &excerpt_arg).await;

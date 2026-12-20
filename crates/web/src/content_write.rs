@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pagella_core::models::Meta;
 use pagella_core::repo;
 use pagella_core::util::{now, slugify_ascii};
-use pagella_render::{excerpt_from_html, extract_sections, html_hash, render_markdown_hooked, RenderHooks};
+use pagella_render::{excerpt_from_html, extract_sections, html_hash, render_markdown_hooked, sanitize, RenderHooks};
 use serde_json::{json, Map, Value};
 
 use crate::{render_public, static_pages, AppState};
@@ -365,7 +365,9 @@ pub async fn content_write(
     };
     let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
     let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
-    let html = pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone());
+    // 审计 #6 补漏：插件输出入库前强制二次清洗（与 render_markdown_with 口径一致），
+    // 否则恶意/有 bug 的 filter 插件可注入 <script>/事件属性造成存储型 XSS。
+    let html = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
     let excerpt_raw = excerpt_from_html(&html, 150);
     let excerpt_arg = json!({"post_id": id, "excerpt": excerpt_raw}).to_string();
     let excerpt_out = st.plugins.run_filter("filter.excerpt", &st.db, &excerpt_arg).await;
