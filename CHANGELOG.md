@@ -2,6 +2,14 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.5] - 2026-12-20
+
+**后台内置皮肤与前台主题解耦；后台左上角品牌改为程序名 Pagella（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变；前台页面与接口零变化）**
+
+- **皮肤相互独立**：后台页面根元素新增 `data-admin-skin="zhimo"`（`crates/web/src/admin/mod.rs`），`crates/web/assets/admin.css` 的全部 token 与亮/暗色覆盖由 `:root` 收拢到 `:root[data-admin-skin="zhimo"]` 与 `:root[data-admin-skin="zhimo"][data-theme="…"]`——后台皮肤内嵌于程序、只作用于后台页面，不读取 `usr/themes/*` 的前台主题文件与主题设置，前台主题的 CSS / 主题设置也不会影响后台；前台公开页不加载 `admin.css`、不带该属性。`crates/web/src/builtin.rs` 与 `admin.css` 顶部注记补充该约定。
+- **左上角品牌**：后台侧栏 `.side-brand` 由「纸墨 / Pagella 0.9.x」改为「Pagella / v0.9.x」——皮肤名「纸墨」不再作为程序名出现，程序名固定为 Pagella；默认后台皮肤仍是现用的这套「纸墨 v3 · 编务台」，外观其余不变。
+- **测试**：`crates/web/tests/router_smoke.rs` 登录页断言增加 `data-admin-skin="zhimo"` 与「后台页不引用 `/assets/themes/`」；`scripts/e2e.sh` 增加登录页 / 后台页皮肤标识、左上角品牌为 Pagella 且不含 `<span class="bn">纸墨</span>`、后台不引用前台主题资源、前台首页不混入后台皮肤资源共 7 项断言。`cargo test --workspace --offline` 99 项全过；e2e **PASS=351 FAIL=0 SKIP=0**（日志 `E:/test/tmp/e2e095.log`）。
+
 ## [0.9.4] - 2026-12-20
 
 **后台管理界面整体重设计「纸墨 v3 · 编务台」（无数据库迁移：schema 仍为 7，主题接口 1 / 插件接口 1 不变；前台页面与接口零变化）**

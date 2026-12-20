@@ -179,6 +179,7 @@ C=$(api GET /admin/login); need "GET /admin/login → 200" "$C" "200"
 need "登录页 Cache-Control: no-store" "$(hdr cache-control)" "no-store"
 need "登录页下发 __Host-csrf" "$(hdr set-cookie)" "__Host-csrf="
 need "登录页含 csrf_token 字段" "$(body)" 'name="csrf_token"'
+need "登录页带后台独立皮肤标识" "$(body)" 'data-admin-skin="zhimo"'
 
 C=$(api GET /admin); need "未登录 /admin → 303" "$C" "303"
 need "未登录跳转登录页" "$(hdr location)" "/admin/login"
@@ -196,6 +197,10 @@ if [ -n "$SID_LINE" ]; then ok "登录下发 __Host-sid"; else bad "登录未下
 
 C=$(api GET /admin -b "$JAR"); need "登录后 /admin → 200" "$C" "200"
 need "后台页标题" "$(body)" "仪表盘"
+need "后台页带独立皮肤标识 data-admin-skin" "$(body)" 'data-admin-skin="zhimo"'
+need "后台左上角品牌为程序名 Pagella" "$(body)" '<span class="bn">Pagella</span>'
+if printf '%s' "$(body)" | grep -q '<span class="bn">纸墨</span>'; then bad "后台左上角仍把皮肤名当程序名"; else ok "后台左上角不显示皮肤名"; fi
+if printf '%s' "$(body)" | grep -q '/assets/themes/'; then bad "后台页面混入了前台主题资源"; else ok "后台页面不引用前台主题资源"; fi
 
 # 已登录 POST /admin/preview：取后台页中 csrf_token，验证 Markdown 渲染 + XSS 清洗
 TOKEN2=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
@@ -208,6 +213,10 @@ else
   need "预览输出 <strong>hi</strong>" "$(body)" "<strong>hi</strong>"
   if printf '%s' "$(body)" | grep -q '<script'; then bad "预览未清洗 <script>"; else ok "预览已清洗 <script>"; fi
 fi
+
+# 0.9.5：后台皮肤与前台主题相互独立——前台首页不加载后台皮肤、不带后台皮肤作用域标识
+C=$(api GET /); need "独立性回归：前台首页 → 200" "$C" "200"
+if printf '%s' "$(body)" | grep -q 'data-admin-skin\|/assets/admin/admin.css'; then bad "前台页面混入了后台皮肤"; else ok "前台页面不加载后台皮肤"; fi
 
 # ---------- 第三方主题/插件接入（0.1.4）：上传 → 启用 → 生效 → 停用 → 删除 ----------
 echo "[3/3++] 第三方主题与插件接入"

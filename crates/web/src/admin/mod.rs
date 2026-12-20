@@ -233,6 +233,11 @@ const NAV: &[(&str, &str, &str, &str)] = &[
     ("", "profile", "个人资料", "profile"),
 ];
 
+/// 内置后台皮肤标识（默认皮肤「纸墨 v3 · 编务台」）：只作用于后台自有页面，与前台主题系统
+/// （`usr/themes/*`，用户可自定义）相互独立——后台不加载前台主题资源，前台也不加载本皮肤。
+/// admin.css 的 token 与暗色覆盖都限定在 `:root[data-admin-skin="<此值>"]` 上。
+pub(crate) const ADMIN_SKIN_ID: &str = "zhimo";
+
 /// 顶栏三态主题切换按钮（图标由 CSS 按 `data-mode` 切换，状态由 admin.js 读写 `pagella.theme`）。
 const THEME_TOGGLE: &str = "<button class=\"icon-btn theme-toggle\" type=\"button\" data-mode=\"auto\" aria-label=\"主题：自动（点击切换）\"><svg class=\"i-auto\" viewBox=\"0 0 18 18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" aria-hidden=\"true\"><circle cx=\"9\" cy=\"9\" r=\"6\"/><path d=\"M9 3a6 6 0 0 0 0 12z\" fill=\"currentColor\" stroke=\"none\"/></svg><svg class=\"i-light\" viewBox=\"0 0 18 18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" aria-hidden=\"true\"><circle cx=\"9\" cy=\"9\" r=\"3.2\"/><path d=\"M9 1.5v2M9 14.5v2M1.5 9h2M14.5 9h2M3.7 3.7l1.4 1.4M12.9 12.9l1.4 1.4M14.3 3.7l-1.4 1.4M5.1 12.9l-1.4 1.4\"/></svg><svg class=\"i-dark\" viewBox=\"0 0 18 18\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" aria-hidden=\"true\"><path d=\"M15 10.6A6.2 6.2 0 0 1 7.4 3a6.2 6.2 0 1 0 7.6 7.6z\"/></svg></button>";
 
@@ -295,7 +300,7 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
     }
     format!(
         concat!(
-            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+            "<!DOCTYPE html><html lang=\"zh-CN\" data-admin-skin=\"{skin}\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella 后台</title>",
             "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css\">",
@@ -303,7 +308,7 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
             "</head><body class=\"admin\">",
             "<a class=\"skip\" href=\"#main\">跳到主内容</a>",
             "<aside class=\"side\">",
-            "<div class=\"side-brand\"><span class=\"bn\">纸墨</span><span class=\"bv\">Pagella {ver}</span></div>",
+            "<div class=\"side-brand\"><span class=\"bn\">Pagella</span><span class=\"bv\">v{ver}</span></div>",
             "<nav aria-label=\"后台导航\">{nav}</nav>",
             "</aside>",
             "<div class=\"admin-main\">",
@@ -321,6 +326,7 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
         cg = esc(crumb_group),
         n = esc(&a.nonce),
         ver = esc(APP_VERSION),
+        skin = ADMIN_SKIN_ID,
         new_post = new_post,
         toggle = THEME_TOGGLE,
         userbtn = userbtn,
@@ -335,7 +341,7 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
 pub(crate) fn auth_layout(nonce: &str, title: &str, body: &str) -> String {
     format!(
         concat!(
-            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+            "<!DOCTYPE html><html lang=\"zh-CN\" data-admin-skin=\"{skin}\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella</title>",
             "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css\">",
@@ -347,6 +353,7 @@ pub(crate) fn auth_layout(nonce: &str, title: &str, body: &str) -> String {
         ),
         t = esc(title),
         n = esc(nonce),
+        skin = ADMIN_SKIN_ID,
         body = body,
     )
 }

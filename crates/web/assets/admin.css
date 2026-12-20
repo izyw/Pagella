@@ -1,11 +1,16 @@
-/* Pagella 后台样式 · 纸墨 v3「编务台」
-   纯本地、无外部字体与图片；OKLCH light-dark() 双色随系统切换，[data-theme] 覆盖；
-   token 与前台默认主题「纸墨」同一套（设计方案 v13 §27）。
+/* Pagella 内置后台皮肤 ·「纸墨 v3 · 编务台」（默认后台皮肤）
+   与前台主题（usr/themes/*，用户可自定义）相互独立：本文件内嵌在程序二进制里，
+   只随带 data-admin-skin="zhimo" 的后台页面加载；不读取前台主题的文件与设置，
+   前台主题的 CSS / 主题设置也不会改变后台外观。本皮肤的全部 token 挂在自己的
+   皮肤选择器上，不会下发到前台公开页面。后台品牌区只显示程序名 Pagella，
+   皮肤名仅在内部标识与本注释中出现。
+   纯本地、无外部字体与图片；OKLCH light-dark() 双色随系统切换，[data-theme] 覆盖。
+   token 取色与默认前台主题「纸墨」相近（设计方案 v13 §27），但两套各自维护、互不依赖。
    原则：内容直接落在纸面上，靠眉题 / 序号 / 细线 / 留白分节；只有表格、编辑器、
    侧栏面板等承载密排信息的表面才铺 --surface + 1px 细线，不做卡片套卡片；
    卡片 / 按钮 / 输入框一律无投影；朱砂只做印章与关键强调。 */
 
-:root {
+:root[data-admin-skin="zhimo"] {
   color-scheme: light dark;
 
   /* 色板 */
@@ -69,11 +74,11 @@
   --ease-out: cubic-bezier(0.25, 1, 0.5, 1);
 }
 
-:root[data-theme="light"] {
+:root[data-admin-skin="zhimo"][data-theme="light"] {
   color-scheme: light;
 }
 
-:root[data-theme="dark"] {
+:root[data-admin-skin="zhimo"][data-theme="dark"] {
   color-scheme: dark;
 }
 

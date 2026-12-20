@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 发布打包脚本（0.9.4，规格见设计方案 v11 第 23.1 节）
+# Pagella 发布打包脚本（0.9.5，规格见设计方案 v11 第 23.1 节）
 #
 # 用法：
 #   bash scripts/pack.sh              组装二进制发布包 pagella-<ver>-linux-x86_64.tar.xz（同时出 .tar.gz 兼容包），

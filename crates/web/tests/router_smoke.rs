@@ -286,6 +286,8 @@ async fn admin_login_page_and_csrf_gate() {
     assert!(html.contains("name=\"csrf_token\""), "登录表单缺 csrf_token");
     assert!(html.contains("name=\"username\"") && html.contains("name=\"password\""), "登录表单字段异常");
     assert!(html.contains("/assets/admin/admin.css"), "登录页未引用后台样式");
+    assert!(html.contains("data-admin-skin=\"zhimo\""), "后台页面缺少内置皮肤作用域标识 data-admin-skin");
+    assert!(!html.contains("/assets/themes/"), "后台页面不应引用前台主题资源");
 
     // 3) 缺 CSRF 的登录 POST → 303 ?e=3
     let req = Request::builder()
