@@ -1,4 +1,4 @@
-# Pagella Docker Compose（0.9.3）
+# Pagella Docker Compose（0.9.4）
 #
 # 只允许两个服务：app（唯一常驻服务：Pagella 应用 + Nginx 反代合一，单镜像）与
 # certbot（独立 profile，仅 run 调用一次申请证书）。
@@ -17,7 +17,7 @@
 
 services:
   app:
-    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.9.3}
+    image: ${PAGELLA_IMAGE:-docker.io/izyw/pagella:0.9.4}
     build:
       context: .
       dockerfile: Dockerfile

@@ -331,11 +331,11 @@ fi
 # ---------- 0.7.3：内置评论广告过滤插件 comment-guard（filter.comment / admin.page，默认不启用） ----------
 echo "[3/3+++] 内置评论广告过滤插件 comment-guard"
 if [ -n "$PYEXE" ]; then
-  card_of() { # card_of <插件 id>：从 $TMP/body（插件列表页）抽出该插件卡片的徽标片段
+    card_of() { # card_of <插件 id>：从 $TMP/body（插件列表页）抽出该插件条目的徽标片段
     "$PYEXE" - "$1" "$TMP/body" <<'PY'
 import re, sys
 pid, html = sys.argv[1], open(sys.argv[2], encoding="utf-8", errors="replace").read()
-m = re.search(r'<h2>[^<]*<span class="mono muted">' + re.escape(pid) + r' v[^<]*</span></h2><div>(.*?)</div></div>', html, re.S)
+m = re.search(r'<div class="pi-head"><h2>[^<]*<span class="mono">' + re.escape(pid) + r' v[^<]*</span></h2><div>(.*?)</div></div>', html, re.S)
 print(m.group(1) if m else "")
 PY
   }

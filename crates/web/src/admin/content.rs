@@ -357,13 +357,13 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     let view_link = match &existing {
         Some(c) if c.status == "publish" => {
             let url = render_public::permalink(c, &site, &cat_slug_existing);
-            format!("<a class=\"btn\" href=\"{}\" target=\"_blank\" rel=\"noopener\">查看</a>", esc(&url))
+            format!("<a class=\"btn btn--ghost btn--sm\" href=\"{}\" target=\"_blank\" rel=\"noopener\">查看</a>", esc(&url))
         }
         _ => String::new(),
     };
     let delete_btn = if id_val > 0 {
         format!(
-            "<button class=\"btn danger\" type=\"submit\" form=\"del-form\" data-confirm=\"确认删除这篇内容？\">删除</button>"
+            "<button class=\"btn btn--danger btn--sm\" type=\"submit\" form=\"del-form\" data-confirm=\"确认删除这篇内容？\">删除</button>"
         )
     } else {
         String::new()
@@ -401,14 +401,14 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     }
     let type_fields = match &type_def {
         Some(def) if !def.fields.is_empty() => {
-            let mut html = String::from("<details open><summary>类型字段</summary>");
+            let mut html = String::from("<details class=\"rail-sec\" open><summary>类型字段</summary><div class=\"rail-body\">");
             for f in &def.fields {
                 let cur = existing_field_map
                     .remove(&f.key)
                     .unwrap_or_else(|| f.default.clone());
                 html.push_str(&type_field_html(f, &cur));
             }
-            html.push_str("</details>");
+            html.push_str("</div></details>");
             html
         }
         _ => String::new(),
@@ -430,7 +430,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     };
     let rev_link = if id_val > 0 {
         format!(
-            "<a class=\"btn ghost\" href=\"{base}/{id}/revisions\">历史版本（{rev_count}）</a>",
+            "<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}/revisions\">历史版本（{rev_count}）</a>",
             base = kind_base(kind),
             id = id_val,
         )
@@ -439,7 +439,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     };
     let klabel = kind_label(kind);
     let heading = if id_val > 0 {
-        format!("编辑{klabel}：{}", esc(&title))
+        format!("编辑{klabel}：{}", title)
     } else {
         format!("新建{klabel}")
     };
@@ -460,7 +460,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
                         let clean = pagella_render::sanitize(html);
                         if !clean.trim().is_empty() {
                             form_panels = format!(
-                                "<details class=\"card plugin-panel\"><summary>扩展</summary>{clean}</details>"
+                                "<details class=\"rail-sec card\"><summary>扩展</summary><div class=\"rail-body\">{clean}</div></details>"
                             );
                         }
                     }
@@ -477,15 +477,63 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         String::new()
     };
     let body = format!(
-        "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\"><div class=\"card\"><h2 class=\"sr\">{heading}</h2><input class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"><div class=\"editor-grid\"><div class=\"editor-main\"><div class=\"toolbar\">{toolbar}</div><textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea><div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div><div class=\"preview-label muted small\">分屏预览（防抖 300ms，与前台同一套清洗管线）</div><div id=\"preview\" class=\"preview markdown-body\"></div></div><aside class=\"editor-side\"><details open><summary>发布</summary><label>状态<select name=\"status\">{status_opts}</select></label><label>时间（站点时区 {tz}）<input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label><label>网址别名 slug<input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label><label>自定义链接（留空按规则自动生成）<input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label><div class=\"muted small\">当前访问地址：<code>{eff}</code> · 文章链接规则：<code>{rule}</code></div><label class=\"row\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}> 允许评论</label><label>访问密码（留空公开）<input name=\"password\" value=\"{pwd}\"></label><label>模板（可选，如 post.html）<input name=\"template\" value=\"{tpl}\"></label><label>语言（如 zh-CN，留空跟随站点）<input name=\"lang\" value=\"{lang}\"></label><label>翻译关联键（同键不同语言互为译文）<input name=\"translation_key\" value=\"{tkey}\"></label><label>旧链接（每行一个，301 跳到当前地址）<textarea name=\"aliases\" rows=\"2\">{aliases}</textarea></label><label>排序（数字，越小越前）<input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label><label>封面媒体 ID<input name=\"cover_media_id\" value=\"{cover}\"></label><label class=\"row\"><input type=\"checkbox\" name=\"sticky\" value=\"1\"{sticky_chk}> 置顶（首页与列表优先展示）</label></details><details open><summary>分类与标签</summary><label>分类（逗号分隔）<input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label><label>标签（逗号分隔）<input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label></details>{type_fields}<details open><summary>自定义字段</summary><div id=\"field-rows\">{field_rows}</div><button type=\"button\" class=\"btn ghost btn--sm\" data-add-field>＋ 添加字段</button><div class=\"muted small\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</div></details>{form_panels}<div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存</button>{view}{rev_link}{delete_btn}<a class=\"btn ghost\" href=\"{base}\">返回列表</a></div></aside></div></div></form>{del_form}",
+        concat!(
+            "<form id=\"edit-form\" method=\"post\" action=\"/admin/posts/save\" class=\"editor-form\" data-draft-key=\"{dkey}\">",
+            "{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{kind}\">",
+            "<div class=\"edit-bar\">",
+            "<div class=\"edit-state\"><span class=\"eid\">#{id}</span><span class=\"badge badge--{status_cls}\">{status_label}</span></div>",
+            "<div class=\"edit-spacer\"></div>",
+            "<button class=\"btn btn--primary btn--sm\" type=\"submit\">保存</button>",
+            "{view}{rev_link}{delete_btn}<a class=\"btn btn--ghost btn--sm\" href=\"{base}\">返回列表</a>",
+            "</div>",
+            "<div class=\"edit-grid\">",
+            "<div class=\"edit-main\">",
+            "<div class=\"title-wrap\"><label class=\"sr\" for=\"post-title\">标题</label><input id=\"post-title\" class=\"title-input\" name=\"title\" value=\"{title}\" placeholder=\"标题\" required maxlength=\"200\"></div>",
+            "<div class=\"writer\"><div class=\"md-bar\" role=\"toolbar\" aria-label=\"格式\">{toolbar}</div>",
+            "<textarea id=\"editor\" name=\"text\" rows=\"24\" spellcheck=\"false\" data-id=\"{id}\" placeholder=\"用 Markdown 写作……\">{text}</textarea></div>",
+            "<div class=\"editor-status\"><span id=\"word-count\" class=\"muted small\"></span><span id=\"draft-status\" class=\"muted small\"></span></div>",
+            "<div class=\"preview-sec\"><div class=\"preview-head\"><p class=\"preview-label\">分屏预览</p><span class=\"muted small\">防抖 300ms，与前台同一套清洗管线</span></div>",
+            "<div id=\"preview\" class=\"preview markdown-body\"></div></div>",
+            "</div>",
+            "<aside class=\"edit-rail\">",
+            "<details class=\"rail-sec\" open><summary>发布</summary><div class=\"rail-body\">",
+            "<label class=\"field\"><span class=\"fl\">状态</span><select name=\"status\">{status_opts}</select></label>",
+            "<label class=\"field\"><span class=\"fl\">时间（站点时区 {tz}）</span><input type=\"datetime-local\" name=\"created_at\" value=\"{created}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">网址别名 slug</span><input name=\"slug\" value=\"{slug}\" placeholder=\"留空自动生成\"></label>",
+            "<label class=\"field\"><span class=\"fl\">自定义链接（留空按规则自动生成）</span><input name=\"url_path\" value=\"{upath}\" placeholder=\"如 /notes/hello.html\"></label>",
+            "<div class=\"url-now\"><span>当前访问地址</span><code>{eff}</code></div><p class=\"url-rule\">文章链接规则：<code>{rule}</code></p>",
+            "<label class=\"check\"><input type=\"checkbox\" name=\"allow_comment\" value=\"1\"{ac}><span>允许评论</span></label>",
+            "<label class=\"field\"><span class=\"fl\">访问密码（留空公开）</span><input name=\"password\" value=\"{pwd}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">模板（可选，如 post.html）</span><input name=\"template\" value=\"{tpl}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">语言（如 zh-CN，留空跟随站点）</span><input name=\"lang\" value=\"{lang}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">翻译关联键（同键不同语言互为译文）</span><input name=\"translation_key\" value=\"{tkey}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">旧链接（每行一个，301 跳到当前地址）</span><textarea name=\"aliases\" rows=\"2\">{aliases}</textarea></label>",
+            "<label class=\"field\"><span class=\"fl\">排序（数字，越小越前）</span><input name=\"sort_order\" value=\"{so}\" inputmode=\"numeric\"></label>",
+            "<label class=\"field\"><span class=\"fl\">封面媒体 ID</span><input name=\"cover_media_id\" value=\"{cover}\"></label>",
+            "<label class=\"check\"><input type=\"checkbox\" name=\"sticky\" value=\"1\"{sticky_chk}><span>置顶（首页与列表优先展示）</span></label>",
+            "</div></details>",
+            "<details class=\"rail-sec\" open><summary>分类与标签</summary><div class=\"rail-body\">",
+            "<label class=\"field\"><span class=\"fl\">分类（逗号分隔）</span><input name=\"categories\" value=\"{cats}\" placeholder=\"技术, 随笔\"></label>",
+            "<label class=\"field\"><span class=\"fl\">标签（逗号分隔）</span><input name=\"tags\" value=\"{tags}\" placeholder=\"Rust, SQLite\"></label>",
+            "</div></details>",
+            "{type_fields}",
+            "<details class=\"rail-sec\" open><summary>自定义字段</summary><div class=\"rail-body\">",
+            "<div id=\"field-rows\">{field_rows}</div>",
+            "<button type=\"button\" class=\"btn btn--ghost btn--sm\" data-add-field>＋ 添加字段</button>",
+            "<p class=\"hint\">名称不能含空白；前台模板用 <code>post.fields[\"名称\"]</code> 读取（纯字母名称也可写 <code>post.fields.名称</code>）。</p>",
+            "</div></details>",
+            "{form_panels}",
+            "</aside></div></form>{del_form}",
+        ),
         csrf = a.form_hidden(),
         id = id_val,
         kind = kind,
-        heading = heading,
+        status_cls = badge_cls(&status),
+        status_label = status_label(&status),
+        status_opts = status_options(kind, &status),
         title = esc(&title),
         toolbar = md_toolbar,
         text = esc(&text),
-        status_opts = status_options(kind, &status),
         tz = esc(&tz),
         created = esc(&created_str),
         slug = esc(&slug),
@@ -717,7 +765,7 @@ pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
         let preview: String = r.excerpt.chars().take(60).collect();
         let rev_title = if r.title_raw.is_empty() { &r.title } else { &r.title_raw };
         rows.push_str(&format!(
-            "<tr><td><code>#{rid}</code>{cur}</td><td class=\"col-date\">{when}</td><td>{editor}</td><td>{status}</td><td>{title}</td><td class=\"small\">{preview}</td><td class=\"small\">{fields}</td><td class=\"col-ops\"><div class=\"actions\"><form method=\"post\" action=\"{base}/{id}/revisions/{rid}/restore\" data-confirm=\"确认把内容回滚到这个版本？当前版本会先存入历史。\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">回滚到此版本</button></form><form method=\"post\" action=\"{base}/{id}/revisions/{rid}/delete\" data-confirm=\"确认删除这条历史版本？\">{csrf}<button class=\"btn ghost btn--sm\" type=\"submit\">删除</button></form></div></td></tr>",
+            "<tr><td><code>#{rid}</code>{cur}</td><td class=\"col-date\">{when}</td><td>{editor}</td><td>{status}</td><td>{title}</td><td class=\"small\">{preview}</td><td class=\"small\">{fields}</td><td class=\"col-ops\"><div class=\"actions\"><form method=\"post\" action=\"{base}/{id}/revisions/{rid}/restore\" data-confirm=\"确认把内容回滚到这个版本？当前版本会先存入历史。\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">回滚到此版本</button></form><form method=\"post\" action=\"{base}/{id}/revisions/{rid}/delete\" data-confirm=\"确认删除这条历史版本？\">{csrf}<button class=\"btn btn--ghost btn--sm\" type=\"submit\">删除</button></form></div></td></tr>",
             rid = r.id,
             cur = if i == 0 { " <span class=\"muted small\">最近</span>" } else { "" },
             when = esc(&when),
@@ -732,11 +780,14 @@ pub(super) async fn post_revisions(a: &Actx, kind: &str, id: i64) -> Response {
         ));
     }
     if revs.is_empty() {
-        rows.push_str("<tr><td colspan=\"8\" class=\"muted\">还没有历史版本：内容第一次被修改前，旧版本会自动保存到这里。</td></tr>");
+        rows.push_str("<tr><td colspan=\"8\" class=\"empty-cell\">还没有历史版本：内容第一次被修改前，旧版本会自动保存到这里。</td></tr>");
     }
     let title_now = if c.title_raw.is_empty() { c.title.clone() } else { c.title_raw.clone() };
     let body = format!(
-        "<div class=\"card\"><div class=\"actions\"><a class=\"btn ghost\" href=\"{base}/{id}\">返回编辑</a></div><p class=\"muted small\">当前版本：{title_now}（{status}，{modified}）。每次保存前旧版本自动存入这里，最多保留 50 条；回滚前也会先把当前版本存进来。</p><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>版本</th><th>时间</th><th>修改人</th><th>状态</th><th>标题</th><th>摘要</th><th>自定义字段</th><th>操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
+        concat!(
+            "<div class=\"toolbar\"><p class=\"sec-desc\">当前版本：{title_now}（{status}，{modified}）。每次保存前旧版本自动存入这里，最多保留 50 条；回滚前也会先把当前版本存进来。</p><span class=\"result-meta\"><a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">返回编辑</a></span></div>",
+            "<div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>版本</th><th class=\"col-date\">时间</th><th>修改人</th><th>状态</th><th>标题</th><th>摘要</th><th>自定义字段</th><th class=\"col-ops\">操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
+        ),
         base = base,
         id = id,
         title_now = esc(&title_now),
@@ -793,10 +844,16 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
         tax_list.push((t.name.clone(), t.label_or_name(), t.hierarchical));
     }
     let mut del_forms = String::new();
+    let mut jump = String::new();
     let mut body = String::new();
     for (mtype, label, hierarchical) in &tax_list {
         let list = repo::meta_list(&a.st.db, mtype).await.unwrap_or_default();
-        let mut trs = String::new();
+        jump.push_str(&format!(
+            "<a href=\"#tax-{mtype}\">{label}<span class=\"n mono\">{n}</span></a>",
+            label = esc(label),
+            n = list.len(),
+        ));
+        let mut terms = String::new();
         for m in list.iter() {
             let parent_ctrl = if *hierarchical {
                 let mut opts = String::from("<option value=\"0\">无（顶级）</option>");
@@ -808,12 +865,35 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
                         esc(&p.name)
                     ));
                 }
-                format!("<select name=\"parent_id\" aria-label=\"父级\">{opts}</select>")
+                format!(
+                    "<label class=\"field\"><span class=\"fl\">父级</span><select name=\"parent_id\" aria-label=\"父级\">{opts}</select></label>"
+                )
             } else {
                 String::new()
             };
-            trs.push_str(&format!(
-                "<tr><td><form id=\"mf-{id}\" method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><input name=\"name\" value=\"{name}\" required><input name=\"slug\" value=\"{slug}\" placeholder=\"slug\"><input name=\"description\" value=\"{desc}\" placeholder=\"描述\"><input name=\"sort_order\" value=\"{so}\" class=\"w60\">{parent_ctrl}</form></td><td class=\"mono\">{cnt}</td><td class=\"mono\">{created}</td><td class=\"ops\"><button class=\"link\" type=\"submit\" form=\"mf-{id}\">保存</button><button class=\"link danger\" type=\"submit\" form=\"md-{id}\" data-confirm=\"确认删除{mtype_label}「{name}」？关联关系会一并解除。\">删除</button></td></tr>",
+            let desc_line = if m.description.trim().is_empty() {
+                String::new()
+            } else {
+                format!("<span class=\"term-desc-line\">{}</span>", esc(&m.description))
+            };
+            terms.push_str(&format!(
+                concat!(
+                    "<details class=\"term\" id=\"term-{id}\"><summary>",
+                    "<span class=\"term-name\">{name}</span><span class=\"term-slug mono\">{slug}</span>",
+                    "<span class=\"term-meta\"><span class=\"cnt mono\">{cnt} 篇</span>{desc_line}</span></summary>",
+                    "<div class=\"term-body\"><form id=\"mf-{id}\" method=\"post\" action=\"/admin/metas/save\" class=\"form term-form\">",
+                    "{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\">",
+                    "<div class=\"field-grid\">",
+                    "<label class=\"field\"><span class=\"fl\">名称</span><input name=\"name\" value=\"{name}\" required></label>",
+                    "<label class=\"field\"><span class=\"fl\">slug</span><input name=\"slug\" value=\"{slug}\" placeholder=\"slug\"></label>",
+                    "<label class=\"field span2\"><span class=\"fl\">描述</span><input name=\"description\" value=\"{desc}\" placeholder=\"一句话描述（可选）\"></label>",
+                    "<label class=\"field\"><span class=\"fl\">排序</span><input name=\"sort_order\" value=\"{so}\" class=\"w60\" inputmode=\"numeric\"></label>",
+                    "{parent_ctrl}",
+                    "</div>",
+                    "<div class=\"form-actions\"><button class=\"btn btn--primary btn--sm\" type=\"submit\">保存</button>",
+                    "<button class=\"link danger\" type=\"submit\" form=\"md-{id}\" data-confirm=\"确认删除{mtype_label}「{name}」？关联关系会一并解除。\">删除</button></div>",
+                    "</form></div></details>",
+                ),
                 id = m.id,
                 csrf = a.form_hidden(),
                 mtype = mtype,
@@ -821,10 +901,10 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
                 name = esc(&m.name),
                 slug = esc(&m.slug),
                 desc = esc(&m.description),
+                desc_line = desc_line,
                 so = m.sort_order,
                 parent_ctrl = parent_ctrl,
                 cnt = m.count,
-                created = m.id,
             ));
             del_forms.push_str(&format!(
                 "<form id=\"md-{id}\" method=\"post\" action=\"/admin/metas/{id}/delete\" class=\"hidden\">{csrf}</form>",
@@ -832,28 +912,50 @@ pub(super) async fn metas_page(a: &Actx) -> Response {
                 csrf = a.form_hidden()
             ));
         }
-        if trs.is_empty() {
-            trs.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无</td></tr>");
+        if terms.is_empty() {
+            terms.push_str(&format!("<p class=\"term-empty\">还没有{label}，在右侧新建一个。</p>", label = esc(label)));
         }
         let parent_new = if *hierarchical {
             let mut opts = String::from("<option value=\"0\">无（顶级）</option>");
             for p in list.iter() {
                 opts.push_str(&format!("<option value=\"{}\">{}</option>", p.id, esc(&p.name)));
             }
-            format!("<label>父级<select name=\"parent_id\">{opts}</select></label>")
+            format!("<label class=\"field\"><span class=\"fl\">父级</span><select name=\"parent_id\">{opts}</select></label>")
         } else {
             String::new()
         };
         body.push_str(&format!(
-            "<div class=\"card\"><h2>{label} <span class=\"mono muted\">{mtype}</span></h2><form method=\"post\" action=\"/admin/metas/save\" class=\"inline-form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"0\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\"><label>名称<input name=\"name\" required placeholder=\"新{label}名称\"></label><label>slug<input name=\"slug\" placeholder=\"留空自动\"></label><label>描述<input name=\"description\"></label>{parent_new}<label>排序<input name=\"sort_order\" value=\"0\" class=\"w60\"></label><button class=\"btn primary\" type=\"submit\">新增{label}</button></form><table class=\"table\"><thead><tr><th>名称 / slug / 描述 / 排序 / 父级</th><th>数量</th><th>ID</th><th></th></tr></thead><tbody>{trs}</tbody></table></div>",
-            label = esc(label),
+            concat!(
+                "<section class=\"sec\" id=\"tax-{mtype}\" aria-labelledby=\"h-{mtype}\">",
+                "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-{mtype}\"><span class=\"sec-no\">{no}</span>{label} <span class=\"mono muted small\">{mtype}</span></h2>",
+                "<p class=\"sec-desc\">展开条目可直接改名、改 slug 与描述；删除{label}会同时解除它与内容的关联。</p></div></div>",
+                "<div class=\"tax-layout\">",
+                "<div class=\"tax-list\">{terms}</div>",
+                "<aside class=\"create-box\"><p class=\"ttl\">新增{label}</p>",
+                "<form method=\"post\" action=\"/admin/metas/save\" class=\"form\">{csrf}",
+                "<input type=\"hidden\" name=\"id\" value=\"0\"><input type=\"hidden\" name=\"type\" value=\"{mtype}\">",
+                "<label class=\"field\"><span class=\"fl\">名称</span><input name=\"name\" required placeholder=\"新{label}名称\"></label>",
+                "<label class=\"field\"><span class=\"fl\">slug</span><input name=\"slug\" placeholder=\"留空自动生成\"></label>",
+                "<label class=\"field\"><span class=\"fl\">描述</span><input name=\"description\" placeholder=\"可选\"></label>",
+                "{parent_new}",
+                "<label class=\"field\"><span class=\"fl\">排序</span><input name=\"sort_order\" value=\"0\" class=\"w60\" inputmode=\"numeric\"></label>",
+                "<div class=\"form-actions\"><button class=\"btn btn--primary btn--sm\" type=\"submit\">新增{label}</button></div>",
+                "</form></aside></div></section>",
+            ),
+            no = if *mtype == "category" { "01" } else if *mtype == "tag" { "02" } else { "03" },
             mtype = mtype,
+            label = esc(label),
             csrf = a.form_hidden(),
             parent_new = parent_new,
-            trs = trs,
+            terms = terms,
         ));
     }
-    body.push_str(&del_forms);
+    let body = format!(
+        "<nav class=\"tax-jump\" aria-label=\"类型\"><span class=\"lbl\">类型</span>{jump}</nav>{body}{del_forms}",
+        jump = jump,
+        body = body,
+        del_forms = del_forms,
+    );
     a.admin_page("分类与标签", "metas", &body)
 }
 
@@ -985,7 +1087,7 @@ pub(super) async fn comments_page(a: &Actx) -> Response {
         .await
         .unwrap_or_default();
     let tz = a.tz();
-    let mut trs = String::new();
+    let mut items = String::new();
     let mut del_forms = String::new();
     for c in &rows {
         let mut ops = String::new();
@@ -1004,8 +1106,23 @@ pub(super) async fn comments_page(a: &Actx) -> Response {
             "<button class=\"link danger\" type=\"submit\" form=\"cd-{id}\" data-confirm=\"确认删除该评论及其回复？\">删除</button>",
             id = c.id
         ));
-        let tools = format!(
-            "<details><summary class=\"small\">编辑 / 回复</summary><form method=\"post\" action=\"/admin/comments/{id}/edit\" class=\"inline-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><textarea name=\"text\" rows=\"3\" required>{text}</textarea><button class=\"btn btn--sm\" type=\"submit\">保存正文</button></form><form method=\"post\" action=\"/admin/comments/{id}/reply\" class=\"inline-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><textarea name=\"text\" rows=\"2\" placeholder=\"以管理员身份回复 {author}…\" required></textarea><button class=\"btn btn--sm\" type=\"submit\">发表回复</button></form></details>",
+        let url_line = if c.url.trim().is_empty() {
+            String::new()
+        } else {
+            format!("<span class=\"line mono\">{}</span>", esc(&c.url))
+        };
+        let more = format!(
+            concat!(
+                "<details class=\"cm-more\"><summary>编辑 / 回复</summary>",
+                "<div class=\"cm-forms\">",
+                "<form method=\"post\" action=\"/admin/comments/{id}/edit\" class=\"cm-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\">",
+                "<label><span class=\"fl\">评论正文</span><textarea name=\"text\" rows=\"3\" required>{text}</textarea></label>",
+                "<div class=\"form-actions\"><button class=\"btn btn--sm\" type=\"submit\">保存正文</button></div></form>",
+                "<form method=\"post\" action=\"/admin/comments/{id}/reply\" class=\"cm-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\">",
+                "<label><span class=\"fl\">管理员回复</span><textarea name=\"text\" rows=\"2\" placeholder=\"以管理员身份回复 {author}…\" required></textarea></label>",
+                "<div class=\"form-actions\"><button class=\"btn btn--sm\" type=\"submit\">发表回复</button></div></form>",
+                "</div></details>",
+            ),
             id = c.id,
             csrf = a.csrf.as_str(),
             text = esc(&c.text),
@@ -1016,33 +1133,45 @@ pub(super) async fn comments_page(a: &Actx) -> Response {
             id = c.id,
             csrf = a.form_hidden()
         ));
-        trs.push_str(&format!(
-            "<tr><td class=\"mono\">{id}</td><td><b>{author}</b><br><span class=\"muted small\">{mail}<br>{url}</span></td><td class=\"cm-text\">{text}<br><a class=\"small\" href=\"/admin/posts/{cid}\">文章 #{cid}</a>{tools}</td><td><span class=\"tag st-{st}\">{st_label}</span></td><td class=\"mono\">{time}<br><span class=\"muted small\">{ip}</span></td><td class=\"ops\">{ops}</td></tr>",
+        items.push_str(&format!(
+            concat!(
+                "<article class=\"cm-item is-{st_cls}\">",
+                "<div class=\"cm-who\"><strong class=\"cm-author\">{author}</strong>",
+                "<span class=\"line mono\">{mail}</span>{url_line}",
+                "<div class=\"cm-tagrow\"><span class=\"tag st-{st}\">{st_label}</span><span class=\"mono\">#{id}</span><span class=\"mono\">{time}</span><span class=\"mono\">{ip}</span></div>",
+                "</div>",
+                "<div class=\"cm-body\"><p class=\"cm-text\">{text}</p>",
+                "<p class=\"cm-ctx\"><a href=\"/admin/posts/{cid}\">文章 #{cid}</a></p>",
+                "<div class=\"cm-ops\">{ops}<span class=\"spacer\"></span></div>",
+                "{more}",
+                "</div></article>",
+            ),
             id = c.id,
+            st = esc(&c.status),
+            st_cls = if c.status == "waiting" { "waiting" } else if c.status == "spam" { "spam" } else { "ok" },
+            st_label = esc(status_label(&c.status)),
             author = esc(&c.author),
             mail = esc(&c.mail),
-            url = esc(&c.url),
+            url_line = url_line,
+            time = esc(&fmt_dt(c.created_at, &tz, "%m-%d %H:%M")),
+            ip = esc(&c.ip_prefix),
             text = esc(&pagella_core::util::take_chars(&c.text, 160)),
             cid = c.cid,
-            st = esc(&c.status),
-            st_label = esc(status_label(&c.status)),
-            time = esc(&fmt_dt(c.created_at, &tz, "%Y-%m-%d %H:%M")),
-            ip = esc(&c.ip_prefix),
             ops = ops,
-            tools = tools,
+            more = more,
         ));
     }
-    if trs.is_empty() {
-        trs.push_str("<tr><td colspan=\"6\" class=\"muted\">暂无评论</td></tr>");
+    if items.is_empty() {
+        items.push_str("<p class=\"term-empty\">暂无评论</p>");
     }
+    let cur = status.as_deref().unwrap_or("");
     let tabs = [("", "全部"), ("waiting", "待审"), ("approved", "已通过"), ("spam", "垃圾")]
         .iter()
         .map(|(v, label)| {
-            let cur = status.as_deref().unwrap_or("");
             format!(
-                "<a class=\"tab{}\" href=\"/admin/comments{qs}\">{label}</a>",
-                if *v == cur { " active" } else { "" },
+                "<a href=\"/admin/comments{qs}\"{cur}>{label}</a>",
                 qs = if v.is_empty() { String::new() } else { format!("?status={v}") },
+                cur = if *v == cur { " aria-current=\"true\"" } else { "" },
                 label = label
             )
         })
@@ -1050,9 +1179,10 @@ pub(super) async fn comments_page(a: &Actx) -> Response {
     let total_pages = ((total + limit - 1) / limit).max(1);
     let pager = pager_html("/admin/comments", page, total_pages, status.as_deref().map(|s| vec![("status", s)]).unwrap_or_default());
     let body = format!(
-        "<div class=\"card\"><div class=\"tabs\">{tabs}</div><table class=\"table\"><thead><tr><th>ID</th><th>评论者</th><th>内容</th><th>状态</th><th>时间 / IP</th><th></th></tr></thead><tbody>{trs}</tbody></table>{pager}</div>{del_forms}",
+        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><span class=\"result-meta muted small\">共 {total} 条</span></div><div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
         tabs = tabs,
-        trs = trs,
+        total = total,
+        items = items,
         pager = pager,
         del_forms = del_forms
     );
@@ -1225,7 +1355,7 @@ pub(super) async fn media_page(a: &Actx) -> Response {
             m.alt.clone()
         };
         cards.push_str(&format!(
-            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{w}×{h} · {kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span><details><summary class=\"small\">标题 / 替代文本 / 说明</summary><form method=\"post\" action=\"/admin/media/{id}/meta\" class=\"inline-form\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><label>标题<input name=\"title\" value=\"{title}\"></label><label>替代文本<input name=\"alt\" value=\"{altv}\"></label><label>说明<input name=\"caption\" value=\"{caption}\"></label><button class=\"btn btn--sm\" type=\"submit\">保存元数据</button></form></details></figcaption></figure>",
+            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{w}×{h} · {kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span><details><summary class=\"small\">标题 / 替代文本 / 说明</summary><form method=\"post\" action=\"/admin/media/{id}/meta\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><label>标题<input name=\"title\" value=\"{title}\"></label><label>替代文本<input name=\"alt\" value=\"{altv}\"></label><label>说明<input name=\"caption\" value=\"{caption}\"></label><button class=\"btn btn--sm\" type=\"submit\">保存元数据</button></form></details></figcaption></figure>",
             url = esc(&url),
             alt = esc(&img_alt),
             path = esc(&m.path),
@@ -1240,7 +1370,7 @@ pub(super) async fn media_page(a: &Actx) -> Response {
         ));
     }
     if cards.is_empty() {
-        cards.push_str("<p class=\"muted\">还没有上传任何媒体。</p>");
+        cards.push_str("<div class=\"empty\"><p class=\"empty-title\">还没有上传任何媒体</p><p class=\"empty-hint\">选择图片上传后会在这里以缩略图网格展示。</p></div>");
     }
     let mut del_forms = String::new();
     for m in &rows {
@@ -1253,7 +1383,7 @@ pub(super) async fn media_page(a: &Actx) -> Response {
     let total_pages = ((total + limit - 1) / limit).max(1);
     let pager = pager_html("/admin/media", page, total_pages, vec![]);
     let body = format!(
-        "<div class=\"card\"><h2>上传图片</h2><p class=\"muted small\">允许 JPEG / PNG / WebP / GIF，单张不超过 {maxmb}MB；非 GIF 会重编码以剥离 EXIF；自动生成 320/640/960/1280/1920 档位（小于原宽的档位）。当前版本不产出 AVIF。</p><form method=\"post\" action=\"/admin/media/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\"image/jpeg,image/png,image/webp,image/gif\" required><button class=\"btn primary\" type=\"submit\">上传</button></form></div><div class=\"card\"><h2>媒体库（{total}）</h2><div class=\"media-grid\">{cards}</div>{pager}</div>{del_forms}",
+        "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传图片</p><p class=\"d\">允许 JPEG / PNG / WebP / GIF，单张不超过 {maxmb}MB；非 GIF 会重编码以剥离 EXIF；自动生成 320/640/960/1280/1920 档位（小于原宽的档位）。当前版本不产出 AVIF。</p></div><form method=\"post\" action=\"/admin/media/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\"image/jpeg,image/png,image/webp,image/gif\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传</button></form></div><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>媒体库</h2></div></div><div class=\"media-grid\">{cards}</div>{pager}{del_forms}",
         maxmb = a.st.cfg.media.max_upload_mb,
         csrf = a.form_hidden(),
         total = total,
@@ -1380,7 +1510,7 @@ pub(super) async fn users_page(a: &Actx) -> Response {
     let mut del_forms = String::new();
     for u in &users {
         trs.push_str(&format!(
-            "<tr><td class=\"mono\">{id}</td><td><b>{name}</b><br><span class=\"muted small\">{sn}</span></td><td>{mail}</td><td><span class=\"tag role-{role}\">{role}</span></td><td>{act}</td><td class=\"mono\">{created}</td><td class=\"ops\"><a href=\"/admin/users/{id}\">编辑</a>{del}</td></tr>",
+            "<tr><td class=\"mono\">{id}</td><td><b>{name}</b><br><span class=\"muted small\">{sn}</span></td><td>{mail}</td><td><span class=\"tag\">{role}</span></td><td>{act}</td><td class=\"mono\">{created}</td><td class=\"ops\"><a href=\"/admin/users/{id}\">编辑</a>{del}</td></tr>",
             id = u.id,
             name = esc(&u.name),
             sn = esc(&u.screen_name),
@@ -1403,7 +1533,7 @@ pub(super) async fn users_page(a: &Actx) -> Response {
         }
     }
     let body = format!(
-        "<div class=\"card\"><div class=\"card-head\"><p class=\"muted\">角色：admin 全部权限；editor 内容与评论；author 仅自己的文章；visitor 不可登录后台。</p><a class=\"btn primary\" href=\"/admin/users/new\">新建用户</a></div><table class=\"table\"><thead><tr><th>ID</th><th>登录名 / 显示名</th><th>邮箱</th><th>角色</th><th>状态</th><th>创建</th><th></th></tr></thead><tbody>{trs}</tbody></table></div>{del_forms}",
+        "<div class=\"toolbar\"><p class=\"muted small\">角色：admin 全部权限；editor 内容与评论；author 仅自己的文章；visitor 不可登录后台。</p><span class=\"result-meta\"><a class=\"btn btn--primary btn--sm\" href=\"/admin/users/new\">新建用户</a></span></div><div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>ID</th><th>登录名 / 显示名</th><th>邮箱</th><th>角色</th><th>状态</th><th>创建</th><th></th></tr></thead><tbody>{trs}</tbody></table></div></div>{del_forms}",
         trs = trs,
         del_forms = del_forms
     );
@@ -1438,9 +1568,9 @@ pub(super) async fn user_edit(a: &Actx, id: i64) -> Response {
         .iter()
         .map(|r| format!("<option value=\"{r}\"{}>{r}</option>", if *r == role { " selected" } else { "" }))
         .collect::<String>();
-    let heading = if id > 0 { format!("编辑用户：{}", esc(&name)) } else { "新建用户".to_string() };
+    let heading = if id > 0 { format!("编辑用户：{}", name) } else { "新建用户".to_string() };
     let body = format!(
-        "<div class=\"card\"><form method=\"post\" action=\"/admin/users/save\" class=\"form grid2\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><label>登录名（字母数字，不可改）<input name=\"name\" value=\"{name}\" {dis} required></label><label>显示名<input name=\"screen_name\" value=\"{sn}\"></label><label>邮箱<input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label>个人网址<input name=\"url\" value=\"{url}\"></label><label>角色<select name=\"role\">{roles}</select></label><label>时区（IANA）<input name=\"timezone\" value=\"{utz}\"></label><label>{pwd_label}<input type=\"password\" name=\"password\" autocomplete=\"new-password\" {pwd_req}></label><label class=\"row\"><input type=\"checkbox\" name=\"activated\" value=\"1\"{act}> 启用账号</label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存</button> <a class=\"btn ghost\" href=\"/admin/users\">返回列表</a></div></form></div>",
+        "<div class=\"set-single\"><form method=\"post\" action=\"/admin/users/save\" class=\"form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><div class=\"field-grid\"><label class=\"field\"><span class=\"fl\">登录名（字母数字，不可改）</span><input name=\"name\" value=\"{name}\" {dis} required></label><label class=\"field\"><span class=\"fl\">显示名</span><input name=\"screen_name\" value=\"{sn}\"></label><label class=\"field\"><span class=\"fl\">邮箱</span><input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label class=\"field\"><span class=\"fl\">个人网址</span><input name=\"url\" value=\"{url}\"></label><label class=\"field\"><span class=\"fl\">角色</span><select name=\"role\">{roles}</select></label><label class=\"field\"><span class=\"fl\">时区（IANA）</span><input name=\"timezone\" value=\"{utz}\"></label><label class=\"field span2\"><span class=\"fl\">{pwd_label}</span><input type=\"password\" name=\"password\" autocomplete=\"new-password\" {pwd_req}></label><label class=\"check span2\"><input type=\"checkbox\" name=\"activated\" value=\"1\"{act}><span>启用账号</span></label></div><div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\">保存</button><a class=\"btn btn--ghost\" href=\"/admin/users\">返回列表</a></div></form></div>",
         csrf = a.form_hidden(),
         id = id,
         name = esc(&name),
@@ -1600,7 +1730,8 @@ pub(super) async fn themes_page(a: &Actx) -> Response {
     let site = a.st.site_opts();
     let active = site.theme();
     let list = a.st.themes.discover(&active);
-    let mut cards = String::new();
+    let total = list.len();
+    let mut items = String::new();
     for t in &list {
         let badges = format!(
             "{}{}{}",
@@ -1611,39 +1742,60 @@ pub(super) async fn themes_page(a: &Actx) -> Response {
         let mut ops = String::new();
         if !t.active {
             ops.push_str(&format!(
-                "<form method=\"post\" action=\"/admin/themes/{slug}/activate\" class=\"inline\">{csrf}<button class=\"btn primary sm\" type=\"submit\">激活</button></form>",
+                "<form method=\"post\" action=\"/admin/themes/{slug}/activate\">{csrf}<button class=\"btn btn--primary btn--sm\" type=\"submit\">激活</button></form>",
                 slug = esc(&t.slug),
                 csrf = a.form_hidden()
             ));
         }
         ops.push_str(&format!(
-            "<a class=\"btn sm\" href=\"/admin/themes/{slug}/files\">编辑文件</a><a class=\"btn sm\" href=\"/admin/themes/{slug}/settings\">主题设置</a>",
+            "<a class=\"btn btn--sm\" href=\"/admin/themes/{slug}/files\">编辑文件</a><a class=\"btn btn--sm\" href=\"/admin/themes/{slug}/settings\">主题设置</a>",
             slug = esc(&t.slug)
         ));
         if !t.builtin && !t.active && t.slug != "default" {
             ops.push_str(&format!(
-                "<form method=\"post\" action=\"/admin/themes/{slug}/delete\" class=\"inline\">{csrf}<button class=\"btn danger sm\" type=\"submit\" data-confirm=\"确认删除主题 {name}？\">删除</button></form>",
+                "<form method=\"post\" action=\"/admin/themes/{slug}/delete\">{csrf}<button class=\"btn btn--danger btn--sm\" type=\"submit\" data-confirm=\"确认删除主题 {name}？\">删除</button></form>",
                 slug = esc(&t.slug),
                 csrf = a.form_hidden(),
                 name = esc(&t.name)
             ));
         }
-        cards.push_str(&format!(
-            "<div class=\"card theme-card\"><div class=\"card-head\"><h2>{name} <span class=\"mono muted\">{slug}</span></h2><div>{badges}</div></div><p class=\"muted small\">v{ver} · api {api} · {author} · {desc}</p><div class=\"actions\">{ops}</div></div>",
+        items.push_str(&format!(
+            concat!(
+                "<article class=\"theme-item{act}\">",
+                "<div class=\"theme-mark\" aria-hidden=\"true\">{mark}</div>",
+                "<div class=\"theme-main\"><h2 class=\"theme-name\">{name} <span class=\"slug\">{slug}</span></h2>",
+                "<div class=\"theme-tags\">{badges}</div>",
+                "<p class=\"theme-desc\">{desc}</p>",
+                "<p class=\"theme-meta\">v{ver} · api {api} · {author}</p></div>",
+                "<div class=\"theme-ops\">{ops}</div>",
+                "</article>",
+            ),
+            act = if t.active { " is-active" } else { "" },
+            mark = esc(&t.name.chars().next().map(|c| c.to_string()).unwrap_or_else(|| "T".to_string())),
             name = esc(&t.name),
             slug = esc(&t.slug),
             badges = badges,
+            desc = if t.description.is_empty() { "（无描述）".to_string() } else { esc(&t.description) },
             ver = esc(&t.version),
             api = t.api,
             author = if t.author.is_empty() { "未署名".to_string() } else { esc(&t.author) },
-            desc = if t.description.is_empty() { "（无描述）".to_string() } else { esc(&t.description) },
             ops = ops
         ));
     }
+    if items.is_empty() {
+        items.push_str("<div class=\"empty\"><p class=\"empty-title\">还没有安装任何主题</p><p class=\"empty-hint\">在下方上传主题 zip，或确认 usr/themes/ 目录存在。</p></div>");
+    }
     let body = format!(
-        "<div class=\"card\"><h2>上传主题（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于 usr/themes/&lt;slug&gt;（安装根下），不会自动激活。</p><form method=\"post\" action=\"/admin/themes/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传主题</button></form></div>{cards}",
+        concat!(
+            "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传主题（zip）</p>",
+            "<p class=\"d\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于 usr/themes/&lt;slug&gt;（安装根下），不会自动激活。</p></div>",
+            "<form method=\"post\" action=\"/admin/themes/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传主题</button></form></div>",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>已安装主题</h2><p class=\"sec-desc\">左侧色条标记当前启用主题；点「编辑文件」可在线改模板与静态资源，点「主题设置」修改主题声明在 theme.toml 里的可配置项。</p></div></div>",
+            "<div class=\"index-list\">{items}</div>",
+        ),
         csrf = a.form_hidden(),
-        cards = cards
+        total = total,
+        items = items,
     );
     a.admin_page("主题", "themes", &body)
 }
@@ -1747,16 +1899,24 @@ pub(super) async fn theme_files_page(a: &Actx, slug: &str) -> Response {
     for f in &editable {
         let cls = if f.path == current { "file-item active" } else { "file-item" };
         list.push_str(&format!(
-            "<a class=\"{cls}\" href=\"/admin/themes/{slug}/files?f={f}\">{f}<span class=\"muted small\">{kb:.1}KB</span></a>",
+            "<a class=\"{cls}\" href=\"/admin/themes/{slug}/files?f={furl}\"><span>{fname}</span><span class=\"muted small\">{kb:.1}KB</span></a>",
             cls = cls,
             slug = esc(slug),
-            f = esc(&percent_encoding::utf8_percent_encode(&f.path, percent_encoding::NON_ALPHANUMERIC).to_string()),
+            furl = esc(&percent_encoding::utf8_percent_encode(&f.path, percent_encoding::NON_ALPHANUMERIC).to_string()),
+            fname = esc(&f.path),
             kb = f.size as f64 / 1024.0
         ));
     }
     let body = format!(
-        "<div class=\"card\"><p class=\"muted small\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 var/backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题与用户主题同在 usr/themes/，升级时保留你改过的文件。</p><div class=\"file-editor\"><aside class=\"file-list\">{list}</aside><div class=\"file-main\"><form method=\"post\" action=\"/admin/themes/{slug}/files/save\">{csrf}<input type=\"hidden\" name=\"path\" value=\"{cur}\"><div class=\"card-head\"><b class=\"mono\">{cur}</b><button class=\"btn primary sm\" type=\"submit\">保存文件</button></div><textarea name=\"content\" class=\"code-editor\" rows=\"28\" spellcheck=\"false\">{content}</textarea></form></div></div></div>",
+        concat!(
+            "<div class=\"toolbar\"><p class=\"sec-desc\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 var/backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题与用户主题同在 usr/themes/，升级时保留你改过的文件。</p></div>",
+            "<div class=\"file-editor\"><aside class=\"file-list\"><div class=\"file-list-head\">可编辑文件 · {count}</div>{list}</aside>",
+            "<div class=\"file-main\"><form method=\"post\" action=\"/admin/themes/{slug}/files/save\">{csrf}<input type=\"hidden\" name=\"path\" value=\"{cur}\">",
+            "<div class=\"file-bar\"><b class=\"mono\">{cur}</b><button class=\"btn btn--primary btn--sm\" type=\"submit\">保存文件</button></div>",
+            "<textarea name=\"content\" class=\"code-editor\" rows=\"28\" spellcheck=\"false\">{content}</textarea></form></div></div>",
+        ),
         slug = esc(slug),
+        count = editable.len(),
         list = list,
         csrf = a.form_hidden(),
         cur = esc(&current),
@@ -1788,11 +1948,15 @@ pub(super) async fn theme_files_save(a: &mut Actx, slug: &str) -> Response {
 
 fn theme_setting_input(key: &str, s: &pagella_theme::SettingDef, value: &str) -> String {
     let name = format!("s_{key}");
-    match s.kind.as_str() {
-        "textarea" => format!("<label>{}<textarea name=\"{name}\" rows=\"4\">{}</textarea></label>", esc(&s.label), esc(value)),
+    let hint = if s.description.is_empty() {
+        String::new()
+    } else {
+        format!("<span class=\"hint\">{}</span>", esc(&s.description))
+    };
+    let control = match s.kind.as_str() {
+        "textarea" => format!("<textarea name=\"{name}\" rows=\"4\">{}</textarea>", esc(value)),
         "bool" => format!(
-            "<label>{}<select name=\"{name}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select></label>",
-            esc(&s.label),
+            "<select name=\"{name}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select>",
             sel(value == "1" || value == "true"),
             sel(!(value == "1" || value == "true"))
         ),
@@ -1802,14 +1966,15 @@ fn theme_setting_input(key: &str, s: &pagella_theme::SettingDef, value: &str) ->
                 .iter()
                 .map(|o| format!("<option value=\"{}\"{}>{}</option>", esc(&o.value), sel(o.value == value), esc(&o.label)))
                 .collect::<String>();
-            format!("<label>{}<select name=\"{name}\">{opts}</select></label>", esc(&s.label))
+            format!("<select name=\"{name}\">{opts}</select>")
         }
-        "number" => format!("<label>{}<input type=\"number\" name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(value)),
-        "color" => format!("<label>{}<input type=\"color\" name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(if value.is_empty() { "#000000" } else { value })),
-        "url" => format!("<label>{}<input type=\"url\" name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(value)),
-        "image" => format!("<label>{}<input name=\"{name}\" value=\"{}\" placeholder=\"/media/...\"></label>", esc(&s.label), esc(value)),
-        _ => format!("<label>{}<input name=\"{name}\" value=\"{}\"></label>", esc(&s.label), esc(value)),
-    }
+        "number" => format!("<input type=\"number\" name=\"{name}\" value=\"{}\">", esc(value)),
+        "color" => format!("<input type=\"color\" name=\"{name}\" value=\"{}\">", esc(if value.is_empty() { "#000000" } else { value })),
+        "url" => format!("<input type=\"url\" name=\"{name}\" value=\"{}\">", esc(value)),
+        "image" => format!("<input name=\"{name}\" value=\"{}\" placeholder=\"/media/...\">", esc(value)),
+        _ => format!("<input name=\"{name}\" value=\"{}\">", esc(value)),
+    };
+    format!("<label class=\"field\"><span class=\"fl\">{label}</span>{control}{hint}</label>", label = esc(&s.label), control = control, hint = hint)
 }
 
 pub(super) async fn theme_settings_page(a: &Actx, slug: &str) -> Response {
@@ -1826,18 +1991,28 @@ pub(super) async fn theme_settings_page(a: &Actx, slug: &str) -> Response {
     for s in &manifest.settings {
         let opt_key = format!("theme.{slug}.{}", s.key);
         let val = site.map.get(&opt_key).cloned().unwrap_or_else(|| defaults.get(&s.key).cloned().unwrap_or_default());
-        let desc = if s.description.is_empty() { String::new() } else { format!("<span class=\"muted small\">{}</span>", esc(&s.description)) };
-        fields.push_str(&format!("{}{}", theme_setting_input(&s.key, s, &val), desc));
+        fields.push_str(&theme_setting_input(&s.key, s, &val));
     }
-    if fields.is_empty() {
-        fields.push_str("<p class=\"muted\">该主题没有声明可配置项（theme.toml 的 settings）。</p>");
+    let empty = fields.is_empty();
+    if empty {
+        fields.push_str("<div class=\"empty\"><p class=\"empty-title\">该主题没有可配置项</p><p class=\"empty-hint\">在 theme.toml 里声明 settings 后，这里会出现对应表单。</p></div>");
     }
+    let actions = if empty {
+        String::new()
+    } else {
+        "<div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\">保存主题设置</button></div>".to_string()
+    };
     let body = format!(
-        "<div class=\"card\"><h2>{name} <span class=\"mono muted\">{slug}</span></h2><form method=\"post\" action=\"/admin/themes/{slug}/settings/save\" class=\"form grid2\">{csrf}{fields}<div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存主题设置</button></div></form></div>",
+        concat!(
+            "<div class=\"set-single\"><div class=\"sec-head\"><div><h2 class=\"sec-title\">{name} <span class=\"mono muted small\">{slug}</span></h2>",
+            "<p class=\"sec-desc\">主题声明在 theme.toml 中的可配置项；保存后立即生效并重建静态页。</p></div></div>",
+            "<form method=\"post\" action=\"/admin/themes/{slug}/settings/save\" class=\"form\">{csrf}<div class=\"field-grid\">{fields}</div>{actions}</form></div>",
+        ),
         name = esc(&manifest.name),
         slug = esc(slug),
         csrf = a.form_hidden(),
         fields = fields,
+        actions = actions,
     );
     a.admin_page(&format!("主题设置：{slug}"), "themes", &body)
 }
@@ -1881,7 +2056,7 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
         return a.forbidden("当前角色无权管理插件");
     }
     let list = a.st.plugins.list();
-    let mut cards = String::new();
+    let mut items = String::new();
     for p in &list {
         let runtime_tag = if p.runtime == "process" {
             if p.stream { "进程插件·常驻" } else { "进程插件" }
@@ -1892,7 +2067,7 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
             String::new()
         } else {
             format!(
-                "<span class=\"tag warn\" title=\"{}\">不可执行：{}</span>",
+                "<span class=\"tag danger\" title=\"{}\">不可执行：{}</span>",
                 esc(&p.reason),
                 esc(&p.reason)
             )
@@ -1904,12 +2079,20 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
             format!("<span class=\"tag\">{runtime_tag}</span>"),
             reason_tag
         );
-        let hooks = p.hooks.iter().map(|h| format!("<code class=\"small\">{}</code>", esc(h))).collect::<Vec<_>>().join(" ");
-        let caps = p.capabilities.iter().map(|c| format!("<code class=\"small\">{}</code>", esc(c))).collect::<Vec<_>>().join(" ");
+        let hooks = if p.hooks.is_empty() {
+            "<span class=\"mono small muted\">无</span>".to_string()
+        } else {
+            p.hooks.iter().map(|h| format!("<span class=\"chip\">{}</span>", esc(h))).collect::<Vec<_>>().join("")
+        };
+        let caps = if p.capabilities.is_empty() {
+            "<span class=\"mono small muted\">无</span>".to_string()
+        } else {
+            p.capabilities.iter().map(|c| format!("<span class=\"chip\">{}</span>", esc(c))).collect::<Vec<_>>().join("")
+        };
         let btn = if p.enabled { "停用" } else { "启用" };
-        let cls = if p.enabled { " danger" } else { " primary" };
+        let cls = if p.enabled { " btn--danger" } else { " btn--primary" };
         let toggle = format!(
-            "<form method=\"post\" action=\"/admin/plugins/{id}/toggle\" class=\"inline\">{csrf}<button class=\"btn sm{cls}\" type=\"submit\">{btn}</button></form>",
+            "<form method=\"post\" action=\"/admin/plugins/{id}/toggle\">{csrf}<button class=\"btn btn--sm{cls}\" type=\"submit\">{btn}</button></form>",
             id = esc(&p.id),
             csrf = a.form_hidden(),
             btn = btn,
@@ -1919,14 +2102,22 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
             String::new()
         } else {
             format!(
-                "<form method=\"post\" action=\"/admin/plugins/{id}/delete\" class=\"inline\">{csrf}<button class=\"btn danger sm\" type=\"submit\" data-confirm=\"确认删除插件 {name}？插件目录会被移除，设置保留在 options 中。\">删除</button></form>",
+                "<form method=\"post\" action=\"/admin/plugins/{id}/delete\">{csrf}<button class=\"btn btn--ghost btn--sm\" type=\"submit\" data-confirm=\"确认删除插件 {name}？插件目录会被移除，设置保留在 options 中。\">删除</button></form>",
                 id = esc(&p.id),
                 name = esc(&p.name),
                 csrf = a.form_hidden()
             )
         };
-        cards.push_str(&format!(
-            "<div class=\"card\"><div class=\"card-head\"><h2>{name} <span class=\"mono muted\">{id} v{ver}</span></h2><div>{badges}</div></div><p class=\"muted small\">{desc} · 作者：{author}</p><p class=\"small\">钩子：{hooks} · 权限：{caps}</p><div class=\"actions\">{toggle}<a class=\"btn sm\" href=\"/admin/plugins/{id}\">设置 / 日志 / 扩展页</a>{del}</div></div>",
+        items.push_str(&format!(
+            concat!(
+                "<article class=\"plugin-item{on}\">",
+                "<div class=\"pi-head\"><h2>{name} <span class=\"mono\">{id} v{ver}</span></h2><div>{badges}</div></div>",
+                "<p class=\"pi-desc\">{desc}<span class=\"pi-author\">作者：{author}</span></p>",
+                "<dl class=\"chips\"><dt>钩子</dt><dd>{hooks}</dd><dt>权限</dt><dd>{caps}</dd></dl>",
+                "<div class=\"pi-ops\">{toggle}<a class=\"btn btn--sm\" href=\"/admin/plugins/{id}\">设置 / 日志 / 扩展页</a>{del}</div>",
+                "</article>",
+            ),
+            on = if p.enabled && p.runnable { " is-on" } else { "" },
             name = esc(&p.name),
             id = esc(&p.id),
             ver = esc(&p.version),
@@ -1939,13 +2130,20 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
             del = del,
         ));
     }
-    if cards.is_empty() {
-        cards.push_str("<div class=\"card\"><p class=\"muted\">未发现插件。内置插件与用户插件均位于 usr/plugins/。</p></div>");
+    if items.is_empty() {
+        items.push_str("<div class=\"empty\"><p class=\"empty-title\">未发现插件</p><p class=\"empty-hint\">内置插件与用户插件均位于 usr/plugins/。</p></div>");
     }
     let body = format!(
-        "<div class=\"card\"><h2>上传插件（zip）</h2><p class=\"muted small\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于 usr/plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p><form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\" class=\"inline-form\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn primary\" type=\"submit\">上传插件</button></form></div>{cards}",
+        concat!(
+            "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传插件（zip）</p>",
+            "<p class=\"d\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于 usr/plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p></div>",
+            "<form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传插件</button></form></div>",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>已安装插件</h2><p class=\"sec-desc\">左侧色条标记已启用的可执行插件；启停或改设置后会自动重放内容并重建静态页。</p></div></div>",
+            "<div class=\"index-list\">{items}</div>",
+        ),
         csrf = a.form_hidden(),
-        cards = cards
+        total = list.len(),
+        items = items,
     );
     a.admin_page("插件", "plugins", &body)
 }
@@ -2079,23 +2277,27 @@ pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
             .get(&format!("plugin.{id}.setting.{}", s.key))
             .cloned()
             .unwrap_or_else(|| s.default_string());
-        let input = match s.kind.as_str() {
-            "textarea" => format!("<label>{}<textarea name=\"s_{k}\" rows=\"3\">{}</textarea></label>", esc(&s.label), esc(&cur)),
-            "bool" => format!("<label>{}<select name=\"s_{k}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select></label>", esc(&s.label), sel(cur == "1"), sel(cur != "1")),
+        let control = match s.kind.as_str() {
+            "textarea" => format!("<textarea name=\"s_{k}\" rows=\"3\">{}</textarea>", esc(&cur)),
+            "bool" => format!("<select name=\"s_{k}\"><option value=\"1\"{}>开</option><option value=\"0\"{}>关</option></select>", sel(cur == "1"), sel(cur != "1")),
             "select" => {
                 let opts = s.options.iter().map(|o| format!("<option value=\"{}\"{}>{}</option>", esc(&o.value), sel(o.value == cur), esc(&o.label))).collect::<String>();
-                format!("<label>{}<select name=\"s_{k}\">{opts}</select></label>", esc(&s.label))
+                format!("<select name=\"s_{k}\">{opts}</select>")
             }
-            "number" => format!("<label>{}<input type=\"number\" name=\"s_{k}\" value=\"{}\"></label>", esc(&s.label), esc(&cur)),
-            _ => format!("<label>{}<input name=\"s_{k}\" value=\"{}\"></label>", esc(&s.label), esc(&cur)),
+            "number" => format!("<input type=\"number\" name=\"s_{k}\" value=\"{}\">", esc(&cur)),
+            _ => format!("<input name=\"s_{k}\" value=\"{}\">", esc(&cur)),
         };
-        fields.push_str(&input);
+        fields.push_str(&format!(
+            "<label class=\"field\"><span class=\"fl\">{label}</span>{control}</label>",
+            label = esc(&s.label),
+            control = control
+        ));
     }
     let settings_form = if p.settings.is_empty() {
-        "<p class=\"muted\">该插件没有可配置项。</p>".to_string()
+        "<div class=\"empty\"><p class=\"empty-title\">该插件没有可配置项</p><p class=\"empty-hint\">插件清单中没有声明 settings。</p></div>".to_string()
     } else {
         format!(
-            "<form method=\"post\" action=\"/admin/plugins/{id}/settings/save\" class=\"form grid2\">{csrf}{fields}<div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存插件设置</button></div></form>",
+            "<form method=\"post\" action=\"/admin/plugins/{id}/settings/save\" class=\"form\">{csrf}<div class=\"field-grid\">{fields}</div><div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\">保存插件设置</button></div></form>",
             id = esc(&p.id),
             csrf = a.form_hidden(),
             fields = fields
@@ -2108,9 +2310,9 @@ pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
                 .plugins
                 .admin_page(&p.id, &a.st.db, "")
                 .await
-                .unwrap_or_else(|| "<p class=\"muted\">插件未返回内容。</p>".to_string())
+                .unwrap_or_else(|| "<p class=\"hint\">插件未返回内容。</p>".to_string())
         } else {
-            "<p class=\"muted\">插件未启用或不可执行。</p>".to_string()
+            "<p class=\"hint\">插件未启用或不可执行。</p>".to_string()
         }
     } else {
         String::new()
@@ -2124,8 +2326,22 @@ pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
             lines[start..].join("\n")
         })
         .unwrap_or_default();
+    let log_show = if log.trim().is_empty() {
+        "<p class=\"hint\">暂无日志输出。</p>".to_string()
+    } else {
+        format!("<pre class=\"log-codes\">{}</pre>", esc(&log))
+    };
     let body = format!(
-        "<div class=\"card\"><h2>{name} <span class=\"mono muted\">{id}</span></h2><p class=\"muted small\">{desc}</p><p class=\"small\">目录：<code>{dir}</code> · 入口：<code>{entry}</code> · 可执行：{run}</p>{admin_html}</div><div class=\"card\"><h2>插件设置</h2>{settings_form}</div><div class=\"card\"><h2>插件日志（最近 50 行）</h2><p class=\"muted small\">日志文件：<code>{logp}</code>（环形 {ring} 行）</p><pre class=\"codes\">{log}</pre></div>",
+        concat!(
+            "<div class=\"set-single\">",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\">{name} <span class=\"mono muted small\">{id}</span></h2>",
+            "<p class=\"sec-desc\">{desc}</p></div></div>",
+            "<dl class=\"kv\"><dt>目录</dt><dd>{dir}</dd><dt>入口</dt><dd>{entry}</dd><dt>可执行</dt><dd>{run}</dd></dl>{admin_html}</section>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\">插件设置</h2></div></div>{settings_form}</section>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\">插件日志（最近 50 行）</h2>",
+            "<p class=\"sec-desc\">日志文件：<code>{logp}</code>（环形 {ring} 行）</p></div></div>{log_show}</section>",
+            "</div>",
+        ),
         name = esc(&p.name),
         id = esc(&p.id),
         desc = if p.description.is_empty() { "（无描述）".to_string() } else { esc(&p.description) },
@@ -2148,7 +2364,7 @@ pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
         settings_form = settings_form,
         logp = esc(&log_path.display().to_string()),
         ring = pagella_plugin::LOG_RING,
-        log = esc(&log),
+        log_show = log_show,
     );
     a.admin_page(&format!("插件：{}", p.name), "plugins", &body)
 }
@@ -2311,7 +2527,38 @@ pub(super) async fn options_page(a: &Actx) -> Response {
         )
     };
     let body = format!(
-        "<div class=\"card\"><form method=\"post\" action=\"/admin/options/save\" class=\"form grid2\">{csrf}<label>站点名称<input name=\"site_name\" value=\"{sn}\" required></label><label>站点 URL（用于 Feed/Sitemap/绝对链接）<input name=\"site_url\" value=\"{su}\" placeholder=\"https://example.com\"></label><label class=\"span2\">站点描述<input name=\"site_description\" value=\"{sd}\"></label><label class=\"span2\">关键词（逗号分隔）<input name=\"site_keywords\" value=\"{sk}\"></label><label>站点时区（IANA）<input name=\"site_timezone\" value=\"{tz}\" required></label><label>语言 locale<input name=\"locale\" value=\"{loc}\"></label><label>文章永久链接规则（可自由填写模板）<input name=\"permalink_pattern\" value=\"{perma}\" list=\"perma-presets\" required autocomplete=\"off\"><datalist id=\"perma-presets\">{perma_presets}</datalist></label><label>每页文章数<input type=\"number\" name=\"posts_per_page\" min=\"1\" max=\"100\" value=\"{ppp}\"></label><label>每页评论数<input type=\"number\" name=\"comments_per_page\" min=\"1\" max=\"200\" value=\"{cpp}\"></label><label>评论需要审核{ynr}</label><label>评论间隔（秒）<input type=\"number\" name=\"comment_interval_sec\" min=\"0\" max=\"3600\" value=\"{ci}\"></label><label>单条评论最多链接数<input type=\"number\" name=\"comment_link_limit\" min=\"0\" max=\"100\" value=\"{cll}\"></label><label>搜索最小长度<input type=\"number\" name=\"search_min_len\" min=\"1\" max=\"10\" value=\"{sml}\"></label><label>Feed 条数<input type=\"number\" name=\"rss_items\" min=\"1\" max=\"100\" value=\"{rss}\"></label><label>Sitemap{yns}</label><label>维护模式{ynm}</label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存设置</button></div></form><p class=\"muted small\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p><p class=\"muted small\">永久链接模板：可用变量 <code>{{slug}}</code>（别名）、<code>{{id}}</code>（内容 ID）、<code>{{year}}</code> / <code>{{month}}</code> / <code>{{day}}</code>（按站点时区）、<code>{{category}}</code>（首个分类别名，无分类时取 <code>uncategorized</code>）。模板须以 <code>/</code> 结尾（目录式，如 <code>/2026/03/hello/</code>）或以 <code>.html</code> 结尾（文件式，如 <code>/tech/hello.html</code>），且至少包含 <code>{{slug}}</code> 或 <code>{{id}}</code>；首段不能占用保留前缀（<code>admin</code>、<code>assets</code>、<code>category</code>、<code>tag</code>、<code>page</code>、<code>archives</code> 等）。页面（page）不受模板影响，固定为 <code>/别名/</code>；单篇内容可在编辑页填「自定义链接」覆盖模板与规则。</p></div>",
+        concat!(
+            "<div class=\"set-single\"><form method=\"post\" action=\"/admin/options/save\" class=\"form\">{csrf}",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">01</span>站点身份</h2>",
+            "<p class=\"sec-desc\">站点名称、地址与基础元信息，用于页面标题、Feed、Sitemap 与绝对链接。</p></div></div>",
+            "<div class=\"field-grid\">",
+            "<label class=\"field\"><span class=\"fl\">站点名称</span><input name=\"site_name\" value=\"{sn}\" required></label>",
+            "<label class=\"field\"><span class=\"fl\">站点 URL</span><input name=\"site_url\" value=\"{su}\" placeholder=\"https://example.com\"><span class=\"hint\">用于 Feed / Sitemap / 绝对链接</span></label>",
+            "<label class=\"field span2\"><span class=\"fl\">站点描述</span><input name=\"site_description\" value=\"{sd}\"></label>",
+            "<label class=\"field span2\"><span class=\"fl\">关键词</span><input name=\"site_keywords\" value=\"{sk}\"><span class=\"hint\">逗号分隔</span></label>",
+            "<label class=\"field\"><span class=\"fl\">站点时区（IANA）</span><input name=\"site_timezone\" value=\"{tz}\" required></label>",
+            "<label class=\"field\"><span class=\"fl\">语言 locale</span><input name=\"locale\" value=\"{loc}\"><span class=\"hint\">固定值：zh-CN / en</span></label>",
+            "</div></section>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">02</span>内容与评论</h2>",
+            "<p class=\"sec-desc\">永久链接模板、分页与评论审核策略。</p></div></div>",
+            "<div class=\"field-grid\">",
+            "<label class=\"field span2\"><span class=\"fl\">文章永久链接规则</span><input name=\"permalink_pattern\" value=\"{perma}\" list=\"perma-presets\" required autocomplete=\"off\"><datalist id=\"perma-presets\">{perma_presets}</datalist><span class=\"hint\">可用变量 {{slug}}、{{id}}、{{year}} / {{month}} / {{day}}、{{category}}；须以 / 或 .html 结尾，且至少含 {{slug}} 或 {{id}}</span></label>",
+            "<label class=\"field\"><span class=\"fl\">每页文章数</span><input type=\"number\" name=\"posts_per_page\" min=\"1\" max=\"100\" value=\"{ppp}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">每页评论数</span><input type=\"number\" name=\"comments_per_page\" min=\"1\" max=\"200\" value=\"{cpp}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">评论需要审核</span>{ynr}</label>",
+            "<label class=\"field\"><span class=\"fl\">评论间隔（秒）</span><input type=\"number\" name=\"comment_interval_sec\" min=\"0\" max=\"3600\" value=\"{ci}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">单条评论最多链接数</span><input type=\"number\" name=\"comment_link_limit\" min=\"0\" max=\"100\" value=\"{cll}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">搜索最小长度</span><input type=\"number\" name=\"search_min_len\" min=\"1\" max=\"10\" value=\"{sml}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">Feed 条数</span><input type=\"number\" name=\"rss_items\" min=\"1\" max=\"100\" value=\"{rss}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">Sitemap</span>{yns}</label>",
+            "<label class=\"field\"><span class=\"fl\">维护模式</span>{ynm}</label>",
+            "</div></section>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">03</span>说明</h2></div></div>",
+            "<p class=\"hint\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p>",
+            "<p class=\"hint\">永久链接模板须以 <code>/</code> 结尾（目录式，如 <code>/2026/03/hello/</code>）或以 <code>.html</code> 结尾（文件式，如 <code>/tech/hello.html</code>）；首段不能占用保留前缀（<code>admin</code>、<code>assets</code>、<code>category</code>、<code>tag</code>、<code>page</code>、<code>archives</code> 等）。页面（page）不受模板影响，固定为 <code>/别名/</code>；单篇内容可在编辑页填「自定义链接」覆盖模板与规则。</p>",
+            "</section>",
+            "<div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\">保存设置</button></div></form></div>",
+        ),
         csrf = a.form_hidden(),
         sn = esc(&s.get_or("site_name", "Pagella")),
         su = esc(&s.get_or("site_url", &a.st.cfg.server.public_url)),
@@ -2449,11 +2696,12 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
     for (idx, (name, size, mtime)) in backups.iter().enumerate() {
         let dl = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
         rows.push_str(&format!(
-            "<tr><td class=\"mono\">{name}</td><td class=\"mono\">{kb:.0} KB</td><td class=\"mono\">{time}</td><td class=\"ops\"><a href=\"/admin/tools/backup/{dl}\">下载</a><button class=\"link\" type=\"submit\" form=\"rs-{idx}\">恢复此备份</button></td></tr><tr class=\"hidden\"><td colspan=\"4\"></td></tr>",
+            "<tr><td class=\"mono\">{name}</td><td class=\"mono\">{kb:.0} KB</td><td class=\"mono\">{time}</td><td class=\"col-ops\"><div class=\"actions\"><a class=\"btn btn--ghost btn--sm\" href=\"/admin/tools/backup/{dl}\">下载</a><button class=\"link\" type=\"submit\" form=\"rs-{idx}\">恢复此备份</button></div></td></tr>",
             name = esc(name),
             kb = *size as f64 / 1024.0,
             time = esc(&fmt_dt(*mtime, &tz, "%Y-%m-%d %H:%M:%S")),
             dl = dl,
+            idx = idx,
         ));
     }
     // 恢复表单（独立、非嵌套）
@@ -2466,7 +2714,7 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
         ));
     }
     if rows.is_empty() {
-        rows.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无备份</td></tr>");
+        rows.push_str("<tr><td colspan=\"4\" class=\"empty-cell\">暂无备份</td></tr>");
     }
     let static_info = {
         let parent = a.st.static_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
@@ -2484,8 +2732,31 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
         names.join("、")
     };
     let body = format!(
-        "<div class=\"card\"><h2>备份与恢复</h2><p class=\"muted small\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p><div class=\"actions\"><form method=\"post\" action=\"/admin/tools/backup\" class=\"inline\">{csrf}<button class=\"btn primary\" type=\"submit\">立即备份</button></form><a class=\"btn\" href=\"/admin/tools/export\">导出 JSON</a><form method=\"post\" action=\"/admin/tools/rebuild\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form><form method=\"post\" action=\"/admin/tools/flush\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">仅清缓存</button></form><form method=\"post\" action=\"/admin/tools/check-update\" class=\"inline\">{csrf}<button class=\"btn\" type=\"submit\">检查更新</button></form></div><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th></th></tr></thead><tbody>{rows}</tbody></table><p class=\"muted small\">数据目录下的 static 相关目录：{si}</p></div><div class=\"card\"><h2>导入内容</h2><p class=\"muted small\">上传文件或粘贴文本，系统会自动识别来源：<b>Pagella 导出 JSON</b>、<b>WordPress WXR（.xml）</b>、<b>Typecho .dat 备份</b>或 <b>Markdown（带 front-matter）</b>。内容按 (类型, slug) 去重跳过；正文用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章映射并保留回复层级。单次上限 {maxmb} MB；命令行批量导入（目录/文件）请用 <code>pagella import &lt;路径&gt;</code>。</p><form method=\"post\" action=\"/admin/tools/import\" enctype=\"multipart/form-data\" class=\"stack\">{csrf}<label>选择文件（.json / .xml / .dat / .md / .txt）<input type=\"file\" name=\"file\" accept=\".json,.xml,.dat,.md,.markdown,.txt,application/json,text/xml,text/markdown\"></label><label>或粘贴文本（选了文件时以文件为准）<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"粘贴 Pagella JSON / WordPress WXR / Typecho .dat / Markdown 文本\"></textarea></label><div><button class=\"btn primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form></div>{forms}",
+        concat!(
+            "<div class=\"set-single\">",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">01</span>备份与恢复</h2>",
+            "<p class=\"sec-desc\">备份使用 SQLite <code>VACUUM INTO</code>（一致性快照）。恢复前会自动再备份当前库为 <code>pre-restore-*.db</code>；恢复后在事务内整表覆盖并清空全部会话（当前会话保留）。</p></div></div>",
+            "<div class=\"task-list\">",
+            "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">立即备份</p><p class=\"task-desc\">生成一份数据库快照，保存到数据目录的 backups/。</p></div><form method=\"post\" action=\"/admin/tools/backup\">{csrf}<button class=\"btn btn--primary btn--sm\" type=\"submit\">立即备份</button></form></div>",
+            "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">导出 JSON</p><p class=\"task-desc\">把全部内容、分类、评论与设置导出为一个 JSON 文件，可再次导入。</p></div><a class=\"btn btn--sm\" href=\"/admin/tools/export\">导出 JSON</a></div>",
+            "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">清缓存并重建静态页</p><p class=\"task-desc\">若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页。</p></div><form method=\"post\" action=\"/admin/tools/rebuild\">{csrf}<button class=\"btn btn--sm\" type=\"submit\" title=\"若启用了写路径过滤器插件（filter.title/content/excerpt），先按当前插件链重放全部内容，再重建静态页\">清缓存并重建静态页</button></form></div>",
+            "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">仅清缓存</p><p class=\"task-desc\">只清空内存缓存，不重建静态页。</p></div><form method=\"post\" action=\"/admin/tools/flush\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">仅清缓存</button></form></div>",
+            "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">检查更新</p><p class=\"task-desc\">查询最新发布版本并与当前版本对比。</p></div><form method=\"post\" action=\"/admin/tools/check-update\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">检查更新</button></form></div>",
+            "</div>",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{bc}</span>现有备份</h2></div></div>",
+            "<div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th class=\"col-ops\">操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
+            "<p class=\"hint\">数据目录下的 static 相关目录：{si}</p></section>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">02</span>导入内容</h2>",
+            "<p class=\"sec-desc\">上传文件或粘贴文本，系统会自动识别来源：<b>Pagella 导出 JSON</b>、<b>WordPress WXR（.xml）</b>、<b>Typecho .dat 备份</b>或 <b>Markdown（带 front-matter）</b>。内容按 (类型, slug) 去重跳过；正文用当前渲染管线重新渲染；分类/标签按名称合并；评论按文章映射并保留回复层级。单次上限 {maxmb} MB；命令行批量导入（目录/文件）请用 <code>pagella import &lt;路径&gt;</code>。</p></div></div>",
+            "<form method=\"post\" action=\"/admin/tools/import\" enctype=\"multipart/form-data\" class=\"import-form\">{csrf}",
+            "<label class=\"field\"><span class=\"fl\">选择文件</span><span class=\"hint\">.json / .xml / .dat / .md / .txt</span><input type=\"file\" name=\"file\" accept=\".json,.xml,.dat,.md,.markdown,.txt,application/json,text/xml,text/markdown\"></label>",
+            "<div class=\"or-line\">或粘贴文本（选了文件时以文件为准）</div>",
+            "<textarea name=\"data\" rows=\"10\" class=\"code-editor\" placeholder=\"粘贴 Pagella JSON / WordPress WXR / Typecho .dat / Markdown 文本\"></textarea>",
+            "<div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\" data-confirm=\"确认导入？已存在的同 slug 内容会被跳过。\">导入</button></div></form>",
+            "</section></div>{forms}",
+        ),
         csrf = a.form_hidden(),
+        bc = backups.len(),
         rows = rows,
         si = esc(&static_info),
         forms = forms,

@@ -166,7 +166,7 @@ impl Actx {
 
     pub fn message_page(&self, title: &str, message: &str) -> Response {
         let body = format!(
-            "<div class=\"card\"><h1>{}</h1><p>{}</p><p><a class=\"btn\" href=\"/admin\">返回后台</a></p></div>",
+            "<div class=\"card msg-card\"><p class=\"eyebrow\">提示</p><h1>{}</h1><p>{}</p><div class=\"form-actions\"><a class=\"btn primary\" href=\"/admin\">返回后台</a></div></div>",
             esc(title),
             esc(message)
         );
@@ -240,9 +240,17 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
     let role = a.role();
     let mut nav = String::new();
     let mut last_group = "";
+    let mut crumb_group = "后台";
     for (group, slug, label, section) in NAV {
         if !can(role, section) {
             continue;
+        }
+        if *slug == active {
+            crumb_group = if group.is_empty() {
+                if *slug == "profile" { "账户" } else { "后台" }
+            } else {
+                group
+            };
         }
         if *group != last_group {
             if group.is_empty() {
@@ -286,8 +294,31 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
         nav_all.push_str(&format!("<hr><p class=\"side-group\">扩展</p>{}", a.plugin_menu));
     }
     format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella 后台</title><link rel=\"stylesheet\" href=\"/assets/admin/admin.css\"><script src=\"/assets/admin/admin.js\" defer nonce=\"{n}\"></script>{phead}</head><body class=\"admin\"><a class=\"skip\" href=\"#main\">跳到主内容</a><aside class=\"side\"><div class=\"side-brand\"><span class=\"bn\">纸墨</span><span class=\"bv\">Pagella {ver}</span></div><nav aria-label=\"后台导航\">{nav}</nav></aside><div class=\"admin-main\"><header class=\"topbar\"><h1>{t}</h1>{new_post}{toggle}{userbtn}</header><main class=\"content\" id=\"main\">{flash}{body}</main></div>{pfoot}</body></html>",
+        concat!(
+            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            "<meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella 后台</title>",
+            "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css\">",
+            "<script src=\"/assets/admin/admin.js\" defer nonce=\"{n}\"></script>{phead}",
+            "</head><body class=\"admin\">",
+            "<a class=\"skip\" href=\"#main\">跳到主内容</a>",
+            "<aside class=\"side\">",
+            "<div class=\"side-brand\"><span class=\"bn\">纸墨</span><span class=\"bv\">Pagella {ver}</span></div>",
+            "<nav aria-label=\"后台导航\">{nav}</nav>",
+            "</aside>",
+            "<div class=\"admin-main\">",
+            "<header class=\"topbar\">",
+            "<div class=\"tb-top\">",
+            "<nav class=\"crumb\" aria-label=\"面包屑\"><span>{cg}</span><span class=\"sep\" aria-hidden=\"true\">/</span><span class=\"here\">{t}</span></nav>",
+            "<div class=\"tb-tools\">{toggle}{userbtn}</div>",
+            "</div>",
+            "<div class=\"tb-main\"><h1>{t}</h1><div class=\"tb-actions\">{new_post}</div></div>",
+            "</header>",
+            "<main class=\"content\" id=\"main\">{flash}{body}</main>",
+            "</div>{pfoot}</body></html>",
+        ),
         t = esc(title),
+        cg = esc(crumb_group),
         n = esc(&a.nonce),
         ver = esc(APP_VERSION),
         new_post = new_post,
@@ -303,7 +334,17 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
 
 pub(crate) fn auth_layout(nonce: &str, title: &str, body: &str) -> String {
     format!(
-        "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella</title><link rel=\"stylesheet\" href=\"/assets/admin/admin.css\"><script src=\"/assets/admin/admin.js\" defer nonce=\"{n}\"></script></head><body class=\"admin auth\"><main class=\"auth-card\"><div class=\"auth-brand\"><span class=\"seal\">字</span><span>Pagella</span></div><h1>{t}</h1>{body}</main></body></html>",
+        concat!(
+            "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\">",
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
+            "<meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella</title>",
+            "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css\">",
+            "<script src=\"/assets/admin/admin.js\" defer nonce=\"{n}\"></script>",
+            "</head><body class=\"admin auth\"><main class=\"auth-card\">",
+            "<div class=\"auth-brand\"><span class=\"seal\" aria-hidden=\"true\">纸</span>",
+            "<span class=\"brand-name\">Pagella</span><span class=\"brand-sub\">管理后台</span></div>",
+            "<h1>{t}</h1>{body}</main></body></html>",
+        ),
         t = esc(title),
         n = esc(nonce),
         body = body,
@@ -1192,7 +1233,7 @@ async fn dashboard(a: &Actx) -> Response {
     let mut chart_aria = Vec::new();
     for i in 0..7 {
         let h = if max > 0 {
-            let px = (counts[i] as f64 * 104.0 / max as f64).round() as i64;
+            let px = (counts[i] as f64 * 120.0 / max as f64).round() as i64;
             if counts[i] > 0 { px.max(4) } else { 0 }
         } else {
             0
@@ -1210,13 +1251,13 @@ async fn dashboard(a: &Actx) -> Response {
     let mut recent = String::new();
     for c in &pending {
         recent.push_str(&format!(
-            "<div class=\"notice\"><span><strong>{}</strong> 评：{}</span><a class=\"x btn btn--ghost btn--sm\" href=\"/admin/comments?status=waiting\">审核</a></div>",
+            "<div class=\"todo-item\"><div class=\"todo-main\"><strong>{}</strong> 评：{}</div><div class=\"todo-ops\"><a class=\"btn ghost sm\" href=\"/admin/comments?status=waiting\">审核</a></div></div>",
             esc(&c.author),
             esc(&pagella_core::util::take_chars(&c.text, 40)),
         ));
     }
     if recent.is_empty() {
-        recent.push_str("<div class=\"notice notice--ok\"><span>当前没有待审核评论。</span></div>");
+        recent.push_str("<div class=\"todo-item\"><div class=\"todo-main\">当前没有待审核评论。</div></div>");
     }
 
     let mut audit_rows = String::new();
@@ -1230,11 +1271,11 @@ async fn dashboard(a: &Actx) -> Response {
         ));
     }
     if audit_rows.is_empty() {
-        audit_rows.push_str("<tr><td colspan=\"4\" class=\"muted\">暂无记录</td></tr>");
+        audit_rows.push_str("<tr><td colspan=\"4\" class=\"empty-cell\">暂无记录</td></tr>");
     }
     let audit_block = if a.can("audit") {
         format!(
-            "<section class=\"trend\" aria-labelledby=\"audit-title\"><p class=\"section-title\" id=\"audit-title\">最近审计</p><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>时间</th><th>动作</th><th>对象</th><th>IP 前缀</th></tr></thead><tbody>{audit_rows}</tbody></table></div><p class=\"more\"><a href=\"/admin/audit\">查看全部审计 →</a></p></section>"
+            "<section aria-labelledby=\"audit-title\"><p class=\"section-title\" id=\"audit-title\">最近审计</p><div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>时间</th><th>动作</th><th>对象</th><th>IP 前缀</th></tr></thead><tbody>{audit_rows}</tbody></table></div></div><p class=\"more\"><a href=\"/admin/audit\">查看全部审计 →</a></p></section>"
         )
     } else {
         String::new()
@@ -1278,27 +1319,79 @@ async fn dashboard(a: &Actx) -> Response {
         quick.push_str("<a class=\"btn btn--ghost btn--sm\" href=\"/admin/tools\">备份与工具</a>");
     }
 
-    let hot = if stats.pending > 0 { " hot" } else { "" };
+    let todo_state = if stats.pending == 0 { " is-clear" } else { "" };
+    let total7: i64 = counts.iter().sum();
+    let mut hero_actions = String::new();
+    if a.can("comments") {
+        hero_actions.push_str(&format!(
+            "<a class=\"btn btn--primary btn--sm\" href=\"/admin/comments?status=waiting\">审核评论 <span class=\"count\">（{}）</span></a><a class=\"btn btn--ghost btn--sm\" href=\"/admin/comments\">全部评论</a>",
+            stats.pending
+        ));
+    }
+    let mut quick = String::from(
+        "<a class=\"btn btn--primary btn--sm\" href=\"/admin/posts/new\">＋ 新建文章</a>",
+    );
+    if a.can("media") {
+        quick.push_str("<a class=\"btn btn--ghost btn--sm\" href=\"/admin/media\">媒体库</a>");
+    }
+    if a.can("tools") {
+        quick.push_str("<a class=\"btn btn--ghost btn--sm\" href=\"/admin/tools\">备份与工具</a>");
+    }
+    let hot = if stats.pending > 0 { " is-hot" } else { "" };
+    let dash_lower = if audit_block.is_empty() {
+        format!(
+            "<div class=\"dash-lower\"><div class=\"dash-main\"><section aria-labelledby=\"quick-title\"><p class=\"section-title\" id=\"quick-title\">快捷操作</p><div class=\"quick\">{quick}</div></section></div><aside class=\"dash-side\"><div class=\"block\"><p class=\"section-title\">系统信息</p>{sysinfo}</div></aside></div>"
+        )
+    } else {
+        format!(
+            "<div class=\"dash-lower\"><div class=\"dash-main\">{audit_block}</div><aside class=\"dash-side\"><div class=\"block\"><p class=\"section-title\">快捷操作</p><div class=\"quick\">{quick}</div></div><div class=\"block\"><p class=\"section-title\">系统信息</p>{sysinfo}</div></aside></div>"
+        )
+    };
     let body = format!(
-        "<style nonce=\"{n}\">{chart_css}</style><div class=\"dash\"><div class=\"dash-main\"><div class=\"stats\" role=\"list\" aria-label=\"站点统计\"><div class=\"stat\" role=\"listitem\"><p class=\"k\">文章</p><p class=\"v\">{posts}</p></div><div class=\"stat\" role=\"listitem\"><p class=\"k\">页面</p><p class=\"v\">{pages}</p></div><div class=\"stat\" role=\"listitem\"><p class=\"k\">评论</p><p class=\"v\">{comments}</p></div><div class=\"stat\" role=\"listitem\"><p class=\"k\">待审</p><p class=\"v{hot}\">{pending}</p></div><div class=\"stat\" role=\"listitem\"><p class=\"k\">媒体</p><p class=\"v\">{media}</p></div><div class=\"stat\" role=\"listitem\"><p class=\"k\">用户</p><p class=\"v\">{users}</p></div><div class=\"stat stat--wide\" role=\"listitem\"><p class=\"k\">数据库</p><p class=\"v\">{dbm}<span class=\"u\">MB</span></p></div></div><section class=\"trend\" aria-labelledby=\"trend-title\"><p class=\"section-title\" id=\"trend-title\">近 7 天评论（{d0} 至 {d6}，站点时区）</p><div class=\"chart\" role=\"img\" aria-label=\"近 7 天评论趋势：{aria}\">{chart}</div></section><section class=\"trend\" aria-labelledby=\"recent-title\"><p class=\"section-title\" id=\"recent-title\">待审评论</p><div class=\"notices\">{recent}</div></section>{audit_block}</div><aside class=\"side-col\"><div class=\"block\"><p class=\"section-title\">系统信息</p>{sysinfo}</div><div class=\"block\"><p class=\"section-title\">快捷操作</p><div class=\"quick\">{quick}</div></div></aside></div>",
+        concat!(
+            "<style nonce=\"{n}\">{chart_css}</style>",
+            "<div class=\"dash\">",
+            "<div class=\"dash-top\">",
+            "<section class=\"hero-todo{todo_state}\" aria-labelledby=\"todo-title\">",
+            "<div class=\"hero-head\">",
+            "<div><p class=\"eyebrow\">待办 · 评论审核</p><h2 id=\"todo-title\">待审核评论</h2>",
+            "<div class=\"hero-num\"><span class=\"n\">{pending}</span><span class=\"t\">条等待审核</span></div></div>",
+            "<div class=\"hero-actions\">{hero_actions}</div></div>",
+            "<div class=\"todo-list\">{recent}</div></section>",
+            "<section class=\"hero-trend\" aria-labelledby=\"trend-title\">",
+            "<div class=\"trend-head\"><div><p class=\"eyebrow\">近 7 天 · 站点时区 {d0} 至 {d6}</p><h2 id=\"trend-title\">评论趋势</h2></div>",
+            "<span class=\"trend-total\">合计 <b>{total7}</b> 条</span></div>",
+            "<div class=\"chart\" role=\"img\" aria-label=\"近 7 天评论趋势：{aria}\">{chart}</div></section>",
+            "</div>",
+            "<div class=\"ledger\" role=\"list\" aria-label=\"站点统计\">",
+            "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">文章</p><p class=\"v\">{posts}</p></div>",
+            "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">页面</p><p class=\"v\">{pages}</p></div>",
+            "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">评论</p><p class=\"v\">{comments}</p></div>",
+            "<div class=\"ledger-item{hot}\" role=\"listitem\"><p class=\"k\">待审</p><p class=\"v{hot}\">{pending}</p></div>",
+            "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">媒体</p><p class=\"v\">{media}</p></div>",
+            "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">用户</p><p class=\"v\">{users}</p></div>",
+            "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">数据库</p><p class=\"v\">{dbm}<span class=\"u\">MB</span></p></div>",
+            "</div>{dash_lower}</div>",
+        ),
         n = esc(&a.nonce),
         chart_css = chart_css,
+        todo_state = todo_state,
+        pending = stats.pending,
+        hero_actions = hero_actions,
+        recent = recent,
+        d0 = esc(&labels[0]),
+        d6 = esc(&labels[6]),
+        total7 = total7,
+        aria = esc(&chart_aria.join("，")),
+        chart = chart,
         posts = stats.posts,
         pages = stats.pages,
         comments = stats.comments,
         hot = hot,
-        pending = stats.pending,
         media = stats.media,
         users = stats.users,
         dbm = format!("{:.1}", stats.db_bytes as f64 / 1048576.0),
-        d0 = esc(&labels[0]),
-        d6 = esc(&labels[6]),
-        aria = esc(&chart_aria.join("，")),
-        chart = chart,
-        recent = recent,
-        audit_block = audit_block,
-        sysinfo = sysinfo,
-        quick = quick,
+        dash_lower = dash_lower,
     );
     a.admin_page("仪表盘", "", &body)
 }
@@ -1331,16 +1424,16 @@ async fn audit_page(a: &Actx) -> Response {
         ));
     }
     if trs.is_empty() {
-        trs.push_str("<tr><td colspan=\"6\" class=\"muted\">暂无记录</td></tr>");
+        trs.push_str("<tr><td colspan=\"6\" class=\"empty-cell\">暂无记录</td></tr>");
     }
     let total_pages = ((total + limit - 1) / limit).max(1);
     let pager = pager_html("/admin/audit", page, total_pages, action.as_deref().map(|v| vec![("action", v)]).unwrap_or_default());
     let body = format!(
-        "<div class=\"card\"><div class=\"toolbar\"><form method=\"get\" action=\"/admin/audit\" class=\"inline-form\" role=\"search\"><label class=\"sr\" for=\"audit-action\">动作</label><input class=\"q\" id=\"audit-action\" name=\"action\" value=\"{}\" placeholder=\"如 login.success\"><button class=\"btn btn--sm\" type=\"submit\">筛选</button></form><span class=\"muted small\">共 {} 条</span></div><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>时间</th><th>动作</th><th>用户</th><th>对象</th><th>IP 前缀</th><th>详情</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}</div>",
+        "<div class=\"toolbar\"><form method=\"get\" action=\"/admin/audit\" role=\"search\"><label class=\"sr\" for=\"audit-action\">动作</label><input class=\"q\" id=\"audit-action\" name=\"action\" value=\"{}\" placeholder=\"如 login.success\"><button class=\"btn btn--sm\" type=\"submit\">筛选</button></form><span class=\"result-meta muted small\">共 {} 条</span></div><div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>时间</th><th>动作</th><th>用户</th><th>对象</th><th>IP 前缀</th><th>详情</th></tr></thead><tbody>{}</tbody></table></div></div>{}",
         esc(action.as_deref().unwrap_or("")),
         total,
-        trs = trs,
-        pager = pager
+        trs,
+        pager
     );
     a.admin_page("审计日志", "audit", &body)
 }
@@ -1394,7 +1487,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
     };
     let rec_html = match recovery {
         Some(codes) => format!(
-            "<div class=\"card warn\"><h2>恢复码（只显示这一次）</h2><p>请立即离线保存，每个恢复码只能使用一次：</p><pre class=\"codes\">{}</pre></div>",
+            "<div class=\"card warn\"><p class=\"eyebrow\">安全提醒</p><h2>恢复码（只显示这一次）</h2><p>请立即离线保存，每个恢复码只能使用一次：</p><pre class=\"codes\">{}</pre></div>",
             esc(&codes.join("\n"))
         ),
         None => String::new(),
@@ -1409,7 +1502,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
         .cloned();
     let totp_html = if user.totp_enabled != 0 {
         format!(
-            "<div class=\"card\"><h2>两步验证（TOTP）</h2><p class=\"flash\">已启用。</p><form method=\"post\" action=\"/admin/2fa/disable\" class=\"inline-form\">{}{}<label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn danger\" type=\"submit\">停用两步验证</button></form></div>",
+            "<p class=\"flash ok\">已启用。</p><form method=\"post\" action=\"/admin/2fa/disable\" class=\"inline-form\">{}{}<label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn danger\" type=\"submit\">停用两步验证</button></form>",
             a.form_hidden(),
             ""
         )
@@ -1418,7 +1511,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
         let issuer = site.get_or("site_name", "Pagella");
         let url = totp_otpauth_url(&secret, &issuer, &user.mail);
         format!(
-            "<div class=\"card\"><h2>两步验证：确认绑定</h2><p>在身份验证器里添加以下密钥（或手动输入），然后填入 6 位验证码完成绑定：</p><p class=\"code-line break\">密钥：<code>{}</code></p><p class=\"code-line break\">otpauth：<code>{}</code></p><form method=\"post\" action=\"/admin/2fa/confirm\" class=\"inline-form\">{}<input type=\"hidden\" name=\"secret\" value=\"{}\"><label>6 位验证码<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required></label><button class=\"btn primary\" type=\"submit\">确认启用</button></form></div>",
+            "<p class=\"lead\">在身份验证器里添加以下密钥（或手动输入），然后填入 6 位验证码完成绑定：</p><p class=\"code-line break\">密钥：<code>{}</code></p><p class=\"code-line break\">otpauth：<code>{}</code></p><form method=\"post\" action=\"/admin/2fa/confirm\" class=\"inline-form\">{}<input type=\"hidden\" name=\"secret\" value=\"{}\"><label>6 位验证码<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required></label><button class=\"btn primary\" type=\"submit\">确认启用</button></form>",
             esc(&secret),
             esc(&url),
             a.form_hidden(),
@@ -1426,7 +1519,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
         )
     } else {
         format!(
-            "<div class=\"card\"><h2>两步验证（TOTP）</h2><p class=\"muted\">未启用。启用后登录需输入身份验证器动态码，并会生成 10 个一次性恢复码。</p><form method=\"post\" action=\"/admin/2fa/enable\" class=\"inline-form\">{}<label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn\" type=\"submit\">开始启用</button></form></div>",
+            "<p class=\"lead\">未启用。启用后登录需输入身份验证器动态码，并会生成 10 个一次性恢复码。</p><form method=\"post\" action=\"/admin/2fa/enable\" class=\"inline-form\">{}<label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn\" type=\"submit\">开始启用</button></form>",
             a.form_hidden()
         )
     };
@@ -1441,7 +1534,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
                 .trim_end_matches('/')
                 .to_string();
             format!(
-                "<div class=\"card warn\"><h2>新令牌（只显示这一次）</h2><p>请立刻复制保存；离开本页后无法再次查看明文，只能撤销后重建。</p><pre class=\"codes\">{}</pre><p class=\"muted small\">使用示例：</p><pre class=\"codes\">curl -H \"Authorization: Bearer {}\" {}/api/v1/me</pre></div>",
+                "<div class=\"card warn\"><p class=\"eyebrow\">安全提醒</p><h2>新令牌（只显示这一次）</h2><p>请立刻复制保存；离开本页后无法再次查看明文，只能撤销后重建。</p><pre class=\"codes\">{}</pre><p class=\"muted small\">使用示例：</p><pre class=\"codes\">curl -H \"Authorization: Bearer {}\" {}/api/v1/me</pre></div>",
                 esc(tok),
                 esc(tok),
                 esc(&base)
@@ -1461,7 +1554,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
             fmt_dt(t.expires_at, &tz, "%Y-%m-%d %H:%M")
         };
         token_rows.push_str(&format!(
-            "<tr><td class=\"mono\">{prefix}</td><td>{name}</td><td class=\"mono\">{created}</td><td class=\"mono\">{used}</td><td><span class=\"badge\">{exp}</span></td><td class=\"ops\"><button class=\"btn btn--ghost btn--sm\" type=\"submit\" form=\"tk-{id}\" data-confirm=\"确认撤销令牌 {prefix}？使用它的请求会立即失败。\">撤销</button></td></tr>",
+            "<tr><td class=\"mono\">{prefix}</td><td>{name}</td><td class=\"col-date\">{created}</td><td class=\"col-date\">{used}</td><td><span class=\"badge\">{exp}</span></td><td class=\"ops\"><button class=\"btn btn--ghost btn--sm\" type=\"submit\" form=\"tk-{id}\" data-confirm=\"确认撤销令牌 {prefix}？使用它的请求会立即失败。\">撤销</button></td></tr>",
             prefix = esc(&t.prefix),
             name = esc(&t.name),
             created = esc(&fmt_dt(t.created_at, &tz, "%Y-%m-%d %H:%M")),
@@ -1480,22 +1573,75 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
         ));
     }
     if tokens.is_empty() {
-        token_rows.push_str("<tr><td colspan=\"6\" class=\"muted\">还没有令牌。JSON 接口（/api/v1）需要通过令牌认证。</td></tr>");
+        token_rows.push_str("<tr><td colspan=\"6\" class=\"empty-cell\">还没有令牌。JSON 接口（/api/v1）需要通过令牌认证。</td></tr>");
     }
     let tokens_html = format!(
-        "{new_token_html}<div class=\"card\"><h2>API 令牌</h2><p class=\"muted small\">用于脚本或外部程序调用 JSON 接口（<code>/api/v1</code>）。令牌等同你的账号权限，库里只存哈希、明文只在创建时显示一次；可随时撤销，也可设置有效期。请求头：<code>Authorization: Bearer pgl_…</code>。每人最多 50 个。</p><form method=\"post\" action=\"/admin/profile/tokens/create\" class=\"inline-form\">{csrf}<label>名称<input name=\"name\" maxlength=\"64\" placeholder=\"例如：备份脚本\" required></label><label>有效期（天，0=永不过期）<input type=\"number\" name=\"days\" min=\"0\" max=\"36500\" value=\"0\" style=\"width:9em\"></label><label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn primary\" type=\"submit\">创建令牌</button></form><table class=\"table\"><thead><tr><th>前缀</th><th>名称</th><th>创建时间</th><th>最后使用</th><th>过期时间</th><th></th></tr></thead><tbody>{rows}</tbody></table>{forms}</div>",
+        "{new_token_html}<p class=\"lead\">用于脚本或外部程序调用 JSON 接口（<code>/api/v1</code>）。令牌等同你的账号权限，库里只存哈希、明文只在创建时显示一次；可随时撤销，也可设置有效期。请求头：<code>Authorization: Bearer pgl_…</code>。每人最多 50 个。</p><div class=\"token-create\"><p class=\"ttl\">创建新令牌</p><form method=\"post\" action=\"/admin/profile/tokens/create\" class=\"form\">{csrf}<div class=\"field-grid field-grid--3\"><label class=\"field\"><span class=\"fl\">名称</span><input name=\"name\" maxlength=\"64\" placeholder=\"例如：备份脚本\" required></label><label class=\"field\"><span class=\"fl\">有效期（天，0 为永不过期）</span><input type=\"number\" name=\"days\" min=\"0\" max=\"36500\" value=\"0\"></label><label class=\"field\"><span class=\"fl\">当前密码</span><input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label></div><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">创建令牌</button></div></form></div><div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>前缀</th><th>名称</th><th>创建时间</th><th>最后使用</th><th>过期时间</th><th></th></tr></thead><tbody>{rows}</tbody></table></div></div>{forms}",
         new_token_html = new_token_html,
         csrf = a.form_hidden(),
         rows = token_rows,
         forms = token_forms,
     );
+    let display_name = if user.screen_name.trim().is_empty() {
+        user.name.clone()
+    } else {
+        user.screen_name.clone()
+    };
+    let url_text = if user.url.trim().is_empty() {
+        "—".to_string()
+    } else {
+        esc(&user.url)
+    };
     let body = format!(
-        "{rec_html}<div class=\"card\"><h2>基本资料</h2><form method=\"post\" action=\"/admin/profile/save\" class=\"form grid2\">{csrf}<label>登录名<input value=\"{name}\" disabled></label><label>显示名<input name=\"screen_name\" value=\"{sn}\"></label><label>邮箱<input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label>个人网址<input name=\"url\" value=\"{url}\" placeholder=\"https://\"></label><label>时区（IANA）<input name=\"timezone\" value=\"{utz}\" placeholder=\"Asia/Shanghai\"></label><label>角色<input value=\"{role}\" disabled></label><div class=\"span2\"><button class=\"btn primary\" type=\"submit\">保存资料</button></div></form></div><div class=\"card\"><h2>修改密码</h2><form method=\"post\" action=\"/admin/profile/password\" class=\"form grid2\">{csrf}<label>当前密码<input type=\"password\" name=\"old\" autocomplete=\"current-password\" required></label><label>新密码（至少 10 位）<input type=\"password\" name=\"new\" autocomplete=\"new-password\" minlength=\"10\" required></label><label>确认新密码<input type=\"password\" name=\"new2\" autocomplete=\"new-password\" minlength=\"10\" required></label><div class=\"span2\"><button class=\"btn\" type=\"submit\">修改密码</button></div></form></div>{totp_html}{tokens_html}<p class=\"muted small\">站点时区：{tz}</p>",
+        concat!(
+            "{rec_html}<div class=\"set-layout\"><div class=\"set-main\">",
+            "<section class=\"sec\" id=\"sec-basic\" aria-labelledby=\"h-basic\">",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-basic\"><span class=\"sec-no\">01</span>基本资料</h2>",
+            "<p class=\"sec-desc\">用于后台显示与文章署名；登录名与角色不可在此修改。</p></div></div>",
+            "<form method=\"post\" action=\"/admin/profile/save\" class=\"form\">{csrf}",
+            "<div class=\"field-grid\">",
+            "<label class=\"field\"><span class=\"fl\">登录名</span><input value=\"{name}\" disabled></label>",
+            "<label class=\"field\"><span class=\"fl\">显示名</span><input name=\"screen_name\" value=\"{sn}\"></label>",
+            "<label class=\"field\"><span class=\"fl\">邮箱</span><input type=\"email\" name=\"mail\" value=\"{mail}\" required></label>",
+            "<label class=\"field\"><span class=\"fl\">个人网址</span><input name=\"url\" value=\"{url}\" placeholder=\"https://\"></label>",
+            "<label class=\"field\"><span class=\"fl\">时区（IANA）</span><input name=\"timezone\" value=\"{utz}\" placeholder=\"Asia/Shanghai\"></label>",
+            "<label class=\"field\"><span class=\"fl\">角色</span><input value=\"{role}\" disabled></label>",
+            "</div><div class=\"form-actions\"><button class=\"btn primary\" type=\"submit\">保存资料</button></div></form></section>",
+            "<section class=\"sec\" id=\"sec-password\" aria-labelledby=\"h-password\">",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-password\"><span class=\"sec-no\">02</span>修改密码</h2>",
+            "<p class=\"sec-desc\">其他设备上的会话会被注销，需用新密码重新登录。</p></div></div>",
+            "<form method=\"post\" action=\"/admin/profile/password\" class=\"form\">{csrf}",
+            "<div class=\"field-grid\">",
+            "<label class=\"field\"><span class=\"fl\">当前密码</span><input type=\"password\" name=\"old\" autocomplete=\"current-password\" required></label>",
+            "<label class=\"field\"><span class=\"fl\">新密码（至少 10 位）</span><input type=\"password\" name=\"new\" autocomplete=\"new-password\" minlength=\"10\" required></label>",
+            "<label class=\"field\"><span class=\"fl\">确认新密码</span><input type=\"password\" name=\"new2\" autocomplete=\"new-password\" minlength=\"10\" required></label>",
+            "</div><div class=\"form-actions\"><button class=\"btn\" type=\"submit\">修改密码</button></div></form></section>",
+            "<section class=\"sec\" id=\"sec-2fa\" aria-labelledby=\"h-2fa\">",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-2fa\"><span class=\"sec-no\">03</span>两步验证（TOTP）</h2></div></div>",
+            "{totp_html}</section>",
+            "<section class=\"sec\" id=\"sec-tokens\" aria-labelledby=\"h-tokens\">",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-tokens\"><span class=\"sec-no\">04</span>API 令牌</h2></div></div>",
+            "{tokens_html}</section>",
+            "</div>",
+            "<aside class=\"set-rail\">",
+            "<div class=\"rail-box who-card\"><span class=\"seal seal--lg\" aria-hidden=\"true\">纸</span>",
+            "<p class=\"who-name\">{display_name}</p><p class=\"who-login mono\">登录名 {name}</p>",
+            "<p class=\"who-role\"><span class=\"tag\">{role}</span></p>",
+            "<dl class=\"kv\"><dt>邮箱</dt><dd>{mail}</dd><dt>个人网址</dt><dd>{url_text}</dd><dt>时区</dt><dd>{utz}</dd><dt>站点时区</dt><dd>{tz}</dd></dl>",
+            "<form method=\"post\" action=\"/admin/logout\">{csrf}<button class=\"btn ghost sm\" type=\"submit\">退出登录</button></form></div>",
+            "<div class=\"rail-box\"><p class=\"rail-label\">本页目录</p>",
+            "<nav class=\"set-nav\" aria-label=\"本页目录\"><a href=\"#sec-basic\"><span>01</span>基本资料</a><a href=\"#sec-password\"><span>02</span>修改密码</a><a href=\"#sec-2fa\"><span>03</span>两步验证</a><a href=\"#sec-tokens\"><span>04</span>API 令牌</a></nav>",
+            "<p class=\"rail-tip\">令牌明文只在创建时显示一次；无法查看时请撤销后重建。</p></div>",
+            "</aside></div>",
+        ),
+        rec_html = rec_html,
         csrf = a.form_hidden(),
         name = esc(&user.name),
+        display_name = esc(&display_name),
         sn = esc(&user.screen_name),
         mail = esc(&user.mail),
         url = esc(&user.url),
+        url_text = url_text,
         utz = esc(&user.timezone),
         role = esc(&user.role),
         totp_html = totp_html,
@@ -1504,7 +1650,6 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
     );
     a.admin_page("个人资料", "profile", &body)
 }
-
 async fn profile_save(a: &mut Actx) -> Response {
     let Some(user) = a.user().cloned() else {
         return a.redirect("/admin/login");

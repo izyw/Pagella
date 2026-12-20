@@ -77,7 +77,7 @@ pub(super) async fn layout_page(a: &Actx) -> Response {
     let mut row_html = String::new();
     for (i, (label, url)) in rows.iter().enumerate() {
         row_html.push_str(&format!(
-            r#"<div class="nav-row"><input name="ml_{i}" value="{label}" placeholder="显示文字" aria-label="链接文字" maxlength="60"><input name="mu_{i}" value="{url}" placeholder="/path/ 或 https://…" aria-label="链接地址" maxlength="500"><button type="button" class="btn ghost btn--sm" data-del-nav title="删除这一项" aria-label="删除这一项">×</button></div>"#,
+            r#"<div class="nav-row"><input name="ml_{i}" value="{label}" placeholder="显示文字" aria-label="链接文字" maxlength="60"><input name="mu_{i}" value="{url}" placeholder="/path/ 或 https://…" aria-label="链接地址" maxlength="500"><button type="button" class="btn btn--ghost btn--sm" data-del-nav title="删除这一项" aria-label="删除这一项">×</button></div>"#,
             i = i,
             label = esc(label),
             url = esc(url),
@@ -110,8 +110,16 @@ pub(super) async fn layout_page(a: &Actx) -> Response {
             ));
         }
     }
-    let nav_card = format!(
-        r#"<div class="card"><h2>页头导航</h2><p class="muted small">站点顶部那排链接（首页、归档、关于……），每个页面都会显示；留空时只显示默认的「首页」。从下拉里选一项即可添加，添加后可直接改文字和地址，不要的用 × 删掉。</p><form method="post" action="/admin/layout/menu" class="form">{csrf}<input type="hidden" name="name" value="main"><div class="nav-rows" id="nav-rows" data-next="{next}">{rows}</div><div class="nav-add"><select data-add-nav aria-label="添加链接">{opts}</select><button type="button" class="btn btn--sm" data-add-nav-btn>添加</button></div><div class="form-actions"><button class="btn primary" type="submit">保存导航</button></div></form></div>"#,
+    let nav_html = format!(
+        concat!(
+            r#"<section class="sec" id="nav"><div class="sec-head"><div><h2 class="sec-title"><span class="sec-no">01</span>页头导航</h2>"#,
+            r#"<p class="sec-desc">站点顶部那排链接（首页、归档、关于……），每个页面都会显示；留空时只显示默认的「首页」。从下拉里选一项即可添加，添加后可直接改文字和地址，不要的用 × 删掉。</p></div></div>"#,
+            r#"<form method="post" action="/admin/layout/menu" class="form">{csrf}<input type="hidden" name="name" value="main">"#,
+            r#"<div class="nav-head"><span>显示文字</span><span>链接地址</span><span></span></div>"#,
+            r#"<div class="nav-rows" id="nav-rows" data-next="{next}">{rows}</div>"#,
+            r#"<div class="nav-add"><select data-add-nav aria-label="添加链接">{opts}</select><button type="button" class="btn btn--sm" data-add-nav-btn>添加</button></div>"#,
+            r#"<div class="form-actions"><button class="btn btn--primary" type="submit">保存导航</button></div></form></section>"#,
+        ),
         csrf = csrf,
         next = rows.len(),
         rows = row_html,
@@ -126,7 +134,7 @@ pub(super) async fn layout_page(a: &Actx) -> Response {
         let mut boxes = String::new();
         for (wid, wlabel) in crate::site_ext::WIDGET_IDS {
             boxes.push_str(&format!(
-                r#"<label class="row"><input type="checkbox" name="w_{wid}" value="1"{chk}> {wlabel}</label>"#,
+                r#"<label class="check"><input type="checkbox" name="w_{wid}" value="1"{chk}><span>{wlabel}</span></label>"#,
                 wid = wid,
                 wlabel = wlabel,
                 chk = if cur_set.contains(wid) { " checked" } else { "" },
@@ -134,7 +142,13 @@ pub(super) async fn layout_page(a: &Actx) -> Response {
         }
         let html_cur = saved.get(&format!("widget_html.{area}")).cloned().unwrap_or_default();
         widget_forms.push_str(&format!(
-            r#"<section class="widget-area"><h3>{title} <span class="muted small">{where_at}</span></h3><form method="post" action="/admin/layout/widgets" class="form">{csrf}<input type="hidden" name="area" value="{area}"><div class="grid2">{boxes}</div><label>自定义 HTML（可选，原样输出，仅管理员可改）<textarea name="html" rows="3">{html_cur}</textarea></label><div class="form-actions"><button class="btn btn--sm" type="submit">保存「{title}」</button></div></form></section>"#,
+            concat!(
+                r#"<div class="widget-area"><div class="widget-head"><h3>{title}</h3><span class="widget-where">{where_at}</span></div>"#,
+                r#"<form method="post" action="/admin/layout/widgets" class="form widget-form">{csrf}<input type="hidden" name="area" value="{area}">"#,
+                r#"<div class="widget-checks"><p class="lbl">显示模块</p><div class="check-grid">{boxes}</div></div>"#,
+                r#"<div class="widget-html"><label class="fl" for="wh-{area}">自定义 HTML（可选，原样输出，仅管理员可改）</label><textarea id="wh-{area}" name="html" rows="3">{html_cur}</textarea></div>"#,
+                r#"<div class="form-actions"><button class="btn btn--sm" type="submit">保存「{title}」</button></div></form></div>"#,
+            ),
             title = esc(title),
             where_at = esc(where_at),
             area = area,
@@ -143,15 +157,19 @@ pub(super) async fn layout_page(a: &Actx) -> Response {
             html_cur = esc(&html_cur),
         ));
     }
-    let widgets_card = format!(
-        r#"<div class="card"><h2>小工具</h2><p class="muted small">嵌在首页里的现成模块（搜索框、最新文章、分类、标签、归档）：勾选想在哪个位置显示哪些，也可以追加自定义 HTML；不勾选且无自定义 HTML 的位置不显示任何东西。</p>{widget_forms}</div>"#,
+    let widgets_html = format!(
+        concat!(
+            r#"<section class="sec" id="widgets"><div class="sec-head"><div><h2 class="sec-title"><span class="sec-no">02</span>小工具</h2>"#,
+            r#"<p class="sec-desc">嵌在首页里的现成模块（搜索框、最新文章、分类、标签、归档）：勾选想在哪个位置显示哪些，也可以追加自定义 HTML；不勾选且无自定义 HTML 的位置不显示任何东西。</p></div></div>"#,
+            r#"<div class="widget-list">{widget_forms}</div></section>"#,
+        ),
         widget_forms = widget_forms,
     );
 
     let body = format!(
-        r#"<p class="muted small">「页头导航」是站点顶部的链接，「小工具」是首页内容区的模块——两处互不影响，保存后立即生效并自动重建静态页。</p>{nav_card}{widgets_card}"#,
-        nav_card = nav_card,
-        widgets_card = widgets_card,
+        r#"<div class="set-single"><p class="sec-desc">「页头导航」是站点顶部的链接，「小工具」是首页内容区的模块——两处互不影响，保存后立即生效并自动重建静态页。</p>{nav_html}{widgets_html}</div>"#,
+        nav_html = nav_html,
+        widgets_html = widgets_html,
     );
     a.admin_page("导航与小工具", "layout", &body)
 }
