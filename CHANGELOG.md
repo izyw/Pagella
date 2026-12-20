@@ -2,6 +2,17 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.7] - 2026-12-20
+
+**JSON API 全面开放：用户完整管理、免登录公开只读、令牌自助管理（无数据库迁移：schema 仍为 8，主题接口 1 / 插件接口 1 不变，原鉴权接口行为完全不变）**
+
+- **用户完整管理（仅管理员）**：新增 `GET/POST /api/v1/users`、`GET/PATCH|PUT/DELETE /api/v1/users/{id}`、`POST /api/v1/users/{id}/password`，与后台页面共用全部校验（登录名规则、弱口令拒绝、邮箱查重、至少保留一名启用管理员、不能改自己角色/停用或删除自己）与插件事件；改密/停用/删除即踢该用户全部会话并撤销其令牌（自己改密保留当前令牌）。列表与详情不回密码哈希与 TOTP 密钥。
+- **免登录公开只读接口**：新增 `/api/v1/public/site|posts|posts/{id}|posts/{id}/comments|metas|metas/{id}`（每 IP 每分钟 300 次）。只暴露已发布且未设访问密码的内容（含渲染后 `html` 与 Markdown `text`）、已通过评论（不回邮箱/IP/UA）与站点公开信息；草稿/隐藏/定时/密码保护内容一律 404。方便聚合客户端、小程序与第三方程序免登录读取。
+- **令牌自助管理**：新增 `GET/POST /api/v1/tokens`、`DELETE /api/v1/tokens/{id}`（需当前令牌；新建须带当前账号密码复验，明文只返回一次）。脚本可自助轮换、分离权限。
+- **文档**：新增开发者指南 `docs/api-dev.md`（两套接口的令牌获取、限流与错误码、全部端点表、curl 与 Python 标准库示例、常见问题），README 的 JSON 接口一节同步更新并挂链接。
+- **实现说明**：新接口走独立模块 `crates/web/src/api_ext.rs`，按路径在统一分发处判定归属，posts/comments/media/metas/options/types/ext/me 仍走原主模块，行为与限流/鉴权不变。
+- **测试**：`cargo test --locked --workspace` 全过；隔离实测 32 项（公开读取/草稿 404/评论脱敏/用户 CRUD 与守卫/令牌自助与撤销立即失效）全过；仓库端到端回归 `scripts/e2e.sh` **PASS=351 FAIL=0 SKIP=0**。
+
 ## [0.9.6] - 2026-12-20
 
 **安全与可靠性审计修复全量落地：插件出站隔离、图片预检、保存不再吞错、原子落盘、TOTP 防重放、性能批量化与增量重建（数据库迁移 schema 7 → 8；新增配置 `server.trusted_proxies` 与 `database.write_lock_timeout_ms`；删除从未生效的 `security.csrf` 死配置）**

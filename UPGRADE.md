@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.6 → 0.9.7：JSON API 全面开放（用户完整管理 / 公开只读 / 令牌自助，无数据库迁移 / 配置完全兼容）
+
+本节对应 0.9.7 的 API 扩展发布（schema 仍为 **8**，主题接口 1 / 插件接口 1 不变）。无新配置键、无迁移文件，替换二进制或拉取新镜像并重启即可。
+
+- **操作**：替换二进制或拉取新镜像并重启即可；`pagella --version` 显示 `0.9.7`、schema 仍为 `8`。原有鉴权接口（posts/comments/media/metas/options/types/ext/me）行为、限流与错误码不变。
+- **用户管理（仅管理员）**：`GET/POST /api/v1/users`、`GET/PATCH|PUT/DELETE /api/v1/users/{id}`、`POST /api/v1/users/{id}/password`。校验与后台页面一致（登录名 2–32 位、邮箱不重复、密码至少 10 位非弱口令、角色四选一、时区合法）；守卫：不能改自己角色或停用自己、不能删除自己、至少保留一名启用管理员。改密/停用/删除会踢下线该用户会话并撤销其全部令牌（自己改密保留当前令牌）。
+- **公开只读（免登录）**：`/api/v1/public/site`、`/api/v1/public/posts`（`?type=&limit=&offset=`）、`/api/v1/public/posts/{id}`、`/api/v1/public/posts/{id}/comments`、`/api/v1/public/metas`、`/api/v1/public/metas/{id}`。只给已发布且未设访问密码的内容（含 `html` 与 `text`）、已通过评论（不回邮箱/IP/UA）；草稿/隐藏/定时/密码保护一律 404。限流每 IP 每分钟 300 次，请自行缓存、勿高频轮询。
+- **令牌自助（需当前令牌）**：`GET/POST /api/v1/tokens`、`DELETE /api/v1/tokens/{id}`。新建必须带当前账号密码复验，明文只返回一次，每人最多 50 个。
+- **参考**：完整端点表、请求字段、错误码与示例见 `docs/api-dev.md`。
+
 ## 0.9.5 → 0.9.6：安全与可靠性审计修复全量落地（数据库迁移 schema 7 → 8 / 新增配置 `server.trusted_proxies` / `database.write_lock_timeout_ms`）
 
 本节对应 0.9.6 的审计修复发布（schema 升为 **8**，主题接口 1 / 插件接口 1 不变）。首次启动（`serve` / `migrate`）会先用 `VACUUM INTO` 在 `var/backups/` 留 `pre-migrate-7-<时间戳>.db` 一致性副本（serve 进程全程持迁移互斥锁），再在一个事务内执行 `migrations/0008_totp_hardening.sql`：为 `users` 增加 `totp_last_step INTEGER NOT NULL DEFAULT 0`。
