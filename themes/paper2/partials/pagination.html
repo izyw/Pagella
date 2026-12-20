@@ -1,0 +1,7 @@
+{% if pagination and pagination.total_pages > 1 %}
+<nav class="pagination" aria-label="分页">
+  {% if pagination.prev_url %}<a class="prev" href="{{ pagination.prev_url }}" rel="prev">← 较新</a>{% else %}<span class="prev off" aria-disabled="true">← 较新</span>{% endif %}
+  <span class="pos">第 {{ pagination.page }} / {{ pagination.total_pages }} 页</span>
+  {% if pagination.next_url %}<a class="next" href="{{ pagination.next_url }}" rel="next">较旧 →</a>{% else %}<span class="next off" aria-disabled="true">较旧 →</span>{% endif %}
+</nav>
+{% endif %}

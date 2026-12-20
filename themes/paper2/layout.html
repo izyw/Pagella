@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="{{ site.locale|default('zh-CN') }}">
+<head>
+{% include "partials/head.html" %}
+<style nonce="{{ csp_nonce }}">{% include "critical.css" %}{% if settings('accent') and settings('accent') != '#bc2823' %}:root{--accent:light-dark({{ settings('accent') }},color-mix(in oklab,{{ settings('accent') }} 68%,white))}{% endif %}</style>
+{% include "partials/async_css.html" %}
+{% block extra_css %}{% endblock %}
+</head>
+<body class="{% if settings('layout_mode') == 'double' %}front layout-double{% else %}front layout-single{% endif %}">
+<a class="skip" href="#main">跳到正文</a>
+{% include "partials/header.html" %}
+<main id="main" class="{% block main_class %}wrap{% endblock %}">
+{% block content %}{% endblock %}
+</main>
+{% include "partials/footer.html" %}
+{% block scripts %}{% endblock %}
+<script nonce="{{ csp_nonce }}">if("serviceWorker"in navigator)window.addEventListener("load",function(){navigator.serviceWorker.register("/sw.js").catch(function(){})});</script>
+{% if settings('dark_mode') != '0' %}<script src="{{ 'theme.js'|asset }}" async></script>{% endif %}
+<style nonce="{{ csp_nonce }}">
+{% if settings('accent') and settings('accent') != '#b03a2e' %}:root{--accent:light-dark({{ settings('accent') }},color-mix(in oklab,{{ settings('accent') }} 68%,white))}{% endif %}
+{% if settings('measure') and settings('measure') != '1020' %}:root{--measure:{{ settings('measure') }}px}.wrap{max-width:calc({{ settings('measure') }}px + clamp(16px,5vw,24px)*2)}.article-layout{max-width:calc({{ settings('measure') }}px + clamp(16px,5vw,24px)*2)}{% endif %}
+{% if settings('font_scale') and settings('font_scale') != '100' %}html{font-size:calc(16px * {{ settings('font_scale') }} / 100)}.prose p{line-height:1.84}{% endif %}
+{% if settings('layout_mode') == 'double' %}
+@media (min-width: 1024px){
+  .layout-double #main{max-width:calc(var(--measure) + 320px + var(--s-7) + clamp(16px,5vw,24px)*2)}
+  .layout-double .cols{display:grid;grid-template-columns:minmax(0,1fr) 300px;column-gap:var(--s-7);align-items:start}
+  .layout-double .rail{position:sticky;top:var(--s-6);display:grid;gap:var(--s-5)}
+}
+@media (max-width: 1023px){.layout-double .cols{display:block}.layout-double .rail{display:none}}
+{% endif %}
+</style>
+</body>
+</html>

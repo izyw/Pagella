@@ -1,0 +1,74 @@
+slug = "paper2"
+name = "Paper 2"
+version = "1.0.0"
+api = 1
+author = "Pagella"
+description = "骨架皮肤（纸与墨）：单栏/双栏可切换、版心与字号可调；首屏内联关键样式、悬停预渲染 + 空闲预取、服务工作线程回访秒开。适合在此地基上二次换肤。"
+parent = ""
+
+[[settings]]
+key = "layout_mode"
+type = "select"
+label = "布局模式"
+default = "single"
+options = [
+  { value = "single", label = "单栏（居中阅读）" },
+  { value = "double", label = "双栏（含右侧栏）" },
+]
+description = "单栏适合长文阅读；双栏在宽屏显示右侧栏（菜单、搜索、小工具），窄屏自动回落单栏。"
+
+[[settings]]
+key = "accent"
+type = "color"
+label = "强调色（印泥）"
+default = "#b03a2e"
+description = "链接、焦点与印章色。留空或默认时为朱砂；可填任意十六进制颜色，暗色模式自动提亮。"
+
+[[settings]]
+key = "measure"
+type = "select"
+label = "版心宽度"
+default = "1020"
+options = [
+  { value = "760", label = "窄（760px，专注阅读）" },
+  { value = "1020", label = "标准（1020px）" },
+  { value = "1240", label = "宽（1240px）" },
+]
+description = "控制正文与列表的容器最大宽度。"
+
+[[settings]]
+key = "font_scale"
+type = "select"
+label = "正文字号"
+default = "100"
+options = [
+  { value = "94", label = "小（94%）" },
+  { value = "100", label = "标准（100%）" },
+  { value = "106", label = "大（106%）" },
+]
+description = "按比例缩放基础字号，行高与间距同步适配。"
+
+[[settings]]
+key = "footer_text"
+type = "text"
+label = "页脚文字"
+default = "由 Pagella 驱动"
+description = "保持默认「由 Pagella 驱动」时，Pagella 自动链接到开源仓库；填其它文字则原样显示"
+
+[[settings]]
+key = "show_author"
+type = "bool"
+label = "文章页显示作者"
+default = false
+
+[[settings]]
+key = "show_toc"
+type = "bool"
+label = "文章页显示目录"
+default = true
+
+[[settings]]
+key = "dark_mode"
+type = "bool"
+label = "显示明暗切换"
+default = true

@@ -1,0 +1,17 @@
+[search]
+placeholder = "Search posts…"
+title = "Search"
+empty = "No matching content found"
+
+[post]
+toc = "Contents"
+related = "Related posts"
+attachments = "Attachments"
+
+[nav]
+home = "Home"
+archives = "Archives"
+about = "About"
+
+[comment]
+submit = "Post comment"

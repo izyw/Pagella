@@ -467,7 +467,7 @@ impl NativePlugin for CodeCopy {
                         return Ok(None);
                     }
                     Ok(Some(
-                        "<script src=\"/assets/plugins/code-copy/code-copy.js\" defer></script>".to_string(),
+                        "<script src=\"/assets/plugins/code-copy/code-copy.js\" async></script>".to_string(),
                     ))
                 }
                 _ => Ok(None),
