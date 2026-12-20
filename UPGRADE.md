@@ -14,7 +14,7 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
    - 容器：`docker compose exec -T app pagella backup`
    - 裸机：`pagella backup`
    - 备份文件为 `VACUUM INTO` 生成的独立 SQLite 文件，可直接作为回滚数据。
-2. **迁移前自动留副本**：`pagella migrate` 在已有数据库上执行前会把 `blog.db` 复制为同目录 `blog.db.bak`（每次覆盖上一个 `.bak`）。`pagella serve` 首启时也会先执行同样的迁移流程。
+2. **迁移前自动留副本**：`pagella migrate` 在已有数据库上执行迁移前，会用 `VACUUM INTO` 在 `var/backups/` 生成一致性副本 `pre-migrate-<当前 schema>-<时间戳>.db` 并校验完整后再执行迁移。`pagella serve` 与 `pagella migrate` 共用同一把迁移互斥（`var/.migrate.lock`），避免双实例并发迁移。
 3. **迁移幂等**：重复执行 `migrate` 不会重复建表或改表。
 4. **降级拒启**：当数据库的 `db_schema` 高于当前二进制支持的 schema 时，`serve` 与 `migrate` 都会拒绝启动并提示：
    `数据库由更新版本创建（db_schema=N > 代码支持 M），拒绝启动；请使用更新版本的 pagella`。
@@ -30,16 +30,21 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
-## 0.9.5 → 0.9.5（安全加固 / 数据库迁移 schema 7 → 8 / 新增配置 `server.trusted_proxies`）
+## 0.9.5 → 0.9.6：安全与可靠性审计修复全量落地（数据库迁移 schema 7 → 8 / 新增配置 `server.trusted_proxies` / `database.write_lock_timeout_ms`）
 
-本节对应审计 #6 一组安全修复，尚标注在当前开发版 0.9.5 上（版本号不变，schema 升为 **8**，主题接口 1 / 插件接口 1 不变）。首次启动（`serve` / `migrate`）会先留 `blog.db.bak`，再在一个事务内执行 `migrations/0008_totp_hardening.sql`：为 `users` 增加 `totp_last_step INTEGER NOT NULL DEFAULT 0`。
+本节对应 0.9.6 的审计修复发布（schema 升为 **8**，主题接口 1 / 插件接口 1 不变）。首次启动（`serve` / `migrate`）会先用 `VACUUM INTO` 在 `var/backups/` 留 `pre-migrate-7-<时间戳>.db` 一致性副本（serve 进程全程持迁移互斥锁），再在一个事务内执行 `migrations/0008_totp_hardening.sql`：为 `users` 增加 `totp_last_step INTEGER NOT NULL DEFAULT 0`。
 
 - **操作**：替换二进制或拉取新镜像并重启即可，迁移自动完成；`pagella --version` 的 schema 显示 `8`。**不可降级**：迁移后旧版二进制会拒绝启动，回滚需用升级前备份恢复数据库。
 - **TOTP 防重放与加密存储**：两步验证命中时间步后原子认领（`totp_last_step` 严格递增），同验证码二次提交被拒；`users.totp_secret` 改为 `v1:` 加密格式存储（HMAC-SHA256 流式 XOR + 完整性标签，密钥由 `security.secret_key` 派生），旧明文在下次登录验证成功时惰性升级（兼容窗口一个版本周期）；停用/重新启用会清零步号。恢复码路径不变。
 - **filter 二次清洗**：`filter.content` 插件输出入库前强制再过一次 ammonia 白名单清洗（摘要从清洗后重算）。插件输出里的 `<script>`、事件属性等会被剥除——依赖原始 HTML 直通的插件将受影响（暂无 `filter.raw_html` 放行口，后续版本评估）。
 - **trusted_proxies 白名单**：新增 `server.trusted_proxies`（精确 IP 或 CIDR，如 `["127.0.0.0/8", "::1"]`）。仅当连接对端命中名单才读 `X-Forwarded-For`/`X-Real-IP`；名单为空且 `trust_proxy=true` 时保持旧行为并在启动时 warn。官方 Docker 部署（同机回环反代）默认名单为 `127.0.0.1,::1`；自建反代的裸机部署建议按反代进程 IP 配置。
 - **删 `security.csrf` 死配置**：CSRF 校验全仓无条件执行，该开关从未生效，现删除。旧配置文件含 `csrf = true` 会触发「未知键」告警后忽略，不阻断启动，可择机删行。
-- **顺带加固**：管理端搜索 LIKE 转义 `%/_/\`；密码重置令牌改绑 `sha256(完整口令哈希)`（在途旧令牌 30 分钟窗口双验）；派生图签名改 HMAC-SHA256（旧签名 URL 失效、自动重签）；登录用户不存在分支补一次假哈希 Argon2 校验抹时序。
+- **顺带加固**：管理端搜索 LIKE 转义 `%/_/`；密码重置令牌改绑 `sha256(完整口令哈希)`（在途旧令牌 30 分钟窗口双验）；派生图签名改 HMAC-SHA256（旧签名 URL 失效、自动重签）；登录用户不存在分支补一次假哈希 Argon2 校验抹时序。
+- **插件出站隔离**：插件宿主回调（`http_get`/`http_post`/扩展 `http_request`）统一先过域名白名单校验，已解析 IP 钉死连接，默认拒绝私网/回环/链路本地与云元数据段。`plugin.http_allow` 为空时仅允许公网域名；需要访问内网或本机服务的插件必须把域名（如 `localhost`）显式加入白名单。进程插件进程内部自发请求无法拦截，安装插件即等于授予主机完全信任。
+- **图片上传预检**：解码前只读头部校验单边 ≤20000、总像素 ≤5000 万（GIF 同样预检），超出直接拒绝，避免声明大尺寸的压缩图片在解码时耗尽内存；派生图中间尺寸设硬顶。媒体文件名哈希由 8 位扩至 16 位，新旧文件并存兼容。
+- **可靠性**：内容保存/导入/恢复的关键步骤不再吞错（分类关联、搜索分节、跳转登记、缓存版本递增失败会明确报错；恢复前自动留底失败则中止恢复）；配置、主题文件与媒体文件改为临时文件+`fsync`+原子重命名写入，主题编辑备份失败即中止保存；`panic` 改为 `unwind`（单任务故障不再拖垮整进程）；单写锁等待加超时上限（新配置 `database.write_lock_timeout_ms`，默认 30000）；所有 curl/openssl 子进程超时后会被回收；优雅停机增加 30 秒硬上限排空。
+- **性能**：文章页相关内容/翻译改为批量查询（最坏约 60 次串行查询降至约 4 次）；普通正文修改改为增量静态重建（仅重建本篇、首页、归档、分类/标签第一页与相邻篇），链接或可见性变化仍走整站轮换；站点 epoch 变更不再整表清空进程缓存；主题 `date` 过滤器时区解析进程内缓存；插件钩子查询改原子位图；插件切换与工具页重建统一走静态重建队列。
+- **依赖**：`zip` 2.6.1 → 9.10.0（清除 6 条 RUSTSEC 公告）；`sqlx`/SQLite 仍在 0.8 线，后续单独立项迁移 sqlx 0.9 后再升级 `libsqlite3-sys`。
 
 ## 0.9.4 → 0.9.5：后台皮肤与前台主题解耦、后台左上角品牌改为 Pagella（无数据库迁移 / 配置完全兼容）
 

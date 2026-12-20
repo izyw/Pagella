@@ -214,7 +214,7 @@ else
   if printf '%s' "$(body)" | grep -q '<script'; then bad "预览未清洗 <script>"; else ok "预览已清洗 <script>"; fi
 fi
 
-# 0.9.5：后台皮肤与前台主题相互独立——前台首页不加载后台皮肤、不带后台皮肤作用域标识
+# 0.9.6：后台皮肤与前台主题相互独立——前台首页不加载后台皮肤、不带后台皮肤作用域标识
 C=$(api GET /); need "独立性回归：前台首页 → 200" "$C" "200"
 if printf '%s' "$(body)" | grep -q 'data-admin-skin\|/assets/admin/admin.css'; then bad "前台页面混入了后台皮肤"; else ok "前台页面不加载后台皮肤"; fi
 

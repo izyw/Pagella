@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pagella 裸机卸载脚本（版本 0.9.5）
+# Pagella 裸机卸载脚本（版本 0.9.6）
 #
 # 用法：sudo bash uninstall.sh [--purge] [--yes]
 #   --purge  同时删除整个安装根 /opt/pagella（含 config、usr、var 里的数据库/媒体/备份与 usr 里的主题插件，不可恢复！默认保留）
