@@ -35,11 +35,13 @@ services:
       NGINX_CONF: "${NGINX_CONF:-nginx.conf.tmpl}"
       HTTP_PORT: "${HTTP_PORT:-80}"
       HTTPS_PORT: "${HTTPS_PORT:-443}"
+      PUBLIC_HTTPS_PORT: "${PUBLIC_HTTPS_PORT:-${HTTPS_PORT:-443}}"
     volumes:
       - pagella_config:/opt/pagella/config
       - pagella_usr:/opt/pagella/usr
       - pagella_data:/opt/pagella/var
-      - ./certbot/conf:/etc/letsencrypt:ro
+      # 默认走 certbot 证书目录；前置反代已持有证书时可用 PAGELLA_CERTS_DIR 覆盖挂载源（目录须含 live/<域名>/fullchain.pem 与 privkey.pem）
+      - ${PAGELLA_CERTS_DIR:-./certbot/conf}:/etc/letsencrypt:ro
       - ./certbot/www:/var/www/certbot:ro
     # 应用 + nginx 同容器合计上限（原两容器时 app 为 512m，nginx 另计；合并后取 768m）
     mem_limit: 768m

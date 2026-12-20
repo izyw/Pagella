@@ -46,8 +46,12 @@ server {
     root /opt/pagella/var;
     server_tokens off;
     client_max_body_size 12m;
+    # 前置反代（如 Plan A SNI 分流 + 外层 Nginx）已下发同名头时，隐藏内层重复值，避免浏览器收到两组相同头
+    proxy_hide_header Strict-Transport-Security;
+    proxy_hide_header Alt-Svc;
 
     # 安全头（应用也会输出；Nginx 只在 server 级补 HSTS 与 Alt-Svc，子块写 add_header 时须两者都重列）
+    # 注：静态直出路径不走 proxy_hide_header，仍由本块下发；反代回源路径靠上面的 proxy_hide_header 去重。
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header Alt-Svc 'h3=":${PUBLIC_HTTPS_PORT}"; ma=86400' always;
 
