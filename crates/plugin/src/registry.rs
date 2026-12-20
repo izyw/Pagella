@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// 内置路径与保留段：自定义类型的 `base` / 自定义分类法的 `base` 不能占用。
 pub const RESERVED_BASES: &[&str] = &[
     "admin", "assets", "api", "media", "comment", "category", "tag", "archives", "search", "page",
-    "author", "ext", "static", "feed", "atom", "sitemap.xml", "robots.txt", "healthz", "usr",
+    "author", "ext", "static", "feed", "atom", "sitemap.xml", "robots.txt", "healthz", "usr", "resources",
     "themes", "plugins", "market", "types", "login", "logout", "dashboard",
 ];
 

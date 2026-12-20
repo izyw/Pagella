@@ -4,7 +4,7 @@
 
 ## 1. 目录结构与 `theme.toml`
 
-主题放在安装根的 `usr/themes/<slug>/`（内置主题 `default` 与用户上传主题同处此目录；内置版由二进制在首次启动时释放，改过的文件升级时保留），最小结构：
+主题放在安装根的 `resources/themes/<slug>/`（内置主题 `default` 与用户上传主题同处此目录；内置版由二进制在首次启动时释放，改过的文件升级时保留），最小结构：
 
 ```
 my-theme/
@@ -183,7 +183,7 @@ description = "说明（可选）"
 ## 6. 参考
 
 - 完整示例主题：`examples/theme-mini/`（演示别名、条件标签、`widgets`、`theme_version` 注入点）。
-- 内置主题：`usr/themes/default/`（纸墨，展示样式与脚本接入方式）。
+- 内置主题：`resources/themes/default/`（纸墨，展示样式与脚本接入方式）。
 - 插件注入点与钩子见 `docs/plugin-dev.md`。
 
 ## 7. 0.9 模板能力（短代码 / 钩子 / 函数 / 过滤器）

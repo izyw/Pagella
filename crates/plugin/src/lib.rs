@@ -1394,7 +1394,7 @@ mod tests {
     async fn lifecycle_failed_hook_defers_installed_mark() {
         let base = std::env::temp_dir().join(format!("pagella-lifecycle-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
-        let plugins_dir = base.join("usr").join("plugins");
+        let plugins_dir = base.join("resources").join("plugins");
         let data_dir = base.join("data");
         let plug_dir = plugins_dir.join("failplug");
         fs::create_dir_all(&plug_dir).unwrap();

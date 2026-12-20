@@ -577,7 +577,7 @@ impl AppState {
         let root_dir = cfg.root_dir();
         let static_dir = PathBuf::from(&cfg.cache.static_dir);
         let media_dir = PathBuf::from(&cfg.media.dir);
-        let usr_dir = cfg.usr_dir();
+        let usr_dir = cfg.resources_dir();
         let themes_dir = usr_dir.join("themes");
         let plugins_dir = usr_dir.join("plugins");
         let backups_dir = data_dir.join("backups");
@@ -594,11 +594,16 @@ impl AppState {
         ] {
             std::fs::create_dir_all(d).with_context(|| format!("创建目录失败: {}", d.display()))?;
         }
-        // 0.7.3 及更早版本把用户主题/插件放在数据目录下（var/themes、var/plugins）；
-        // 0.7.4 起因内置与用户同处 `usr/`，旧目录里的自定义主题/插件搬进 usr/（同 id 保留 usr 现有版本）。
+        // 目录演进兼容（开发期一次性迁移）：
+        // - 0.7.3 及更早：用户主题/插件在数据目录 var/themes、var/plugins；
+        // - 0.9.x：统一在安装根 usr/（usr/themes、usr/plugins）；
+        // - 0.9.10 起：改名 resources/（resources/themes、resources/plugins），旧 usr/ 自动搬入。
+        // 同 id 保留新目录现有版本；空旧目录自动删除。
         migrate_legacy_usr(&data_dir.join("themes"), &themes_dir);
         migrate_legacy_usr(&data_dir.join("plugins"), &plugins_dir);
         // 释放内嵌的默认主题 default 与内置插件（用户改过的文件不覆盖）
+        migrate_legacy_usr(&root_dir.join("usr").join("themes"), &themes_dir);
+        migrate_legacy_usr(&root_dir.join("usr").join("plugins"), &plugins_dir);
         builtin::ensure_builtin_usr(&usr_dir)?;
         let db = Db::connect_with(
             std::path::Path::new(&cfg.database.path),

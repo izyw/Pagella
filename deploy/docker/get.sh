@@ -290,7 +290,7 @@ sync_setup_from_main
 
 if [ "${PAGELLA_DRY_RUN:-0}" = "1" ]; then
     log "DRY-RUN：下载、校验、解压均通过（版本 $VERSION，包目录 $PKG_DIR）"
-    log "DRY-RUN：实际安装会移入 $INSTALL_DIR 并执行 deploy/setup.sh $*"
+    log "DRY-RUN：实际安装会移入 $INSTALL_DIR 并执行 deploy/docker/setup.sh $*"
     exit 0
 fi
 
@@ -304,7 +304,7 @@ if [ "$UPGRADE_EXISTING" -eq 1 ]; then
     # 发布包内不含 .env / certbot / 数据卷目录；整包同步可保证 setup.sh、entrypoint、Nginx 模板、
     # docker-compose.yml、Dockerfile 与二进制互相匹配，避免旧脚本 + 新镜像混跑
     cp -a "$PKG_DIR/." "$INSTALL_DIR/"
-    chmod 0755 "$INSTALL_DIR/deploy/setup.sh" "$INSTALL_DIR/deploy/docker-entrypoint.sh" 2>/dev/null || true
+    chmod 0755 "$INSTALL_DIR/deploy/docker/setup.sh" "$INSTALL_DIR/deploy/docker/docker-entrypoint.sh" 2>/dev/null || true
     log "已更新安装目录中的脚本与模板到 ${VERSION}（保留 .env、certbot/ 与数据卷）"
 else
     if [ -e "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]; then
@@ -313,20 +313,20 @@ else
     fi
     mkdir -p "$(dirname "$INSTALL_DIR")"
     mv "$PKG_DIR" "$INSTALL_DIR"
-    chmod 0755 "$INSTALL_DIR/deploy/setup.sh" "$INSTALL_DIR/deploy/docker-entrypoint.sh" 2>/dev/null || true
+    chmod 0755 "$INSTALL_DIR/deploy/docker/setup.sh" "$INSTALL_DIR/deploy/docker/docker-entrypoint.sh" 2>/dev/null || true
     log "安装目录：$INSTALL_DIR"
 fi
 
 # ---------------------------------------------------------------------------
-# 6) 交给 deploy/setup.sh 完成部署（交互提示优先从终端读取，避免管道 stdin 已到 EOF）
+# 6) 交给 deploy/docker/setup.sh 完成部署（交互提示优先从终端读取，避免管道 stdin 已到 EOF）
 # ---------------------------------------------------------------------------
-log "开始执行 deploy/setup.sh（未通过参数提供的项将在终端询问）"
+log "开始执行 deploy/docker/setup.sh（未通过参数提供的项将在终端询问）"
 cd "$INSTALL_DIR"
 if [ -r /dev/tty ] && [ -t 0 ] 2>/dev/null; then
     # stdin 已是终端（直接 sudo bash get.sh 场景）
-    bash ./deploy/setup.sh "$@"
+    bash ./deploy/docker/setup.sh "$@"
 elif [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
-    bash ./deploy/setup.sh "$@" < /dev/tty
+    bash ./deploy/docker/setup.sh "$@" < /dev/tty
 else
-    bash ./deploy/setup.sh "$@"
+    bash ./deploy/docker/setup.sh "$@"
 fi

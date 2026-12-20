@@ -81,7 +81,8 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
-COPY usr ./usr
+COPY themes ./themes
+COPY plugins ./plugins
 COPY wit ./wit
 
 # release 档：opt-level=3、lto=fat、codegen-units=1、panic=abort、strip=symbols（见根 Cargo.toml）
@@ -107,7 +108,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd -g 1000 pagella \
  && useradd -u 1000 -g 1000 -M -s /usr/sbin/nologin -d /opt/pagella pagella \
- && mkdir -p /opt/pagella/bin /opt/pagella/config /opt/pagella/usr \
+ && mkdir -p /opt/pagella/bin /opt/pagella/config /opt/pagella/resources \
              /opt/pagella/var/media /opt/pagella/var/cache /opt/pagella/var/backups /opt/pagella/var/static \
              /etc/nginx/templates /var/www/certbot \
  && chown -R pagella:pagella /opt/pagella \
@@ -120,8 +121,8 @@ COPY --from=modules /build/ngx_http_brotli_static_module.so /etc/nginx/modules/
 
 # 主配置与两份 server 模板内置进镜像；运行时由入口脚本按 NGINX_CONF 选一份渲染到
 # /etc/nginx/conf.d/default.conf（替代官方入口的 envsubst 模板机制）
-COPY deploy/nginx-main.conf /etc/nginx/nginx.conf
-COPY deploy/nginx.conf.tmpl deploy/nginx-https.conf.tmpl /etc/nginx/templates/
+COPY deploy/nginx/nginx-main.conf /etc/nginx/nginx.conf
+COPY deploy/nginx/nginx.conf.tmpl deploy/nginx/nginx-https.conf.tmpl /etc/nginx/templates/
 
 # 构建期断言：nginx 版本、--with-compat、http_v3、brotli 模块可加载、主配置 + HTTP 模板渲染能过 nginx -t
 RUN set -eux; \
@@ -137,8 +138,8 @@ RUN set -eux; \
     rm -f /tmp/load-test.conf /tmp/nginx-v.txt /tmp/nginx-V.txt /etc/nginx/conf.d/default.conf
 
 COPY --from=builder /build/release/pagella /opt/pagella/bin/pagella
-COPY etc/config.example.toml /opt/pagella/config/config.example.toml
-COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY deploy/native/config.example.toml /opt/pagella/config/config.example.toml
+COPY deploy/docker/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /opt/pagella/bin/pagella /usr/local/bin/docker-entrypoint.sh \
  && chmod 0640 /opt/pagella/config/config.example.toml \

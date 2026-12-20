@@ -26,9 +26,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 1. 备份：`pagella backup`（容器内同）。
 2. 替换二进制 / 拉取新镜像：
    - 容器：把 `docker-compose.yml` 里的镜像标签改为新版本（或 `.env` 的 `PAGELLA_IMAGE`），`docker compose pull app && docker compose up -d app`（单容器内含 Pagella + Nginx）。
-   - 裸机：解包新包，`sudo bash install.sh`（替换 `/opt/pagella/bin/pagella`；保留 `/opt/pagella` 下的 `config/`、`usr/`、`var/`），`sudo systemctl restart pagella`。
+   - 裸机：解包新包，`sudo bash deploy/native/install.sh`（替换 `/opt/pagella/bin/pagella`；保留 `/opt/pagella` 下的 `config/`、`resources/`、`var/`），`sudo systemctl restart pagella`。
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
+
+## 0.9.9 → 0.9.10：目录结构调整（无数据库迁移；运行目录 `usr/` 改名 `resources/`，仓库布局重组）
+
+本节对应 0.9.10（schema 仍为 **9**，主题接口 1 / 插件接口 1 不变）。**无数据库迁移**，替换二进制或拉取新镜像并重启即可。本版是开发期的一次彻底目录调整（尚无真实部署用户），与内容无关的变化为：
+
+- **运行目录改名**：安装根下的 `usr/` 改名为 `resources/`，内部分层不变（`resources/themes/` 全部主题母文件夹、`resources/plugins/` 全部插件母文件夹，默认主题 `default` 仍在 `resources/themes/default/`）。**旧版 `usr/` 目录会在首次启动时自动搬进 `resources/`**（同名文件保留新版已释放的版本，空旧目录自动删除），无需手工操作；数据库中保存的主题 slug `default` 不变。Docker 部署时数据卷同步改名 `pagella_resources`（原 `pagella_usr` 卷内容需拷贝或挂旧卷一次性迁移，见下方手工迁移）。
+- **仓库/发布包布局**：根目录只留 `README.md、CHANGELOG.md、UPGRADE.md、LICENSE、Cargo.toml/Cargo.lock、Dockerfile、docker-compose.yml`；部署脚本收口到 `deploy/docker/`（Docker 一键与镜像说明、入口脚本）、`deploy/native/`（裸机 install/uninstall/get-native、示例配置、systemd 单元）、`deploy/nginx/`（全部 Nginx 模板与示例）；源码根 `usr/` 拆为顶层 `themes/`（默认主题）与 `plugins/`（内置插件清单），编译时一起嵌进二进制。一键命令同步更新：`deploy/docker/get.sh`、`deploy/native/get-native.sh`。
+- **手工迁移（仅旧版自动搬家未覆盖的场景）**：Docker 旧卷数据可用 `docker run --rm -v <项目>_pagella_usr:/old -v <项目>_pagella_resources:/new alpine cp -a /old/. /new/` 拷贝；裸机把 `/opt/pagella/usr` 改名或复制为 `/opt/pagella/resources` 即可（程序启动会自动完成，但若目录有改过的文件且希望保留原样，先备份）。
 
 ## 0.9.8 → 0.9.9：WebAuthn 安全密钥登录（数据库迁移 schema 8 → 9 / 新增依赖 webauthn-rs）
 

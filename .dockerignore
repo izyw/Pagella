@@ -1,0 +1,14 @@
+# 构建上下文只需源码与清单；其余一律排除（避免把本地产物打进镜像）
+.git
+target
+dist
+relbuild-out
+prebuilt
+.wrangler
+.workbuddy
+node_modules
+__pycache__
+*.log
+.env*
+certbot
+crates/*/node_modules

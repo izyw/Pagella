@@ -62,7 +62,7 @@ usage() {
 Pagella ${VERSION} 一键部署脚本
 
 用法：
-  sudo bash deploy/setup.sh [选项]
+  sudo bash deploy/docker/setup.sh [选项]
 
 选项：
   --yes                  非交互；所有未给参数取默认或报错（非 --http-only 时 --domain 与 --email 必给）
@@ -82,7 +82,7 @@ Pagella ${VERSION} 一键部署脚本
   --mirror cn            安装 Docker / 拉镜像走国内镜像（需同时提供环境变量
                          DOCKER_APT_MIRROR 与/或 DOCKER_REGISTRY_MIRROR，未提供则报错退出，脚本不猜来源）
   --skip-docker-install  已有 docker + compose v2 时跳过安装
-  --reconfigure          保留数据卷，只重写 .env/模板并重启（不动 pagella_config / pagella_usr / pagella_data）
+  --reconfigure          保留数据卷，只重写 .env/模板并重启（不动 pagella_config / pagella_resources / pagella_data）
   -h | --help            打印本说明（含「脚本不做的事」）
 
 脚本不做的事：
@@ -127,7 +127,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$(id -u)" -ne 0 ]; then
-    err "请以 root 运行：sudo bash deploy/setup.sh"
+    err "请以 root 运行：sudo bash deploy/docker/setup.sh"
     exit 1
 fi
 
@@ -431,7 +431,7 @@ if [ "$TEST_MODE" != "1" ]; then
     fi
 fi
 
-for need_file in deploy/setup.sh docker-compose.yml deploy/.env.example; do
+for need_file in deploy/docker/setup.sh docker-compose.yml deploy/docker/.env.example; do
     if [ ! -e "${APP_DIR}/${need_file}" ]; then
         err "缺少 ${APP_DIR}/${need_file}，请在完整的发布包/仓库目录内执行"
         exit 1
@@ -605,7 +605,7 @@ if [ "$ENV_WRITE" -eq 1 ]; then
     NGINX_CONF_DEFAULT="nginx.conf.tmpl"
     umask 077
     cat > "$ENV_FILE" <<EOF
-# 由 deploy/setup.sh 于 $(date '+%Y-%m-%d %H:%M:%S') 生成（Pagella ${VERSION}），权限 0600。
+# 由 deploy/docker/setup.sh 于 $(date '+%Y-%m-%d %H:%M:%S') 生成（Pagella ${VERSION}），权限 0600。
 DOMAIN=${DOMAIN}
 PUBLIC_URL=${PUBLIC_URL}
 ACME_EMAIL=${EMAIL}
@@ -851,7 +851,7 @@ fi
 # 每日备份 cron（02:30，容器内 VACUUM INTO）
 if [ -d /etc/cron.d ]; then
     cat > /etc/cron.d/pagella-backup <<EOF
-# Pagella 每日数据库备份（deploy/setup.sh 生成）
+# Pagella 每日数据库备份（deploy/docker/setup.sh 生成）
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 30 2 * * * root cd ${APP_DIR} && docker compose exec -T app pagella backup >/dev/null 2>&1
@@ -861,7 +861,7 @@ EOF
 
     if [ -f "${APP_DIR}/certbot/conf/live/${DOMAIN}/fullchain.pem" ]; then
         cat > /etc/cron.d/pagella-certbot <<EOF
-# Pagella 证书自动续期（deploy/setup.sh 生成；每月 1 日 04:00）
+# Pagella 证书自动续期（deploy/docker/setup.sh 生成；每月 1 日 04:00）
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 0 4 1 * * root cd ${APP_DIR} && docker compose --profile certbot run --rm --entrypoint certbot certbot renew --quiet && docker compose exec -T app nginx -s reload

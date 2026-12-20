@@ -137,7 +137,7 @@ fi
 
 # ---------- 纸墨性能口径（设计方案 v12 §27.8 / §27.9） ----------
 echo "[3/3+] 纸墨性能口径（内联 ≤4KB / 异步与 JS gzip 预算 / 字体 ≤60KB / 资产压缩）"
-TD="$ROOT/usr/themes/default"
+TD="$ROOT/themes/default"
 CRIT_BYTES=$(wc -c < "$TD/critical.css" | tr -d ' ')
 if [ "$CRIT_BYTES" -le 4096 ]; then ok "关键 CSS critical.css ≤4096B（$CRIT_BYTES）"; else bad "关键 CSS critical.css 超限（$CRIT_BYTES > 4096）"; fi
 C=$(api GET /)
@@ -974,7 +974,7 @@ if [ "$MODE_ONECLICK" = "1" ]; then
   if ! command -v docker >/dev/null 2>&1; then
     echo "  SKIP 未安装 docker，跳过 --oneclick 分支（退出码 77）"; exit 77
   fi
-  PAGELLA_TEST=1 bash "$ROOT/deploy/setup.sh" --yes --domain localhost --http-only --skip-docker-install > "$TMP/oneclick.log" 2>&1 \
+  PAGELLA_TEST=1 bash "$ROOT/deploy/docker/setup.sh" --yes --domain localhost --http-only --skip-docker-install > "$TMP/oneclick.log" 2>&1 \
     && ok "setup.sh --yes 冒烟通过" || bad "setup.sh --yes 冒烟失败：$(tail -5 "$TMP/oneclick.log" | tr '\n' ' ')"
 fi
 

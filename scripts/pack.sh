@@ -19,12 +19,14 @@
 #   - 二进制包必须在 Linux 上（或已安装 x86_64-unknown-linux-gnu 工具链的宿主）构建出真实 ELF，
 #     脚本会校验 ELF 魔数与架构；可用环境变量 PAGELLA_BIN 指定现成二进制路径。
 #   - 包结构（二进制包）：
-#       bin/pagella（内置主题/插件/后台资源已嵌入二进制，首次启动释放到安装根 usr/）
-#       etc/{config.example.toml,pagella.service,nginx.conf.example}
-#       Dockerfile  docker-compose.yml
-#       deploy/{setup.sh,get.sh,get-native.sh,docker-entrypoint.sh,nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,nginx-native.conf.tmpl,nginx-native-https.conf.tmpl,.env.example}
+#       bin/pagella（内置主题/插件/后台资源已嵌入二进制，首次启动释放到安装根 resources/）
+#       Dockerfile  docker-compose.yml                      （根目录：与仓库一致）
+#       deploy/docker/{setup.sh,get.sh,docker-entrypoint.sh,.env.example,dockerhub-pagella*.md}
+#       deploy/native/{install.sh,uninstall.sh,get-native.sh,config.example.toml,pagella.service}
+#       deploy/nginx/{nginx-main.conf,nginx.conf.tmpl,nginx-https.conf.tmpl,nginx-native.conf.tmpl,nginx-native-https.conf.tmpl,nginx.conf.example}
+#       themes/  plugins/                                    （与仓库一致，便于对照）
 #       migrations/  scripts/  tests/  wit/
-#       install.sh  uninstall.sh  README.md  CHANGELOG.md  UPGRADE.md  LICENSE  SHA256SUMS
+#       README.md  CHANGELOG.md  UPGRADE.md  LICENSE  SHA256SUMS
 #   - 输出到 dist/，并在 dist/SHA256SUMS 里追加该压缩包的 sha256。
 
 set -euo pipefail
@@ -88,8 +90,8 @@ if [ "$MODE" = "source" ]; then
     OUT="$STAGE/$NAME"
     mkdir -p "$OUT"
     cp Cargo.toml Cargo.lock Dockerfile docker-compose.yml \
-       install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$OUT/"
-    for d in crates migrations usr wit etc deploy scripts tests examples docs; do
+       README.md CHANGELOG.md UPGRADE.md LICENSE "$OUT/"
+    for d in crates migrations themes plugins wit deploy scripts tests examples docs; do
         [ -d "$d" ] && cp -R "$d" "$OUT/"
     done
     # 清掉临时与缓存文件（不打包 target/dist/.git/.workbuddy 等）
@@ -155,13 +157,13 @@ mkdir -p "$PKG"
 log "组装 $NAME"
 mkdir -p "$PKG/bin"
 cp "$BIN" "$PKG/bin/pagella"
-for d in etc deploy migrations scripts tests wit; do
+for d in themes plugins deploy migrations scripts tests wit; do
     [ -d "$d" ] && cp -R "$d" "$PKG/"
 done
-cp Dockerfile docker-compose.yml install.sh uninstall.sh README.md CHANGELOG.md UPGRADE.md LICENSE "$PKG/"
+cp Dockerfile docker-compose.yml README.md CHANGELOG.md UPGRADE.md LICENSE "$PKG/"
 [ -f LICENSES.txt ] && cp LICENSES.txt "$PKG/" || true
 
-chmod 0755 "$PKG/bin/pagella" "$PKG/install.sh" "$PKG/uninstall.sh" "$PKG/deploy/setup.sh" "$PKG/deploy/get.sh" "$PKG/deploy/get-native.sh" "$PKG/deploy/docker-entrypoint.sh"
+chmod 0755 "$PKG/bin/pagella" "$PKG/deploy/native/install.sh" "$PKG/deploy/native/uninstall.sh" "$PKG/deploy/docker/setup.sh" "$PKG/deploy/docker/get.sh" "$PKG/deploy/native/get-native.sh" "$PKG/deploy/docker/docker-entrypoint.sh"
 for s in "$PKG"/scripts/*.sh; do chmod 0755 "$s" 2>/dev/null || true; done
 # 清理不应入包的临时文件
 find "$PKG" \( -name '*.log' -o -name '.tmp*' -o -name '.env' -o -name '.env.bak*' \) -type f -delete

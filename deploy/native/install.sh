@@ -3,7 +3,7 @@
 #
 # 两种用法（等价，第二条是远程在线一键）：
 #   1) 在解压后的发布包根目录：sudo bash install.sh
-#   2) 在线：curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
+#   2) 在线：curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash
 #
 # 面向全新 Linux VPS（Ubuntu 24.04 / Debian 12，x86_64），不用 Docker：
 #   1) 预检系统、资源与端口
@@ -16,7 +16,7 @@
 #   8) 自检并输出访问地址、后台地址、管理员账号与初始密码
 #
 # 退出码：0 成功；1 预检/安装/应用未就绪；2 站点 HTTP 已可用但证书或 HTTPS 验证失败（HTTP 仍可访问）。
-# 幂等：重复执行保留已有 /opt/pagella/{config,usr,var} 数据与管理员账号，只更新程序与 Nginx/证书配置。
+# 幂等：重复执行保留已有 /opt/pagella/{config,resources,var} 数据与管理员账号，只更新程序与 Nginx/证书配置。
 
 set -euo pipefail
 
@@ -24,7 +24,7 @@ VERSION="0.9.6"
 PREFIX="/opt/pagella"
 DATA_DIR="${PREFIX}/var"
 CONF_DIR="${PREFIX}/config"
-USR_DIR="${PREFIX}/usr"
+USR_DIR="${PREFIX}/resources"
 CONFIG_PATH="${CONF_DIR}/config.toml"
 BIN="${PREFIX}/bin/pagella"
 UNIT_PATH="/etc/systemd/system/pagella.service"
@@ -58,7 +58,7 @@ Pagella ${VERSION} 裸机一键安装脚本（不使用 Docker）
 
 用法：
   sudo bash install.sh [选项]
-  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash
 
 不带选项运行：脚本会在终端逐项询问站点域名、证书邮箱、站点名称、管理员用户名与密码、时区
 （直接回车取默认值），然后自动安装 Nginx/Certbot、安装程序到 /opt/pagella、申请证书并启用 HTTPS。
@@ -238,7 +238,7 @@ case "${OS_ID}:${OS_VER}" in
         ;;
 esac
 
-for need_file in bin/pagella deploy/nginx-native.conf.tmpl deploy/nginx-native-https.conf.tmpl; do
+for need_file in bin/pagella deploy/nginx/nginx-native.conf.tmpl deploy/nginx/nginx-native-https.conf.tmpl; do
     if [ ! -f "${SRC_DIR}/${need_file}" ]; then
         err "缺少 ${SRC_DIR}/${need_file}，请在解压后的发布包根目录执行本脚本"
         exit 1
@@ -463,13 +463,13 @@ install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR" \
     "$DATA_DIR/static" "$DATA_DIR/acme"
 
 install -m 0755 "${SRC_DIR}/bin/pagella" "$BIN"
-if [ -f "${SRC_DIR}/etc/config.example.toml" ]; then
-    install -m 0640 -o "$SERVICE_USER" -g "$SERVICE_USER" "${SRC_DIR}/etc/config.example.toml" \
+if [ -f "${SRC_DIR}/deploy/native/config.example.toml" ]; then
+    install -m 0640 -o "$SERVICE_USER" -g "$SERVICE_USER" "${SRC_DIR}/deploy/native/config.example.toml" \
         "${CONF_DIR}/config.example.toml"
 fi
-if [ -f "${SRC_DIR}/etc/pagella.service" ]; then
+if [ -f "${SRC_DIR}/deploy/native/pagella.service" ]; then
     install -d -m 0755 /etc/systemd/system
-    install -m 0644 "${SRC_DIR}/etc/pagella.service" "$UNIT_PATH"
+    install -m 0644 "${SRC_DIR}/deploy/native/pagella.service" "$UNIT_PATH"
 fi
 if [ -f "${SRC_DIR}/uninstall.sh" ]; then
     install -m 0755 "${SRC_DIR}/uninstall.sh" "${PREFIX}/bin/uninstall.sh"
@@ -545,8 +545,8 @@ if [ -e /etc/nginx/sites-enabled/default ] || [ -L /etc/nginx/sites-enabled/defa
     log "已停用 Nginx 默认站点 /etc/nginx/sites-enabled/default"
 fi
 
-HTTP_TMPL="${SRC_DIR}/deploy/nginx-native.conf.tmpl"
-HTTPS_TMPL="${SRC_DIR}/deploy/nginx-native-https.conf.tmpl"
+HTTP_TMPL="${SRC_DIR}/deploy/nginx/nginx-native.conf.tmpl"
+HTTPS_TMPL="${SRC_DIR}/deploy/nginx/nginx-native-https.conf.tmpl"
 render_conf "$HTTP_TMPL" "$NGINX_CONF"
 if ! nginx -t >/dev/null 2>"${TMPDIR:-/tmp}/pagella-nginx-t.log"; then
     err "Nginx 配置校验失败："

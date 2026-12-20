@@ -125,7 +125,7 @@ fi
 (cd dist && sha256sum -c SHA256SUMS 2>/dev/null | grep "pagella-$NEW-linux-x86_64.tar.xz" || true)
 tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz" >/dev/null && echo "  tar.xz 完整性通过"
 grep -q "bin/pagella" <(tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz") && echo "  包内含 bin/pagella"
-grep -q "etc/config.example.toml" <(tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz") && echo "  包内含示例配置"
+grep -q "deploy/native/config.example.toml" <(tar -tJf "dist/pagella-$NEW-linux-x86_64.tar.xz") && echo "  包内含示例配置"
 echo "  包校验和："
 grep "pagella-$NEW-linux-x86_64.tar" dist/SHA256SUMS || true
 

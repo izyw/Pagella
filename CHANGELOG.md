@@ -2,6 +2,15 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.10] - 2026-12-20
+
+**目录结构调整（无数据库迁移：schema 仍为 9；运行目录 `usr/` 改名 `resources/`，仓库布局重组）**
+
+- **运行目录**：安装根的 `usr/` 改名为 `resources/`，内部分层不变（`resources/themes/` 全部主题母文件夹、`resources/plugins/` 全部插件母文件夹，默认主题仍在 `resources/themes/default/`）。旧版 `usr/` 在首次启动时自动搬入 `resources/`（同名保留新版），空旧目录自动删除；数据库中主题 slug `default` 不变。Docker 数据卷同步改名 `pagella_resources`（旧卷数据可用容器 `cp -a` 一次性拷贝，详见 `UPGRADE.md`）。
+- **仓库/发布包布局**：根目录只留文档与清单（`README.md`、`CHANGELOG.md`、`UPGRADE.md`、`LICENSE`、`Cargo.toml`/`Cargo.lock`、`Dockerfile`、`docker-compose.yml`）；部署脚本收口到 `deploy/docker/`（Docker 一键安装、镜像说明、入口脚本）、`deploy/native/`（裸机 install/uninstall/get-native、示例配置、systemd 单元）、`deploy/nginx/`（全部 Nginx 模板与示例）；源码根 `usr/` 拆为顶层 `themes/`（默认主题）与 `plugins/`（内置插件清单），编译时一起嵌进二进制，发布包内同步保留 `themes/`、`plugins/` 与源码对照。一键命令同步更新：`deploy/docker/get.sh`、`deploy/native/get-native.sh`。
+- **风险处置**：二进制内嵌改为双根收集（`themes/`、`plugins/` 分别加前缀），生成清单仍按 `themes/...`、`plugins/...` 释放；`pack.sh` 两套打包清单（源码包与二进制包）同步更新并实测解包冒烟；Docker 构建上下文新增 `.dockerignore` 只收源码；旧 0.7.3 数据目录与 0.9.x `usr/` 两条老路径都保留自动搬家；写死路径的脚本（打包、发布、E2E、一键安装）全部同步并逐一语法检查。
+- **测试**：`cargo test --locked --workspace` 全过（含主题/插件释放与保留用户修改的回归路径）；发布包构建冒烟通过（目录结构、校验和、Nginx 模板路径齐备）。
+
 ## [0.9.9] - 2026-12-20
 
 **WebAuthn / 通行密钥登录（YubiKey、Windows Hello、手机通行密钥；数据库迁移 schema 8 → 9，新增独立依赖 webauthn-rs 0.6.3）**

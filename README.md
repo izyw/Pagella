@@ -2,13 +2,13 @@
 
 Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写文章、发文章，别人打开就是一个完整的博客站点。
 
-所有东西都在一个安装目录 `/opt/pagella` 里：`bin/pagella` 是程序本体（一个 Rust 写的文件，前台、后台、命令行都在里面，默认主题、后台资源和内置插件也一并嵌在二进制里，首次启动释放到 `usr/`）；`var/blog.db` 是 SQLite 数据库（文章、评论、用户、选项）；`var/` 里还放静态页、媒体和备份；`usr/` 里是主题与插件（内置版和用户上传的都在同一处）；`config/config.toml` 是配置。主题和插件都能自己写。用 Docker 部署时只有一个镜像 `izyw/pagella`：里面同时带着博客程序和 Nginx 反代（HTTPS、Brotli 压缩、静态页直出），一条命令就能起完整站点。
+所有东西都在一个安装目录 `/opt/pagella` 里：`bin/pagella` 是程序本体（一个 Rust 写的文件，前台、后台、命令行都在里面，默认主题、后台资源和内置插件也一并嵌在二进制里，首次启动释放到 `resources/`）；`var/blog.db` 是 SQLite 数据库（文章、评论、用户、选项）；`var/` 里还放静态页、媒体和备份；`resources/` 里是主题与插件（内置版和用户上传的都在同一处）；`config/config.toml` 是配置。主题和插件都能自己写。用 Docker 部署时只有一个镜像 `izyw/pagella`：里面同时带着博客程序和 Nginx 反代（HTTPS、Brotli 压缩、静态页直出），一条命令就能起完整站点。
 
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.9.9`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一；另有 `latest` 指向同版） |
-| 版本 | `0.9.9`（数据库 schema 9 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.9.10`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一；另有 `latest` 指向同版） |
+| 版本 | `0.9.10`（数据库 schema 9 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -41,8 +41,8 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 
 | 方式 | 需要 Docker？ | 一条命令入口 | 适合谁 |
 | --- | --- | --- | --- |
-| 方式一：裸机一键安装 | 不需要 | `deploy/get-native.sh` | 全新 VPS、新手首选：脚本自动装 Nginx/Certbot、申请证书、启用 443 |
-| 方式二：Docker 一键安装 | 脚本会自动装 | `deploy/get.sh` | 想跑在 Docker 里：一个镜像内含应用 + Nginx |
+| 方式一：裸机一键安装 | 不需要 | `deploy/native/get-native.sh` | 全新 VPS、新手首选：脚本自动装 Nginx/Certbot、申请证书、启用 443 |
+| 方式二：Docker 一键安装 | 脚本会自动装 | `deploy/docker/get.sh` | 想跑在 Docker 里：一个镜像内含应用 + Nginx |
 | 方式三：已有 Docker 手动运行 | 需要已有 Docker | `docker run` / `docker compose` | 已经装好 Docker，想直接拉官方镜像 |
 
 **方式一：裸机一键安装（不使用 Docker，推荐新手）**
@@ -50,7 +50,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 在全新 VPS 的终端里执行一条命令，接下来脚本会一项一项地问你（直接回车取默认值）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash
 ```
 
 脚本依次完成：查最新 Release → 下载发布包（优先体积更小的 `.tar.xz`，本机没有 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 询问站点域名、ACME 证书邮箱、站点名、管理员用户名与密码、时区 → 安装系统组件（Nginx、Certbot、cron）→ 创建 `pagella` 用户、把程序安装到 `/opt/pagella`、初始化配置/数据库/管理员 → 启动 systemd 服务 `pagella`（只监听 `127.0.0.1:8787`）→ 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf` 并先以 HTTP 80 验证 → 用 certbot webroot 自动申请 Let's Encrypt 证书 → 切到 443 HTTPS（80 自动跳转 443）→ 配置每日备份、证书自动续期、ufw（已激活时）与内核网络调优 → 自检并打印访问地址、后台地址、管理员账号与初始密码。全程不需要 Docker，也不需要手工装 Nginx 或改配置。
@@ -70,19 +70,19 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native
 想直接给域名为 `blog.example.com` 的服务器装好（自动生成 24 位密码并打印一次），可以：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
 ```
 
 环境变量写在 `sudo` 后面：`PAGELLA_VERSION` 指定版本；`PAGELLA_DRY_RUN=1` 只下载、校验、解压并打印，不真正安装。退出码：`0` 成功；`1` 预检/安装/应用未就绪；`2` 站点 HTTP 已可用但证书或 HTTPS 验证失败（这时 `http://域名/` 仍可访问，确认 DNS 与 80 端口后重跑即可，数据不会丢）。重复执行是幂等的：保留已有 `/opt/pagella/{config,usr,var}` 数据与管理员账号。
 
-也可以把发布包下载解压后，在包根目录执行 `sudo bash install.sh`，效果完全一样。发布页同时提供 `pagella-<版本>-linux-x86_64.tar.xz`（约 5.3MB，推荐）与 `.tar.gz`（约 7.3MB，给没有 `xz` 的极老系统），解压命令分别是 `tar xJf` 与 `tar xzf`。
+也可以把发布包下载解压后，在包根目录执行 `sudo bash deploy/native/install.sh`，效果完全一样。发布页同时提供 `pagella-<版本>-linux-x86_64.tar.xz`（约 5.3MB，推荐）与 `.tar.gz`（约 7.3MB，给没有 `xz` 的极老系统），解压命令分别是 `tar xJf` 与 `tar xzf`。
 
 **方式二：Docker 一键安装（脚本会自动装 Docker）**
 
 同样是一条命令，终端逐项询问站点域名、是否申请证书、HTTP/HTTPS 端口、ACME 证书邮箱、站点名、管理员账号密码、时区（每项都有方括号默认值，直接回车即可）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/docker/get.sh | sudo bash
 ```
 
 脚本会依次：查最新的 Release → 下载发布包（优先 `.tar.xz`，无 `xz` 时自动改用 `.tar.gz`）并校验 SHA256 → 解压到 `/opt/pagella-docker` → 装 Docker（已经有了就跳过）→ 询问站点域名、是否申请证书、端口、邮箱、站点名、管理员账号密码、时区 → 生成 `.env` → 拉取镜像 `izyw/pagella`（应用与 Nginx 在同一个镜像里）→ 启动容器并等健康检查通过 → 申请 Let's Encrypt 证书并切到 HTTPS（选 `n` 不申请证书则只起 HTTP）→ 加上每日备份和证书续期的定时任务 → 打印访问地址和初始密码。
@@ -92,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 **80/443 已被占用（例如机器上已有 1Panel 的 OpenResty）**：交互询问端口时直接填空闲端口，或在命令行指定：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | sudo bash -s -- --http-port 8080 --https-port 8443 --no-cert
+curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/docker/get.sh | sudo bash -s -- --http-port 8080 --https-port 8443 --no-cert
 ```
 
 之后由你自己的外部反代转发到 `127.0.0.1:8080`。若要申请 Let's Encrypt 证书，HTTP-01 验证仍要求公网 80 能访问 `/.well-known/acme-challenge/`，即外部反代需把域名 80 的 ACME 路径转到 `HTTP_PORT`，并在申请成功时把 HTTPS 转发到 `HTTPS_PORT`；做外部反代时可用 `--public-url https://你的域名` 覆盖站点对外地址。
@@ -124,11 +124,11 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get.sh | s
 ```bash
 docker run -d --name pagella --restart unless-stopped \
   -p 8080:80 \
-  -v pagella_config:/opt/pagella/config -v pagella_usr:/opt/pagella/usr -v pagella_data:/opt/pagella/var \
+  -v pagella_config:/opt/pagella/config -v pagella_resources:/opt/pagella/resources -v pagella_data:/opt/pagella/var \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.9.9
+  izyw/pagella:0.9.10
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -136,8 +136,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.9/pagella-0.9.9-linux-x86_64.tar.xz
-tar xJf pagella-0.9.9-linux-x86_64.tar.xz && cd pagella-0.9.9-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.10/pagella-0.9.10-linux-x86_64.tar.xz
+tar xJf pagella-0.9.10-linux-x86_64.tar.xz && cd pagella-0.9.10-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -150,7 +150,7 @@ docker compose up -d app
 
 `.env` 里还能填这些：`PAGELLA_INIT_SITE_NAME`、`PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL`、`PAGELLA_INIT_TIMEZONE`。初始化只做一次：第一次启动、而且 `/opt/pagella/config/config.toml` 还不存在的时候。
 
-**卸载**：裸机安装执行 `sudo /opt/pagella/bin/uninstall.sh`（默认只删程序 `/opt/pagella/bin`，保留 `/opt/pagella` 下的 `config/`、`usr/`、`var/`；加 `--purge` 连同整个安装根一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
+**卸载**：裸机安装执行 `sudo /opt/pagella/bin/uninstall.sh`（默认只删程序 `/opt/pagella/bin`，保留 `/opt/pagella` 下的 `config/`、`resources/`、`var/`；加 `--purge` 连同整个安装根一起删）；Docker 部署就在安装目录执行 `docker compose down`（加 `-v` 连数据卷一起删）。
 
 ### 配置与路径
 
@@ -158,7 +158,7 @@ docker compose up -d app
 | --- | --- |
 | `/opt/pagella/bin/pagella` | 程序本体（内置主题/插件/后台资源已嵌入） |
 | `/opt/pagella/config/config.toml` | 主配置（`--config` 或 `PAGELLA_CONFIG` 可以改路径） |
-| `/opt/pagella/usr/themes/`、`/opt/pagella/usr/plugins/` | 主题与插件：内置版首次启动释放到这里，用户上传与修改也在同一目录（升级保留改过的文件） |
+| `/opt/pagella/resources/themes/`、`/opt/pagella/resources/plugins/` | 主题与插件：内置版首次启动释放到这里，用户上传与修改也在同一目录（升级保留改过的文件） |
 | `/opt/pagella/var/blog.db` | SQLite：正文、评论、用户、选项、全文索引 |
 | `/opt/pagella/var/static/` | 静态页：目录式是 `<路径>/index.html`，文件式是 `<路径>/<名称>.html`，各带一份 `.br` |
 | `/opt/pagella/var/media/` | 上传的图片和缩略图 |
@@ -196,15 +196,15 @@ docker compose up -d app
 
 ### 备份、重建与升级
 
-`pagella backup` 用 `VACUUM INTO` 给 `blog.db` 做一份一致的副本，写到 `/opt/pagella/var/backups/`（一键脚本已经把它加进每日定时任务）。`pagella cache rebuild` 会清空进程内缓存，再把所有静态页重新生成一遍；`cache flush` 只清缓存。改了 `usr/` 里的模板或静态资源，执行一次 rebuild 就生效。
+`pagella backup` 用 `VACUUM INTO` 给 `blog.db` 做一份一致的副本，写到 `/opt/pagella/var/backups/`（一键脚本已经把它加进每日定时任务）。`pagella cache rebuild` 会清空进程内缓存，再把所有静态页重新生成一遍；`cache flush` 只清缓存。改了 `resources/` 里的模板或静态资源，执行一次 rebuild 就生效。
 
 升级：Docker 部署把镜像标签换成新版本，再执行 `docker compose pull app && docker compose up -d app`；裸机部署替换二进制后执行 `pagella migrate`（可以重复跑，迁移前会自动备份成 `blog.db.bak`）。回滚步骤和旧卷名的迁移方法见 [UPGRADE.md](UPGRADE.md)，每个版本改了什么见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 主题与插件
 
-主题就是 `usr/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
+主题就是 `resources/themes/<名称>/` 这个文件夹：一个 `theme.toml`，加上一些 MiniJinja 模板和静态资源，打成 zip 也能直接在后台上传。`theme.toml` 里定义的 settings 会自动变成后台的设置项，主题之间也能继承（子主题）。
 
-插件放在 `usr/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
+插件放在 `resources/plugins/<id>/`，靠 `plugin.toml` 声明要挂哪些钩子。内置的 `read-count`、`comment-notify`、`code-copy`、`comment-guard` 跟 Pagella 在同一个进程里跑，默认都不启用，在后台插件页（或 `pagella plugin enable <id>`）启用即可，不可删除。第三方插件是外部进程，用 Python、Node.js、PHP、Shell 或任意可执行文件都能写：清单里写 `stream = true` 就启用常驻工作进程并复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），不再每次调用都起进程，还能在处理请求时回调宿主的 KV / HTTP / 邮件接口；不写 `stream` 则保持旧行为——钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000ms，连续失败会熔断（连续失败就先停掉，不再往下调）。要注意进程插件没有沙箱，跑起来和普通程序权限一样，只装信得过的插件。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好了，但执行引擎还没接上。
 
 0.8.1 把主题和插件扩展能力补齐了一块（仍然是单二进制、无 PHP，模板与插件只能通过受控接口访问数据）：
 

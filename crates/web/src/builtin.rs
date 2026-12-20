@@ -1,8 +1,8 @@
-//! 内嵌资源：后台内置皮肤与脚本（admin.css/admin.js，独立于前台主题系统，不经 `usr/themes/` 分发，
-//! 也不读取前台主题资源）与随程序发布的默认主题/内置插件（`usr/`）。
+//! 内嵌资源：后台内置皮肤与脚本（admin.css/admin.js，独立于前台主题系统，不经 `resources/themes/` 分发，
+//! 也不读取前台主题资源）与随程序发布的默认主题/内置插件（仓库根 `themes/`、`plugins/`）。
 //!
-//! 安装根只有一个 `usr/`（默认主题与用户主题、内置插件与用户插件同处其中）；
-//! 内置文件在启动时释放到 `<安装根>/usr/`，并按 `.builtin.sha256` 判断是否被用户改过：
+//! 安装根只有一个 `resources/`（默认主题与用户主题、内置插件与用户插件同处其中；旧名 `usr/` 由 lib.rs 自动迁移）；
+//! 内置文件在启动时释放到 `<安装根>/resources/`，并按 `.builtin.sha256` 判断是否被用户改过：
 //! - 用户没改过 → 用当前版本覆盖（程序升级时默认主题/内置插件跟着更新）
 //! - 用户改过 → 保留用户版本
 
@@ -26,7 +26,7 @@ pub fn admin_asset(name: &str) -> Option<&'static [u8]> {
     }
 }
 
-/// 释放内嵌的默认主题与内置插件到 `usr_dir`（幂等）。
+/// 释放内嵌的默认主题与内置插件到 `resources_dir`（幂等）。
 pub fn ensure_builtin_usr(usr_dir: &Path) -> Result<()> {
     let state_path = usr_dir.join(".builtin.sha256");
     let mut prev: HashMap<String, String> = HashMap::new();

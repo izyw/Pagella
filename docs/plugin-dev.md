@@ -6,7 +6,7 @@
 
 | 后端 | 适用对象 | 入口 | 单次超时 |
 | --- | --- | --- | --- |
-| 原生内置 `native` | `usr/plugins/` 下的内置插件（read-count / comment-notify / code-copy / comment-guard） | Rust 代码，`entry = ""` | 50ms |
+| 原生内置 `native` | `resources/plugins/` 下的内置插件（read-count / comment-notify / code-copy / comment-guard） | Rust 代码，`entry = ""` | 50ms |
 | 外部进程 `process`（单次） | 第三方上传的插件，任意语言；清单不写 `stream` 或 `stream = false` | `entry` 指向 `.py` / `.js` / `.php` / `.sh` / 可执行文件 | 默认 2000ms，清单 `timeout_ms` 可在 100–5000 之间调整 |
 | 外部进程 `process`（常驻） | 同上，清单写 `stream = true` | 同上 | 同上 |
 | WASM 组件 `wasm` | 预留（当前版本未接入 wasmtime） | `runtime = "wasm"` 或 `entry = "*.wasm"` | 插件会被列出但 `runnable = false`，原因写明「WASM」 |
@@ -225,7 +225,7 @@ description = "演示 settings 如何传给插件"
 
 - `kv`：KV 读写。单次模式用响应里的 `kv_set` / `kv_incr` / `kv_delete`；常驻模式另可回调 `kv_get` / `kv_set` / `kv_incr` / `kv_delete` / `kv_list`，以及 `entity_meta_*`（术语 / 用户 / 评论扩展键值）。
 - `http`：HTTP(S) 客户端（常驻模式回调 `http_get` / `http_post`，以及通用的 `http_request`）。0.8.1 起同时支持 `http://` 与 `https://`：单次请求超时 5 秒（`http_request` 可指定 1–30 秒）、响应体上限 1MB、不跟随重定向（3xx 按错误返回并提示 `Location`），由宿主调用系统 `curl` 完成（服务器需安装 `curl`；Docker 镜像已内置）。
-- `assets`：静态资源。内置与用户插件同在 `usr/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
+- `assets`：静态资源。内置与用户插件同在 `resources/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
 - `admin_page`：`admin.page` 钩子、`/admin/ext/<id>/…` 扩展页，以及后台界面钩子 `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form` / `filter.admin_post_save`；未声明则不触发。
 - `cron`：`action.cron.daily`（每日）、`action.cron.hourly`（每小时）、`action.cron.task`（插件计划任务），以及回调 `task_schedule` / `task_cancel`；未声明则不触发 / 拒绝（与 `admin_page` 同一规则）。
 - `mail`：常驻模式回调 `mail_send`。0.8.1 起宿主内置 SMTP 发信（基于系统 `curl`，SMTPS / STARTTLS）：`config.toml` 的 `[mail] smtp_host` 非空且 `from` 合法时真实投递，发送失败回退写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志；未配置 SMTP 时只写 `outbox`。
@@ -288,7 +288,7 @@ description = "演示 settings 如何传给插件"
 
 - 启用（后台或命令行）：先写启用标记并重载插件，再触发 `lifecycle.activate`；若 `options` 中还没有 `plugin.<id>.installed`，随后触发 `lifecycle.install`（入参 `{"plugin_id": "…"}`），并记录 `plugin.<id>.installed`（时间戳）与 `plugin.<id>.version`（清单 `version`）。
 - 已启用插件重载 / 重新安装且清单 `version` 变化：触发 `lifecycle.upgrade`（入参 `{"plugin_id": "…", "from": "旧版本", "to": "新版本"}`），然后更新记录。
-- 后台删除插件：先触发 `lifecycle.uninstall`（此刻插件仍启用，便于清理自己的数据），再删除 `usr/plugins/<id>/` 目录、清理 `plugin_tasks` 与 `plugin.<id>.*` 选项并重载。
+- 后台删除插件：先触发 `lifecycle.uninstall`（此刻插件仍启用，便于清理自己的数据），再删除 `resources/plugins/<id>/` 目录、清理 `plugin_tasks` 与 `plugin.<id>.*` 选项并重载。
 - 扩展页（`admin.page`）处理表单后，输出对象可带 `"redirect": "/admin/…"`（必须以 `/admin/` 开头且不含连续斜杠），宿主 303 跳转到该地址；否则按原有规则渲染 `body`。
 
 **宿主回调（常驻模式 `stream = true`，`{"call": {"id": 1, "op": "…", ...}}`）**：除既有 `kv_*` / `http_get` / `http_post` / `mail_send` 外，0.8.1 新增统一经宿主扩展接口执行的操作（逐项按能力校验；响应为 `{"call_result": {"id": 1, "ok": true, "value": …}}` 或 `ok: false, error`）：
@@ -311,7 +311,7 @@ description = "演示 settings 如何传给插件"
 
 ## 5. 内置插件
 
-内置插件位于 `usr/plugins/<id>/plugin.toml`（随二进制分发，首次启动释放到安装根 `usr/plugins/`）；在后台「插件」页与用户插件同列展示（标「内置」「原生内置」），默认均不启用，可启用/停用/改设置，不可删除，CLI 与后台均拒绝重复安装同 id。
+内置插件位于 `resources/plugins/<id>/plugin.toml`（随二进制分发，首次启动释放到安装根 `resources/plugins/`）；在后台「插件」页与用户插件同列展示（标「内置」「原生内置」），默认均不启用，可启用/停用/改设置，不可删除，CLI 与后台均拒绝重复安装同 id。
 
 | id | 钩子 | 权限 | 作用 |
 | --- | --- | --- | --- |

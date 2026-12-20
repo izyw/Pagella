@@ -2,16 +2,16 @@
 # Pagella 裸机在线一键安装脚本（版本 0.9.6；不使用 Docker）
 #
 # 用法（一条命令，运行后在终端逐项询问域名、邮箱、管理员账号密码等）：
-#   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
+#   curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash
 #
 # 说明：
 #   - 自动完成：查询最新 Release → 下载 Linux x86_64 发布包（优先体积更小的 .tar.xz，本机没有 xz 或
-#     旧版本只有 .tar.gz 时自动回退）→ 校验 SHA256 → 解压到临时目录 → 执行包内的 install.sh，
+#     旧版本只有 .tar.gz 时自动回退）→ 校验 SHA256 → 解压到临时目录 → 执行包内的 deploy/native/install.sh，
 #     在裸机（systemd + 系统 Nginx + Certbot）上完成安装：
 #     装 Nginx/Certbot、安装程序到 /opt/pagella、初始化配置与管理员、申请 Let's Encrypt 证书、
 #     启用 443 HTTPS、配置每日备份与证书续期、输出访问地址与管理员初始密码。
 #   - 无需 Docker；不需要手动下载、解压或上传任何文件。
-#   - 想跳过交互预填？在 -- 后追加 install.sh 选项（--domain / --email / --yes / --site-name /
+#   - 想跳过交互预填？在 -- 后追加 deploy/native/install.sh 选项（--domain / --email / --yes / --site-name /
 #     --admin-user / --admin-pass / --timezone / --http-only / --acme-staging / --reconfigure，见 -h）。
 #
 # 环境变量（可选）：
@@ -20,7 +20,7 @@
 #   PAGELLA_BASE_URL=...           覆盖下载基地址（默认 https://github.com/izyw/pagella/releases/download/v<ver>）
 #   PAGELLA_SHA256=<hex>           直接指定发布包的 SHA256（优先于 SHA256SUMS，测试用）
 #   PAGELLA_ALLOW_UNVERIFIED=1     找不到校验文件时允许跳过校验（不推荐）
-#   PAGELLA_TEST=1                 冒烟测试模式（透传给 install.sh，允许 localhost、放宽检查）
+#   PAGELLA_TEST=1                 冒烟测试模式（透传给 deploy/native/install.sh，允许 localhost、放宽检查）
 
 set -euo pipefail
 
@@ -38,16 +38,16 @@ usage() {
 Pagella 裸机在线一键安装脚本（不使用 Docker）
 
 用法：
-  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash
 
 不带参数运行即可：下载并校验发布包后，脚本会在终端逐项询问站点域名、ACME 证书邮箱、站点名称、
 管理员用户名与密码、时区（直接回车取默认值），随后自动安装 Nginx/Certbot、安装 Pagella、
 申请证书并启用 HTTPS 443、配置备份与续期任务，最后打印访问地址与管理员初始密码。
 
 需要预填或无人值守时，在命令末尾加「--」后跟选项：
-  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash -s -- --domain blog.example.com --email you@example.com --yes
 
-常用 install.sh 选项：
+常用 deploy/native/install.sh 选项：
   --domain <fqdn>        站点域名（已解析到本机；仅 HTTP 时也可填服务器 IP）
   --email <mail>         ACME 证书邮箱（同时作为管理员邮箱）
   --yes                  非交互，未指定项取默认值
@@ -137,7 +137,7 @@ if [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
 fi
 if [ "$#" -eq 0 ] && [ "$INTERACTIVE" = "0" ]; then
     die "当前没有可交互终端，无法询问站点域名与邮箱；请改用非交互方式：
-  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/get-native.sh | sudo bash -s -- --yes --domain blog.example.com --email you@example.com"
+  curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash -s -- --yes --domain blog.example.com --email you@example.com"
 fi
 
 BASE_URL="${PAGELLA_BASE_URL:-https://github.com/${REPO}/releases/download/v${VERSION}}"
@@ -207,9 +207,9 @@ log "解压发布包（$TARBALL）"
 tar "$TAR_EXTRACT" "$TMP/$TARBALL" -C "$TMP" || die "解压失败：$TARBALL（.tar.xz 需要 xz 命令 / xz-utils）"
 PKG_DIR="$TMP/pagella-${VERSION}-linux-${ARCH}"
 [ -d "$PKG_DIR" ] || die "发布包目录不符：期望 pagella-${VERSION}-linux-${ARCH}/"
-[ -f "$PKG_DIR/install.sh" ] || die "发布包内缺少 install.sh"
+[ -f "$PKG_DIR/deploy/native/install.sh" ] || die "发布包内缺少 deploy/native/install.sh"
 [ -f "$PKG_DIR/bin/pagella" ] || die "发布包内缺少 bin/pagella"
-[ -f "$PKG_DIR/deploy/nginx-native.conf.tmpl" ] || die "发布包内缺少 deploy/nginx-native.conf.tmpl（版本低于 0.7.5？）"
+[ -f "$PKG_DIR/deploy/nginx/nginx-native.conf.tmpl" ] || die "发布包内缺少 deploy/nginx/nginx-native.conf.tmpl（版本低于 0.7.5？）"
 
 if [ -f "$PKG_DIR/SHA256SUMS" ]; then
     log "校验包内文件（$(grep -c . "$PKG_DIR/SHA256SUMS" || true) 项）"
@@ -218,7 +218,7 @@ fi
 
 if [ "${PAGELLA_DRY_RUN:-0}" = "1" ]; then
     log "DRY-RUN：下载、校验、解压均通过（版本 $VERSION，包目录 $PKG_DIR）"
-    log "DRY-RUN：实际安装会执行 bash install.sh $*"
+    log "DRY-RUN：实际安装会执行 bash deploy/native/install.sh $*"
     exit 0
 fi
 
@@ -227,13 +227,13 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 4) 交给包内 install.sh 完成裸机安装（交互输入从终端读取，避免管道 stdin 已 EOF）
+# 4) 交给包内 deploy/native/install.sh 完成裸机安装（交互输入从终端读取，避免管道 stdin 已 EOF）
 # ---------------------------------------------------------------------------
-log "开始执行 install.sh（未通过参数提供的项将在终端询问）"
+log "开始执行 deploy/native/install.sh（未通过参数提供的项将在终端询问）"
 if [ -r /dev/tty ] && [ -t 0 ] 2>/dev/null; then
-    bash "$PKG_DIR/install.sh" "$@"
+    bash "$PKG_DIR/deploy/native/install.sh" "$@"
 elif [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
-    bash "$PKG_DIR/install.sh" "$@" < /dev/tty
+    bash "$PKG_DIR/deploy/native/install.sh" "$@" < /dev/tty
 else
-    bash "$PKG_DIR/install.sh" "$@"
+    bash "$PKG_DIR/deploy/native/install.sh" "$@"
 fi

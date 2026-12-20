@@ -2,14 +2,14 @@
 # Pagella 裸机卸载脚本（版本 0.9.6）
 #
 # 用法：sudo bash uninstall.sh [--purge] [--yes]
-#   --purge  同时删除整个安装根 /opt/pagella（含 config、usr、var 里的数据库/媒体/备份与 usr 里的主题插件，不可恢复！默认保留）
+#   --purge  同时删除整个安装根 /opt/pagella（含 config、resources、var 里的数据库/媒体/备份与 resources 里的主题插件，不可恢复！默认保留）
 #   --yes    非交互模式（不询问确认；--purge 时请务必确认已自行备份）
 #
 # 默认行为（安全）：
 #   - 停止并禁用 systemd 服务、删除 unit 文件并 daemon-reload
 #   - 删除 /opt/pagella/bin（程序本体）
 #   - 删除 /etc/nginx/conf.d/pagella.conf（若存在）
-#   - **保留** /opt/pagella/var（数据库、媒体、静态页、缓存、备份）、/opt/pagella/usr（主题与插件）
+#   - **保留** /opt/pagella/var（数据库、媒体、静态页、缓存、备份）、/opt/pagella/resources（主题与插件）
 #     与 /opt/pagella/config（配置）
 #   - 不删除 pagella 系统用户（避免影响保留文件的属主）
 
@@ -17,7 +17,7 @@ set -euo pipefail
 
 PREFIX="/opt/pagella"
 DATA_DIR="${PREFIX}/var"
-USR_DIR="${PREFIX}/usr"
+USR_DIR="${PREFIX}/resources"
 CONF_DIR="${PREFIX}/config"
 UNIT_PATH="/etc/systemd/system/pagella.service"
 NGINX_CONF="/etc/nginx/conf.d/pagella.conf"

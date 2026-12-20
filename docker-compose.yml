@@ -1,4 +1,4 @@
-# Pagella Docker Compose（0.9.6）
+# Pagella Docker Compose（0.9.10，目录：deploy/docker/）
 #
 # 只允许两个服务：app（唯一常驻服务：Pagella 应用 + Nginx 反代合一，单镜像）与
 # certbot（独立 profile，仅 run 调用一次申请证书）。
@@ -38,7 +38,7 @@ services:
       PUBLIC_HTTPS_PORT: "${PUBLIC_HTTPS_PORT:-${HTTPS_PORT:-443}}"
     volumes:
       - pagella_config:/opt/pagella/config
-      - pagella_usr:/opt/pagella/usr
+      - pagella_resources:/opt/pagella/resources
       - pagella_data:/opt/pagella/var
       # 默认走 certbot 证书目录；前置反代已持有证书时可用 PAGELLA_CERTS_DIR 覆盖挂载源（目录须含 live/<域名>/fullchain.pem 与 privkey.pem）
       - ${PAGELLA_CERTS_DIR:-./certbot/conf}:/etc/letsencrypt:ro
@@ -82,5 +82,5 @@ services:
 
 volumes:
   pagella_config:
-  pagella_usr:
+  pagella_resources:
   pagella_data:

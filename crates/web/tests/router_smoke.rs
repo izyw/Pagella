@@ -731,11 +731,11 @@ async fn api_fields_revisions_restore_and_json_import_roundtrip() {
 async fn template_reads_post_fields() {
     use pagella_core::repo;
     let tmp = TempDir::new("fields-tpl");
-    // 先启动一次释放内嵌默认主题到 <root>/usr/themes/default，再改 post.html（视为用户修改），
+    // 先启动一次释放内嵌默认主题到 <root>/resources/themes/default，再改 post.html（视为用户修改），
     // 第二次启动应保留用户改过的文件并加载它；验证前台模板能读到 post.fields（含中文键、连字符键与顶层 fields）
     let cfg = test_config(&tmp.0);
     let _ = AppState::bootstrap(cfg.clone()).await.expect("bootstrap");
-    let post_tpl = tmp.0.join("usr").join("themes").join("default").join("post.html");
+    let post_tpl = tmp.0.join("resources").join("themes").join("default").join("post.html");
     let src = std::fs::read_to_string(&post_tpl).expect("读 post.html");
     let marker = "<p id=\"f-tpl\">{{ post.fields.subtitle }}|{{ post.fields[\"中文键\"] }}|{{ post.fields[\"x-y\"] }}|{{ fields.mood }}</p>\n{% endblock %}\n{% block scripts %}";
     let patched = src.replacen("{% endblock %}\n{% block scripts %}", marker, 1);

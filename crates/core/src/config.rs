@@ -372,10 +372,15 @@ impl Config {
         }
     }
 
-    /// 资源目录：`<安装根>/usr` —— 默认主题与用户主题同在 `usr/themes`，
-    /// 内置插件与用户插件同在 `usr/plugins`。
+    /// 资源目录：`<安装根>/resources` —— 默认主题与用户主题同在 `resources/themes`，
+    /// 内置插件与用户插件同在 `resources/plugins`（旧名 `usr/` 仅作兼容，见 lib.rs 迁移）。
+    pub fn resources_dir(&self) -> std::path::PathBuf {
+        self.root_dir().join("resources")
+    }
+
+    /// 兼容旧接口：等同 `resources_dir()`。
     pub fn usr_dir(&self) -> std::path::PathBuf {
-        self.root_dir().join("usr")
+        self.resources_dir()
     }
 
     pub fn to_toml(&self) -> Result<String> {
@@ -465,7 +470,7 @@ mod tests {
         assert_eq!(cfg.database.path, "/opt/pagella/var/blog.db");
         assert_eq!(cfg.data_dir(), Path::new("/opt/pagella/var"));
         assert_eq!(cfg.root_dir(), Path::new("/opt/pagella"));
-        assert_eq!(cfg.usr_dir(), Path::new("/opt/pagella/usr"));
+        assert_eq!(cfg.usr_dir(), Path::new("/opt/pagella/resources"));
     }
 
     #[test]
@@ -473,6 +478,6 @@ mod tests {
         let mut cfg = Config::default();
         cfg.database.path = "/srv/blog/var/blog.db".into();
         assert_eq!(cfg.root_dir(), Path::new("/srv/blog"));
-        assert_eq!(cfg.usr_dir(), Path::new("/srv/blog/usr"));
+        assert_eq!(cfg.usr_dir(), Path::new("/srv/blog/resources"));
     }
 }
