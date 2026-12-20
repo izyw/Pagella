@@ -584,7 +584,7 @@ impl PluginSet {
 }
 
 pub struct PluginEngine {
-    /// 安装根的 `usr/plugins`：内置原生插件与用户安装的进程插件同处一个目录。
+    /// 安装根的 `resources/plugins`：内置原生插件与用户安装的进程插件同处一个目录。
     plugins_dir: PathBuf,
     data_dir: PathBuf,
     state: RwLock<Arc<PluginSet>>,
@@ -741,7 +741,7 @@ impl PluginEngine {
                 if !seen.insert(manifest.id.clone()) {
                     continue;
                 }
-                // 内置插件按 id 判定（原生实现随二进制提供，清单由内嵌 usr 释放到 usr/plugins）
+                // 内置插件按 id 判定（原生实现随二进制提供，清单由内嵌资源释放到 resources/plugins）
                 let native = builtin_handler(&manifest.id);
                 let builtin = native.is_some();
                 let enabled = opts
@@ -909,7 +909,7 @@ impl PluginEngine {
             .collect()
     }
 
-    /// 已启用且可执行、并声明了 `assets` 权限的插件资源目录（`usr/plugins/<id>/assets`）。
+    /// 已启用且可执行、并声明了 `assets` 权限的插件资源目录（`resources/plugins/<id>/assets`）。
     /// 未启用或未声明 `assets` 返回 None。
     pub fn asset_dir(&self, id: &str) -> Option<PathBuf> {
         let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();

@@ -376,7 +376,7 @@ fn clear_theme_store() {
 }
 
 /// 主题引擎：管理发现、激活校验、在线编辑与运行时快照。
-/// `themes_dir` 即安装根的 `usr/themes`：默认主题 `default` 与用户上传的主题同处一个目录。
+/// `themes_dir` 即安装根的 `resources/themes`：默认主题 `default` 与用户上传的主题同处一个目录。
 pub struct ThemeEngine {
     themes_dir: PathBuf,
     backup_dir: PathBuf,
@@ -518,7 +518,7 @@ impl ThemeEngine {
         is_valid_slug(slug) && self.themes_dir.join(slug).join("theme.toml").is_file()
     }
 
-    /// 发现 `usr/themes` 下的全部主题（默认主题 + 用户主题）。
+    /// 发现 `resources/themes` 下的全部主题（默认主题 + 用户主题）。
     pub fn discover(&self, active_slug: &str) -> Vec<ThemeInfo> {
         let mut out: Vec<ThemeInfo> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1227,7 +1227,7 @@ impl ThemeEngine {
         Ok(())
     }
 
-    /// 导入主题 zip，返回 slug。成功后位于 `<安装根>/usr/themes/<slug>`。
+    /// 导入主题 zip，返回 slug。成功后位于 `<安装根>/resources/themes/<slug>`。
     pub fn import_zip(&self, bytes: &[u8]) -> Result<String> {
         fs::create_dir_all(&self.themes_dir)?;
         let staging = self.themes_dir.join(format!(".staging-{}", random_hex(6)));

@@ -235,7 +235,7 @@ const NAV: &[(&str, &str, &str, &str)] = &[
 ];
 
 /// 内置后台皮肤标识（默认皮肤「纸墨 v3 · 编务台」）：只作用于后台自有页面，与前台主题系统
-/// （`usr/themes/*`，用户可自定义）相互独立——后台不加载前台主题资源，前台也不加载本皮肤。
+/// （`resources/themes/*`，用户可自定义）相互独立——后台不加载前台主题资源，前台也不加载本皮肤。
 /// admin.css 的 token 与暗色覆盖都限定在 `:root[data-admin-skin="<此值>"]` 上。
 pub(crate) const ADMIN_SKIN_ID: &str = "zhimo";
 

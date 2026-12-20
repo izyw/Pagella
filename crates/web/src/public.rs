@@ -560,7 +560,7 @@ pub async fn maintain_share_cache() {
 }
 
 /// 活动主题提供的 Service Worker 脚本（`/sw.js`，作用域为站点根）。
-/// 读 `usr/themes/<活动主题>/sw.js`；主题不提供则 404（页面里的注册调用静默失败，不影响浏览）。
+/// 读 `resources/themes/<活动主题>/sw.js`；主题不提供则 404（页面里的注册调用静默失败，不影响浏览）。
 /// 用 `no-cache` + ETag：浏览器每次 SW 更新检查都向源站确认，拿到最新脚本或 304。
 async fn serve_theme_sw(st: &Arc<AppState>, headers: &HeaderMap) -> Response {
     let slug = st.themes.runtime().slug.clone();
@@ -601,9 +601,9 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap, qu
     let rel_raw = percent_decode(rel.trim_start_matches('/'));
     // URL → 位置映射：
     //   /assets/admin/x         → 内嵌后台静态资源（admin.css / admin.js）
-    //   /assets/plugins/<id>/x  → usr/plugins/<id>/assets/x
+    //   /assets/plugins/<id>/x  → resources/plugins/<id>/assets/x
     //                             （仅已启用且声明 assets 权限的插件可访问，否则 404）
-    //   /assets/themes/<slug>/x → usr/themes/<slug>/x（默认主题与用户主题同在此目录）
+    //   /assets/themes/<slug>/x → resources/themes/<slug>/x（默认主题与用户主题同在此目录）
     if let Some(name) = rel_raw.strip_prefix("admin/") {
         return serve_admin_asset(name, headers).await;
     }

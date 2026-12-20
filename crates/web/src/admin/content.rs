@@ -1783,12 +1783,12 @@ pub(super) async fn themes_page(a: &Actx) -> Response {
         ));
     }
     if items.is_empty() {
-        items.push_str("<div class=\"empty\"><p class=\"empty-title\">还没有安装任何主题</p><p class=\"empty-hint\">在下方上传主题 zip，或确认 usr/themes/ 目录存在。</p></div>");
+        items.push_str("<div class=\"empty\"><p class=\"empty-title\">还没有安装任何主题</p><p class=\"empty-hint\">在下方上传主题 zip，或确认 resources/themes/ 目录存在。</p></div>");
     }
     let body = format!(
         concat!(
             "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传主题（zip）</p>",
-            "<p class=\"d\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于 usr/themes/&lt;slug&gt;（安装根下），不会自动激活。</p></div>",
+            "<p class=\"d\">zip 需在根目录或唯一子目录内包含 theme.toml；独立主题需含全部必需模板，子主题在 theme.toml 写 parent = \"父主题 slug\" 可只放差异文件（父主题需已安装，只允许一层继承）；上限 20MB、2000 个文件；拒绝符号链接与路径穿越。上传后位于 resources/themes/&lt;slug&gt;（安装根下），不会自动激活。</p></div>",
             "<form method=\"post\" action=\"/admin/themes/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传主题</button></form></div>",
             "<div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>已安装主题</h2><p class=\"sec-desc\">左侧色条标记当前启用主题；点「编辑文件」可在线改模板与静态资源，点「主题设置」修改主题声明在 theme.toml 里的可配置项。</p></div></div>",
             "<div class=\"index-list\">{items}</div>",
@@ -1909,7 +1909,7 @@ pub(super) async fn theme_files_page(a: &Actx, slug: &str) -> Response {
     }
     let body = format!(
         concat!(
-            "<div class=\"toolbar\"><p class=\"sec-desc\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 var/backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题与用户主题同在 usr/themes/，升级时保留你改过的文件。</p></div>",
+            "<div class=\"toolbar\"><p class=\"sec-desc\">主题 <code>{slug}</code>：白名单后缀 .html/.j2/.css/.js/.json/.svg，单文件 ≤256KB；保存前自动备份到 var/backups/theme/&lt;slug&gt;/&lt;时间戳&gt;/；内置主题与用户主题同在 resources/themes/，升级时保留你改过的文件。</p></div>",
             "<div class=\"file-editor\"><aside class=\"file-list\"><div class=\"file-list-head\">可编辑文件 · {count}</div>{list}</aside>",
             "<div class=\"file-main\"><form method=\"post\" action=\"/admin/themes/{slug}/files/save\">{csrf}<input type=\"hidden\" name=\"path\" value=\"{cur}\">",
             "<div class=\"file-bar\"><b class=\"mono\">{cur}</b><button class=\"btn btn--primary btn--sm\" type=\"submit\">保存文件</button></div>",
@@ -2131,12 +2131,12 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
         ));
     }
     if items.is_empty() {
-        items.push_str("<div class=\"empty\"><p class=\"empty-title\">未发现插件</p><p class=\"empty-hint\">内置插件与用户插件均位于 usr/plugins/。</p></div>");
+        items.push_str("<div class=\"empty\"><p class=\"empty-title\">未发现插件</p><p class=\"empty-hint\">内置插件与用户插件均位于 resources/plugins/。</p></div>");
     }
     let body = format!(
         concat!(
             "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传插件（zip）</p>",
-            "<p class=\"d\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于 usr/plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p></div>",
+            "<p class=\"d\">zip 需在根目录或唯一子目录内包含 plugin.toml；禁止与内置插件同 id；不覆盖已安装插件。上传后位于 resources/plugins/&lt;id&gt;，不自动启用。第三方插件使用外部进程运行时：entry 为 .py / .js / .php / .sh / 可执行文件（服务器需装对应运行时），按 JSON 协议（见 docs/plugin-dev.md）与宿主通信，默认 2000ms 超时。清单写 stream = true 时使用常驻工作进程（逐行 JSON 复用进程，可回调宿主 kv/http/mail，空闲 120 秒回收，最多 4 个并发进程）；缺省则每次钩子调用启动一次子进程。entry 为 .wasm 或 runtime=\"wasm\" 的插件会被列出但不可执行。注意：进程插件以服务器用户权限运行，无沙箱，仅安装可信来源的插件。</p></div>",
             "<form method=\"post\" action=\"/admin/plugins/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\".zip,application/zip\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传插件</button></form></div>",
             "<div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>已安装插件</h2><p class=\"sec-desc\">左侧色条标记已启用的可执行插件；启停或改设置后会自动重放内容并重建静态页。</p></div></div>",
             "<div class=\"index-list\">{items}</div>",

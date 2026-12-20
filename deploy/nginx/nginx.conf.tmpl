@@ -101,16 +101,16 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # ---- 插件资源：/assets/plugins/<id>/<x> → /opt/pagella/usr/plugins/<id>/assets/<x> ----
+    # ---- 插件资源：/assets/plugins/<id>/<x> → /opt/pagella/resources/plugins/<id>/assets/<x> ----
     location ~ "^/assets/plugins/([a-z0-9-]{1,64})/(.+)$" {
-        alias /opt/pagella/usr/plugins/$1/assets/$2;
+        alias /opt/pagella/resources/plugins/$1/assets/$2;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
 
-    # ---- 主题资源：/assets/themes/<slug>/<x> → /opt/pagella/usr/themes/<slug>/<x> ----
+    # ---- 主题资源：/assets/themes/<slug>/<x> → /opt/pagella/resources/themes/<slug>/<x> ----
     location ~ "^/assets/themes/([a-z0-9-]{1,64})/(.+)$" {
-        alias /opt/pagella/usr/themes/$1/$2;
+        alias /opt/pagella/resources/themes/$1/$2;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
