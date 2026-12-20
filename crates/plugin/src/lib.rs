@@ -562,7 +562,7 @@ pub struct PluginEngine {
     registry: RwLock<registry::Registrations>,
 }
 
-/// 钩子→所需 capability；无特殊要求返回 None。
+/// 钩子与权限对应关系：无特殊要求返回 None。
 pub fn hook_required_cap(hook: &str) -> Option<&'static str> {
     match hook {
         sdk::HOOK_ACTION_CRON_DAILY
@@ -576,6 +576,87 @@ pub fn hook_required_cap(hook: &str) -> Option<&'static str> {
         | sdk::HOOK_FILTER_ADMIN_POST_FORM
         | sdk::HOOK_FILTER_ADMIN_POST_SAVE => Some("admin_page"),
         _ => None,
+    }
+}
+
+/// 一次钩子调用的三态结果（见 `invoke_one_outcome`）；`out` 兼容既有 `invoke_one` 语义。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InvokeOutcome {
+    /// 钩子已执行并成功（出参为其返回值，动作类钩子可为 `None`）。
+    Ok(Option<String>),
+    /// 钩子未执行：未启用、无处理器、未声明该钩子、缺所需权限或熔断打开——无事可做。
+    Skipped,
+    /// 钩子已尝试执行但失败（返回错误 / 超时）。
+    Err(String),
+}
+
+impl InvokeOutcome {
+    fn ok(out: Option<String>) -> Self {
+        InvokeOutcome::Ok(out)
+    }
+    fn skipped() -> Self {
+        InvokeOutcome::Skipped
+    }
+    fn err(msg: String) -> Self {
+        InvokeOutcome::Err(msg)
+    }
+    /// 既有路径的返回值语义：成功取输出，其余两态均为 `None`。
+    fn out(&self) -> Option<String> {
+        match self {
+            InvokeOutcome::Ok(o) => o.clone(),
+            _ => None,
+        }
+    }
+}
+
+/// 生命周期钩子「没真正跑起来」时的拦截原因：未声明的钩子不算拦截，真正执行失败
+/// （返回错误、超时、或熔断打开时压根没调到钩子）才阻止落标记。纯判定，便于单测。
+fn lifecycle_hook_blocked(declared: bool, breaker_open: bool, outcome: &InvokeOutcome) -> bool {
+    if !declared {
+        return false;
+    }
+    match outcome {
+        InvokeOutcome::Skipped => breaker_open,
+        InvokeOutcome::Err(_) => true,
+        InvokeOutcome::Ok(_) => false,
+    }
+}
+
+/// 执行生命周期钩子并判定是否可落「已安装 / 新版本」标记：
+/// - 插件未声明该钩子（Skipped）：无事可做，直接落标记（与既有行为一致）；
+/// - 钩子执行成功：落标记；
+/// - 钩子返回错误 / 超时、或熔断打开时根本没执行：不落标记并打 warn，
+///   状态保持「未安装 / 旧版本」，下一次 reload（重启或再次启用）会重试。
+async fn mark_lifecycle_done(
+    engine: &PluginEngine,
+    e: &PluginEntry,
+    hook: &str,
+    input: &str,
+    db: &Db,
+    site_json: &str,
+) -> bool {
+    let declared = e.manifest.hooks.iter().any(|h| h == hook);
+    let breaker_open = now() < e.open_until.load(Ordering::Relaxed);
+    let outcome = engine.invoke_one_outcome(e, hook, input, db, site_json).await;
+    if lifecycle_hook_blocked(declared, breaker_open, &outcome) {
+        let reason = match &outcome {
+            InvokeOutcome::Err(msg) => msg.clone(),
+            InvokeOutcome::Skipped => "熔断打开，生命周期钩子未执行".to_string(),
+            InvokeOutcome::Ok(_) => unreachable!("Ok 不会被判为拦截"),
+        };
+        tracing::warn!(
+            "插件 {} 钩子 {hook} 失败，未写入 installed/版本标记（下次 reload 将重试）: {reason}",
+            e.manifest.id
+        );
+        append_plugin_log(
+            &engine.data_dir,
+            &e.manifest.id,
+            "warn",
+            &format!("生命周期钩子 {hook} 失败，未写入 installed/版本标记（下次 reload 将重试）: {reason}"),
+        );
+        false
+    } else {
+        true
     }
 }
 
@@ -737,7 +818,10 @@ impl PluginEngine {
             }
             let _ = repo::task_cancel_all(db, &e.manifest.id).await;
         }
-        // 生命周期：首次启用 → lifecycle.install；版本变化 → lifecycle.upgrade（每插件只触发一次）
+        // 生命周期：首次启用 → lifecycle.install；版本变化 → lifecycle.upgrade（每插件只触发一次）。
+        // 钩子实际执行失败（返回错误/超时/熔断）时不写 installed/版本标记：保持「未安装/旧版本」
+        // 状态，下一次 reload（重启或再次启用）会自然重试；已执行成功（或插件未声明该钩子、
+        // 钩子被跳过判定为无事可做）才落标记。判定见 `lifecycle_hook_blocked`/`mark_lifecycle_done`。
         let opts2 = repo::opt_all(db).await.unwrap_or_default();
         for e in entries.iter().filter(|e| e.enabled && e.handler.is_some()) {
             let id = &e.manifest.id;
@@ -748,9 +832,10 @@ impl PluginEngine {
             let prev_ver = opts2.get(&format!("plugin.{id}.version")).cloned().unwrap_or_default();
             if !installed {
                 let inp = serde_json::json!({"plugin_id": id, "version": e.manifest.version}).to_string();
-                let _ = self.invoke_one(e, sdk::HOOK_LIFECYCLE_INSTALL, &inp, db, &site_json).await;
-                let _ = repo::opt_set(db, &format!("plugin.{id}.installed"), "1").await;
-                let _ = repo::opt_set(db, &format!("plugin.{id}.version"), &e.manifest.version).await;
+                if mark_lifecycle_done(self, e, sdk::HOOK_LIFECYCLE_INSTALL, &inp, db, &site_json).await {
+                    let _ = repo::opt_set(db, &format!("plugin.{id}.installed"), "1").await;
+                    let _ = repo::opt_set(db, &format!("plugin.{id}.version"), &e.manifest.version).await;
+                }
             } else if prev_ver != e.manifest.version {
                 let inp = serde_json::json!({
                     "plugin_id": id,
@@ -758,8 +843,9 @@ impl PluginEngine {
                     "to_version": e.manifest.version,
                 })
                 .to_string();
-                let _ = self.invoke_one(e, sdk::HOOK_LIFECYCLE_UPGRADE, &inp, db, &site_json).await;
-                let _ = repo::opt_set(db, &format!("plugin.{id}.version"), &e.manifest.version).await;
+                if mark_lifecycle_done(self, e, sdk::HOOK_LIFECYCLE_UPGRADE, &inp, db, &site_json).await {
+                    let _ = repo::opt_set(db, &format!("plugin.{id}.version"), &e.manifest.version).await;
+                }
             }
         }
         Ok(n)
@@ -951,21 +1037,37 @@ impl PluginEngine {
         db: &Db,
         site_json: &str,
     ) -> Option<String> {
+        self.invoke_one_outcome(e, hook, input, db, site_json).await.out()
+    }
+
+    /// `invoke_one` 的三态实现：正常路径与既有调用方仍取 `out`；生命周期钩子需要额外知道
+    /// 「确实执行成功」与「未执行」（未声明钩子 / 缺权限 / 熔断打开）以及「执行失败」
+    /// （返回错误 / 超时），以决定是否落已安装标记。
+    async fn invoke_one_outcome(
+        &self,
+        e: &PluginEntry,
+        hook: &str,
+        input: &str,
+        db: &Db,
+        site_json: &str,
+    ) -> InvokeOutcome {
         if !e.enabled {
-            return None;
+            return InvokeOutcome::skipped();
         }
-        let handler = e.handler.as_ref()?;
+        let Some(handler) = e.handler.as_ref() else {
+            return InvokeOutcome::skipped();
+        };
         if !e.manifest.hooks.iter().any(|h| h == hook) {
-            return None;
+            return InvokeOutcome::skipped();
         }
         // 钩子与权限对应关系：定时钩子需 cron；后台界面类钩子需 admin_page
         if let Some(cap) = hook_required_cap(hook) {
             if !e.caps.contains(cap) {
-                return None;
+                return InvokeOutcome::skipped();
             }
         }
         if now() < e.open_until.load(Ordering::Relaxed) {
-            return None;
+            return InvokeOutcome::skipped();
         }
         let host = HostCtx {
             db: db.clone(),
@@ -985,15 +1087,15 @@ impl PluginEngine {
         {
             Ok(Ok(out)) => {
                 e.failures.store(0, Ordering::Relaxed);
-                out
+                InvokeOutcome::ok(out)
             }
             Ok(Err(err)) => {
                 self.record_failure(e, &format!("钩子 {hook} 返回错误: {err}"));
-                None
+                InvokeOutcome::err(format!("钩子 {hook} 返回错误: {err}"))
             }
             Err(_) => {
                 self.record_failure(e, &format!("钩子 {hook} 超过 {limit_ms}ms 超时"));
-                None
+                InvokeOutcome::err(format!("钩子 {hook} 超过 {limit_ms}ms 超时"))
             }
         }
     }
@@ -1188,5 +1290,91 @@ mod tests {
         assert_eq!(out.matches("data-code-copy").count(), 2);
         assert_eq!(out.matches("</div>").count(), 2);
         assert!(wrap_pre_blocks("<p>no code</p>").is_none());
+    }
+
+    /// 生命周期落标记判定（审计 #3）：执行失败不落标记，未声明/成功才落。
+    #[test]
+    fn lifecycle_hook_blocked_matrix() {
+        let ok = InvokeOutcome::ok(None);
+        let skipped = InvokeOutcome::skipped();
+        let err = InvokeOutcome::err("boom".to_string());
+        // 未声明该钩子：恒不拦截（保持既有「无事可做直接标记」路径），熔断开也不例外
+        assert!(!lifecycle_hook_blocked(false, false, &ok));
+        assert!(!lifecycle_hook_blocked(false, true, &skipped));
+        assert!(!lifecycle_hook_blocked(false, false, &err));
+        // 已声明：成功落标记；执行失败（错误/超时）拦截；熔断开时压根没执行也拦截待重试
+        assert!(!lifecycle_hook_blocked(true, false, &ok));
+        assert!(lifecycle_hook_blocked(true, false, &err));
+        assert!(lifecycle_hook_blocked(true, true, &skipped));
+        // 已声明且熔断开但outcome 为 Ok 不可能出现（invoke 会先短路 Skipped）；真出现则放行
+        assert!(!lifecycle_hook_blocked(true, true, &ok));
+        // 既有 invoke_one 语义不变：成功取输出，Skipped/Err 均为 None
+        assert_eq!(InvokeOutcome::ok(Some("x".to_string())).out(), Some("x".to_string()));
+        assert_eq!(skipped.out(), None);
+        assert_eq!(err.out(), None);
+    }
+
+    /// 端到端：lifecycle.install 钩子返回错误时不写 installed/版本标记（重试可达）；
+    /// 钩子成功后写标记。进程插件用真实可执行脚本（entry 指向 `#!/bin/sh`），
+    /// 清单 hooks 声明 lifecycle.install。失败脚本首调 exit 1、后续（标记文件存在时）exit 0，
+    /// 借此验证第二次 reload 能重试并最终落标记。
+    #[tokio::test]
+    async fn lifecycle_failed_hook_defers_installed_mark() {
+        let base = std::env::temp_dir().join(format!("pagella-lifecycle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let plugins_dir = base.join("usr").join("plugins");
+        let data_dir = base.join("data");
+        let plug_dir = plugins_dir.join("failplug");
+        fs::create_dir_all(&plug_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        // 插件脚本：input 经 stdin 读入；标记文件不存在 → 首次失败并建标记，二次成功。
+        fs::write(
+            plug_dir.join("plug.sh"),
+            "#!/bin/sh\ncat >/dev/null\nMARK=$(dirname \"$0\")/ran-once\nif [ -e \"$MARK\" ]; then exit 0; fi\ntouch \"$MARK\"\nexit 1\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(plug_dir.join("plug.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let manifest_toml = format!(
+            "id = \"failplug\"\nname = \"Fail Plug\"\nversion = \"1.2.3\"\napi = {}\nentry = \"plug.sh\"\nhooks = [\"lifecycle.install\"]\ncapabilities = []\n",
+            sdk::API
+        );
+        fs::write(plug_dir.join("plugin.toml"), manifest_toml).unwrap();
+
+        let db_path = base.join("test.db");
+        let db = Db::connect(&db_path, 5000).await.unwrap();
+        db.migrate().await.unwrap();
+        repo::opt_set(&db, "plugin.failplug.enabled", "1").await.unwrap();
+
+        let engine = PluginEngine::new(plugins_dir.clone(), data_dir.clone());
+
+        // 第一次 reload：钩子 exit 1 → 不写 installed / version 标记
+        engine.reload(&db).await.unwrap();
+        assert_eq!(
+            repo::opt_get(&db, "plugin.failplug.installed").await.unwrap(),
+            None,
+            "install 钩子失败后不得写入 installed=1"
+        );
+        assert_eq!(
+            repo::opt_get(&db, "plugin.failplug.version").await.unwrap(),
+            None,
+            "install 钩子失败后不得写入版本号"
+        );
+
+        // 第二次 reload：脚本 exit 0 → 落标记
+        engine.reload(&db).await.unwrap();
+        assert_eq!(
+            repo::opt_get(&db, "plugin.failplug.installed").await.unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            repo::opt_get(&db, "plugin.failplug.version").await.unwrap().as_deref(),
+            Some("1.2.3")
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

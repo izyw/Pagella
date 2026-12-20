@@ -530,30 +530,49 @@ pub async fn content_write(
             Err(e) => return Err(WriteError::Db(format!("创建失败：{e:#}"))),
         }
     };
-    let _ = repo::set_rels(&st.db, cid, &meta_ids).await;
+    if let Err(e) = repo::set_rels(&st.db, cid, &meta_ids).await {
+        return Err(WriteError::Db(format!("保存分类/标签关联失败：{e:#}")));
+    }
     if let Err(e) = repo::fields_set(&st.db, cid, &fields).await {
         return Err(WriteError::Db(format!("保存自定义字段失败：{e:#}")));
     }
     if let Err(e) = repo::content_set_sticky(&st.db, cid, sticky).await {
         return Err(WriteError::Db(format!("保存置顶状态失败：{e:#}")));
     }
-    // 附件归属（B5）：正文中改写命中的媒体与封面归属到本篇
+    // 附件归属（B5）：正文中改写命中的媒体与封面归属到本篇。
+    // 媒体归属是可事后修复的次要关联，失败只告警（带 cid 上下文），不让整篇保存失败。
     for mid in att_ids {
-        let _ = repo::media_set_owner(&st.db, mid, cid).await;
+        if let Err(e) = repo::media_set_owner(&st.db, mid, cid).await {
+            tracing::warn!("内容 {cid} 的正文附件 media {mid} 归属写入失败（正文已保存，附件归属待修复）: {e:#}");
+        }
     }
     if let Some(cmid) = cover_media_id {
-        let _ = repo::media_set_owner(&st.db, cmid, cid).await;
+        if let Err(e) = repo::media_set_owner(&st.db, cmid, cid).await {
+            tracing::warn!("内容 {cid} 的封面 media {cmid} 归属写入失败（正文已保存，封面归属待修复）: {e:#}");
+        }
     }
     // 内部引用链接表（A3）
-    let _ = repo::links_replace(&st.db, cid, &links).await;
+    if let Err(e) = repo::links_replace(&st.db, cid, &links).await {
+        return Err(WriteError::Db(format!("保存内部引用链接失败：{e:#}")));
+    }
     // 正文分节索引（B2 搜索定位）
     let secs = extract_sections(&html);
-    let _ = repo::sections_replace(&st.db, cid, &secs).await;
+    if let Err(e) = repo::sections_replace(&st.db, cid, &secs).await {
+        return Err(WriteError::Db(format!("保存正文分节索引失败：{e:#}")));
+    }
     // 相关内容（B4）
     let related = compute_related(st, cid, &cat_metas, &d.tags).await;
-    let _ = repo::related_replace(&st.db, cid, &related).await;
-    let _ = repo::meta_recount_all(&st.db).await;
-    let _ = st.bump_epoch().await;
+    if let Err(e) = repo::related_replace(&st.db, cid, &related).await {
+        return Err(WriteError::Db(format!("保存相关内容失败：{e:#}")));
+    }
+    // 分类/标签计数是派生数据：失败可事后重算，只告警不阻断保存。
+    if let Err(e) = repo::meta_recount_all(&st.db).await {
+        tracing::warn!("内容 {cid} 保存后重算分类/标签计数失败（计数待下次重算修复）: {e:#}");
+    }
+    // 缓存 epoch：递增失败会让旧缓存继续命中，视为保存未完全生效，向上报错。
+    if let Err(e) = st.bump_epoch().await {
+        return Err(WriteError::Db(format!("刷新内容缓存版本失败：{e:#}")));
+    }
     let rels = repo::rels_for_content(&st.db, cid).await.unwrap_or_default();
     let cats: Vec<String> = rels.iter().filter(|m| m.r#type == "category").map(|m| m.name.clone()).collect();
     let tags: Vec<String> = rels.iter().filter(|m| m.r#type == "tag").map(|m| m.name.clone()).collect();
@@ -580,7 +599,9 @@ pub async fn content_write(
                 aliases.push(norm);
             }
         }
-        let _ = repo::redirects_replace(&st.db, cid, &aliases).await;
+        if let Err(e) = repo::redirects_replace(&st.db, cid, &aliases).await {
+            return Err(WriteError::Db(format!("保存旧链接跳转失败：{e:#}")));
+        }
     }
     let payload = match &saved {
         Some(c) => json!({

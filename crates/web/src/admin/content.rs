@@ -2909,6 +2909,11 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
     Ok(())
 }
 
+/// 恢复前留底：包住 `backup_to`，任何失败原样上抛，调用方据此中止恢复。
+async fn pre_restore_backup(db: &pagella_core::db::Db, pre: &std::path::Path) -> anyhow::Result<()> {
+    db.backup_to(pre).await
+}
+
 pub(super) async fn tools_restore(a: &mut Actx) -> Response {
     if !a.can("tools") {
         return a.forbidden("当前角色无权使用工具");
@@ -2922,9 +2927,14 @@ pub(super) async fn tools_restore(a: &mut Actx) -> Response {
     if !src.is_file() {
         return a.message_page("恢复失败", "备份文件不存在。");
     }
-    // 恢复前自动备份当前库
+    // 恢复前自动备份当前库：留底失败先中止恢复（当前库原样保留），不要在没有回退副本时覆盖。
     let pre = a.st.backups_dir.join(format!("pre-restore-{}.db", now()));
-    let _ = a.st.db.backup_to(&pre).await;
+    if let Err(e) = pre_restore_backup(&a.st.db, &pre).await {
+        return a.message_page(
+            "恢复失败",
+            &format!("恢复前自动备份失败，已中止恢复（当前数据库未改动）：{e:#}。请先处理磁盘空间或备份目录权限问题后再重试。"),
+        );
+    }
     if let Err(e) = restore_from(&a.st, &src).await {
         return a.message_page("恢复失败", &e);
     }
@@ -3095,4 +3105,42 @@ pub(super) async fn tools_check_update(a: &mut Actx) -> Response {
         )
     };
     a.admin_page("检查更新", "tools", &format!("<div class=\"card\"><h2>检查更新</h2><p>{}</p><p><a class=\"btn\" href=\"/admin/tools\">返回工具</a></p></div>", esc(&msg)))
+}
+
+#[cfg(test)]
+mod pre_restore_backup_tests {
+    use super::pre_restore_backup;
+
+    /// 恢复前留底失败必须上抛（handler 据此中止恢复）：目标路径父级是普通文件，
+    /// `backup_to` 的 create_dir_all / VACUUM INTO 必然失败。
+    #[tokio::test]
+    async fn pre_restore_backup_failure_aborts_via_error() {
+        let base = std::env::temp_dir().join(format!("pagella-prerestore-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("live.db");
+        let db = pagella_core::db::Db::connect(&db_path, 5000).await.unwrap();
+        let blocker = base.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let pre = blocker.join("pre-restore.db");
+        let err = pre_restore_backup(&db, &pre).await.expect_err("留底失败必须以 Err 返回，handler 才能中止恢复");
+        assert!(!err.to_string().is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// 正常路径：留底成功生成可打开的副本文件（防止判定抽取把正常备份弄坏）。
+    #[tokio::test]
+    async fn pre_restore_backup_success_creates_file() {
+        let base = std::env::temp_dir().join(format!("pagella-prerestore-ok-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_path = base.join("live.db");
+        let db = pagella_core::db::Db::connect(&db_path, 5000).await.unwrap();
+        let pre = base.join("pre-restore.db");
+        pre_restore_backup(&db, &pre).await.unwrap();
+        assert!(pre.is_file(), "留底成功应生成副本文件");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

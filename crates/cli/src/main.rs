@@ -584,8 +584,15 @@ async fn cmd_migrate(cfg: &Config) -> Result<()> {
         let cur = db.schema_version().await?;
         if cur > 0 {
             let bak = db_path.with_extension("db.bak");
-            let _ = std::fs::remove_file(&bak);
-            let _ = std::fs::copy(&db_path, &bak);
+            // 迁移前副本：清理旧副本、拷贝都必须成功，失败中止迁移——副本不可靠时不迁，
+            // 并打印真实原因（而不是无条件声称已保留）。
+            match std::fs::remove_file(&bak) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => bail!("删除旧迁移前副本 {} 失败：{e}", bak.display()),
+            }
+            std::fs::copy(&db_path, &bak)
+                .with_context(|| format!("保留迁移前副本失败（{} → {}）", db_path.display(), bak.display()))?;
             println!("• 已保留迁移前副本：{}", bak.display());
         }
         let s = db.migrate().await?;
