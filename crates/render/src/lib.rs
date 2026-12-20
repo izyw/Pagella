@@ -471,7 +471,7 @@ pub fn sanitize(html: &str) -> String {
     b.generic_attributes(hset(&["id", "title"]));
     // ammonia 要求 link_rel 先于给 a 追加属性，且 rel 不能出现在 a 的属性集合里
     b.link_rel(Some("nofollow noopener"));
-    b.add_tag_attributes("a", hset(&["href", "title", "id"]));
+    b.add_tag_attributes("a", hset(&["href", "title", "id", "target"]));
     b.add_tag_attributes(
         "img",
         hset(&[
