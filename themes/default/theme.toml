@@ -14,13 +14,6 @@ default = "#bc2823"
 description = "链接、焦点、当前项。建议中低饱和、高对比；暗色模式自动提亮。"
 
 [[settings]]
-key = "footer_text"
-type = "text"
-label = "页脚文字"
-default = "由 Pagella 驱动"
-description = "保持默认「由 Pagella 驱动」时，Pagella 自动链接到开源仓库；填其它文字则原样显示"
-
-[[settings]]
 key = "show_author"
 type = "bool"
 label = "文章页显示作者"

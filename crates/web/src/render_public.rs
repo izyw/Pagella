@@ -995,6 +995,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         m.insert("csrf_token".into(), json!(rc.csrf_token.as_ref()));
         m.insert("theme_settings".into(), theme_settings_val.clone());
         m.insert("current_year".into(), json!(current_year.as_str()));
+        m.insert("app_version".into(), json!(APP_VERSION));
         m.insert("now_ts".into(), json!(rc.now_ts));
         m.insert("archive_groups".into(), json!([]));
         m.insert("widgets".into(), (*widgets).clone());

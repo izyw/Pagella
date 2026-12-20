@@ -1,6 +1,6 @@
 <footer class="site-footer">
   <div class="wrap">
-    <span>© {{ current_year }} {{ site.name }}{% if settings('footer_text') %} · {% if settings('footer_text') == '由 Pagella 驱动' %}由 <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Pagella</a> 驱动{% else %}{{ settings('footer_text') }}{% endif %}{% endif %}</span>
+    <span>© {{ current_year }} {{ site.name }} · 由 <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Pagella {{ app_version }}</a> 驱动</span>
     <span><a href="/feed/">RSS</a> · <a href="/feed/atom/">Atom</a> · <a href="/sitemap.xml">Sitemap</a></span>
   </div>
 </footer>

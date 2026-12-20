@@ -68,11 +68,10 @@
 .prose figure.figure img {
   display: block;
   margin: 0 auto;
-  opacity: 0;
-  transition: opacity .35s var(--ease-out, ease-out);
-  animation: pagella-img-in .35s ease-out 1.2s forwards;
+  opacity: 1;
 }
-.prose figure.figure img.is-loaded { opacity: 1; animation: none; }
+.prose figure.figure img:not(.is-loaded) { opacity: .96; }
+.prose figure.figure img.is-loaded { opacity: 1; }
 @keyframes pagella-img-in { to { opacity: 1; } }
 .prose img { max-width: 100%; height: auto; border-radius: var(--r-1); background: var(--surface-2, oklch(0.92 0.005 85)); }
 

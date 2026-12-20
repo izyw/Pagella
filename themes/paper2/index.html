@@ -26,7 +26,7 @@
   </ol>
   {% include "partials/pagination.html" %}
   {% set w_bot = widget_area('home_bottom') %}{% if w_bot %}<div class="widgets-area widgets-bottom">{{ w_bot|safe }}</div>{% endif %}
-  </div>{% if w_side_top %}{% if settings('layout_mode') == 'double' %}<aside class="rail" aria-label="侧栏"><section class="widgets-area">{{ w_side_top|safe }}</section></aside>{% endif %}</div>{% endif %}
+  </div>{% if w_side_top %}{% if settings('layout_mode') == 'double' %}<aside class="rail" aria-label="侧栏"><section class="widgets-area">{{ w_side_top|safe }}</section></aside>{% endif %}{% endif %}</div>
   {% else %}
   <section class="empty-block">
     <h2>这里还没有文章</h2>
