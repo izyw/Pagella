@@ -146,6 +146,9 @@ HOME_HTML=$(body)
 need "首页内联 <style nonce>" "$HOME_HTML" '<style nonce="'
 if printf '%s' "$HOME_HTML" | grep -q 'media="print" onload'; then bad "首页残留异步 CSS（media=print onload）"; else ok "首页 CSS 无异步残留（阻塞加载）"; fi
 need "预加载 Fraunces woff2（font/woff2 + crossorigin）" "$HOME_HTML" 'fraunces-latin-wght.woff2" as="font" type="font/woff2" crossorigin'
+PAPER_REFS=$(printf '%s' "$HOME_HTML" | grep -o 'paper\.css' | wc -l | tr -d ' ')
+if [ "$PAPER_REFS" -le 1 ]; then ok "paper.css 引用不重复（$PAPER_REFS 次）"; else bad "paper.css 引用重复（$PAPER_REFS 次，应 <=1）"; fi
+if grep -q 'font-display: swap' "$TD/paper.css"; then ok "字体带 font-display: swap"; else bad "字体缺少 font-display: swap"; fi
 need "Speculation Rules（moderate）" "$HOME_HTML" 'type="speculationrules"'
 need "预渲染白名单排除 admin/comment/search/feed" "$HOME_HTML" '"eagerness":"moderate"'
 CSP=$(hdr content-security-policy)
@@ -244,6 +247,23 @@ need "新建测试文章 → 303" "$C" "303"
 need "新建文章跳转编辑页" "$(hdr location)" "/admin/posts/"
 PID=$(hdr location | sed 's#.*/posts/##; s#?.*##')
 C=$(api GET /plugin-test/); need "测试文章页 → 200" "$C" "200"
+C=$(api POST /admin/posts/save -b "$JAR" \
+  --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+  --data-urlencode "title=分块测试文章" --data-urlencode "slug=chunk-test" --data-urlencode "status=publish" --data-urlencode "allow_comment=1" \
+  --data-urlencode $'text=# 标题\n\n引言段落。\n\n## 第一节\n\n节一内容。\n\n## 第二节\n\n节二内容，含图 ![图](/media/none.png)。')
+need "新建分块测试文章 → 303" "$C" "303"
+C=$(api POST /admin/tools/rebuild -b "$JAR" --data-urlencode "csrf_token=$TOK")
+need "分块断言前重建静态页 → 303" "$C" "303"
+# 重建是后台队列（全量防抖后落盘），轮询等待静态文件出现 story 分块（最多约 10 秒）
+CHUNK_OK=0
+for _ in $(seq 1 40); do
+  if [ -f "$TMP/data/static/chunk-test/index.html" ] && grep -q '<div class="story">' "$TMP/data/static/chunk-test/index.html" 2>/dev/null; then CHUNK_OK=1; break; fi
+  sleep 0.25
+done
+C=$(api GET /chunk-test/); need "分块测试文章页 → 200" "$C" "200"
+CHUNK_HTML=$(body)
+if [ "$CHUNK_OK" = "1" ]; then ok "长文按 h2 分块（story）"; else bad "长文缺少 story 分块"; fi
+if printf '%s' "$CHUNK_HTML" | grep -q 'loading="lazy"'; then ok "正文图片懒加载"; else bad "正文图片缺少懒加载标记"; fi
 
 PYEXE=""
 if command -v python >/dev/null 2>&1; then PYEXE=python; elif command -v python3 >/dev/null 2>&1; then PYEXE=python3; fi

@@ -40,6 +40,7 @@ mod ext;
 
 pub use ext::{
     extract_sections, RenderHooks, MAX_SHORTCODES_PER_DOC, MAX_SHORTCODE_DEPTH,
+    chunk_story,
 };
 
 fn syntax_set() -> &'static SyntaxSet {
@@ -619,7 +620,7 @@ pub fn sanitize(html: &str) -> String {
         hset(&[
             "code-block", "code-toolbar",
             "callout", "callout-tip", "callout-warn", "callout-danger", "callout-info", "callout-note",
-            "callout-title", "callout-body", "details-body", "video-embed",
+            "callout-title", "callout-body", "details-body", "video-embed", "story",
         ]),
     );
     b.add_allowed_classes("details", hset(&["details"]));
@@ -649,7 +650,7 @@ pub fn sanitize(html: &str) -> String {
 /// 完整 Markdown 渲染（不含插件过滤）。
 pub fn render_markdown(md: &str) -> Rendered {
     let (html, toc, excerpt, _, _) = ext::finish_render(md, &RenderHooks::default());
-    Rendered { html, toc, excerpt }
+    Rendered { html: ext::chunk_story(&html), toc, excerpt }
 }
 
 /// 带短代码/渲染钩子/内部引用的 Markdown 渲染（写路径使用）。
@@ -659,7 +660,7 @@ pub fn render_markdown_hooked(
     hooks: &RenderHooks,
 ) -> (Rendered, Vec<String>, Vec<(i64, String)>) {
     let (html, toc, excerpt, warnings, links) = ext::finish_render(md, hooks);
-    (Rendered { html, toc, excerpt }, warnings, links)
+    (Rendered { html: ext::chunk_story(&html), toc, excerpt }, warnings, links)
 }
 
 /// 带 `filter.content` 插件过滤的 Markdown 渲染（插件在 ammonia 之后执行，输出**再过一次**
@@ -771,6 +772,13 @@ mod tests {
         set_media_size(None);
         assert!(r.html.contains("width=\"1200\" height=\"630\""), "{}", r.html);
         assert_eq!(r.html.matches("width=").count(), 1, "{}", r.html);
+    }
+
+    #[test]
+    fn story_chunking_wraps_h2_sections() {
+        let r = render_markdown("# T\n\nintro\n\n## A\n\naaa\n\n## B\n\nbbb\n");
+        assert_eq!(r.html.matches("<div class=\"story\">").count(), 2, "{}", r.html);
+        assert!(r.html.contains("intro"), "{}", r.html);
     }
 
     #[test]

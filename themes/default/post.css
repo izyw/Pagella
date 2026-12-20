@@ -50,6 +50,32 @@
 .prev-next a:hover .ttl { color: var(--accent); }
 .prev-next .nx { text-align: right; }
 
+/* ---------- 长文分块与图片骨架（借鉴 Sukka 博客图片组件与白屏优化） ---------- */
+/* 文章正文按 h2 分块（渲染层注入 div.story）：屏外区块跳过样式与布局计算，
+   contain-intrinsic-size 估算高度避免滚动条跳动；不支持的浏览器自动忽略。 */
+.prose .story {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 800px;
+}
+/* 图片骨架：容器灰底占位，图片解码完成（JS 加 .is-loaded）后淡入；无 JS 时图片靠
+   width/height 属性的 aspect-ratio 预留高度，骨架仅短暂可见。 */
+.prose figure.figure {
+  margin-block: 1.2em;
+  background: var(--surface-2, oklch(0.92 0.005 85));
+  border-radius: var(--r-1);
+  overflow: hidden;
+}
+.prose figure.figure img {
+  display: block;
+  margin: 0 auto;
+  opacity: 0;
+  transition: opacity .35s var(--ease-out, ease-out);
+  animation: pagella-img-in .35s ease-out 1.2s forwards;
+}
+.prose figure.figure img.is-loaded { opacity: 1; animation: none; }
+@keyframes pagella-img-in { to { opacity: 1; } }
+.prose img { max-width: 100%; height: auto; border-radius: var(--r-1); background: var(--surface-2, oklch(0.92 0.005 85)); }
+
 /* ---------- 评论区（首屏外：content-visibility 跳过初始布局） ---------- */
 .comments {
   content-visibility: auto; contain-intrinsic-size: auto 600px;

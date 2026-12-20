@@ -397,7 +397,11 @@ pub async fn content_write(
     let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
     // 审计 #6 补漏：插件输出入库前强制二次清洗（与 render_markdown_with 口径一致），
     // 否则恶意/有 bug 的 filter 插件可注入 <script>/事件属性造成存储型 XSS。
-    let html = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
+    let html_raw = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
+    // 分块必须在最终清洗之后做：sanitize 会剥掉 div.story（类名虽在白名单，二次清洗经插件后仍可能丢结构）。
+    // 先拆掉可能残留的旧包裹再统一分块，避免嵌套。
+    let html_unwrapped = html_raw.replace("<div class=\"story\">", "").replace("</div>", "</div>");
+    let html = pagella_render::chunk_story(&html_unwrapped);
     let excerpt_raw = excerpt_from_html(&html, 150);
     let excerpt_arg = json!({"post_id": id, "excerpt": excerpt_raw}).to_string();
     let excerpt_out = st.plugins.run_filter("filter.excerpt", &st.db, &excerpt_arg).await;

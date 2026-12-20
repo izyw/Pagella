@@ -1734,7 +1734,9 @@ pub async fn run_import(
         let content_arg = json!({"post_id": 0, "html": rendered.html}).to_string();
         let content_out = st.plugins.run_filter("filter.content", db, &content_arg).await;
         // 审计 #6 补漏：与正文保存路径一致，插件输出入库前二次清洗。
-        let html = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
+        let html_raw = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
+        let html_unwrapped = html_raw.replace("<div class=\"story\">", "");
+        let html = pagella_render::chunk_story(&html_unwrapped);
         let ex_raw = excerpt_from_html(&html, 150);
         let ex_arg = json!({"post_id": 0, "excerpt": ex_raw}).to_string();
         let ex_out = st.plugins.run_filter("filter.excerpt", db, &ex_arg).await;

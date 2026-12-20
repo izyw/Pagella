@@ -23,6 +23,5 @@
 <link rel="alternate" type="application/atom+xml" title="{{ site.name }}" href="{{ site.url }}/feed/atom/">
 <link rel="icon" type="image/svg+xml" href="{{ theme_url() }}/favicon.svg">
 <link rel="preload" href="{{ theme_url() }}/assets/fonts/fraunces-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" as="style" href="{{ 'paper.css'|asset }}">
 <script type="speculationrules" nonce="{{ csp_nonce }}">{"prerender":[{"where":{"and":[{"href_matches":"/*"},{"not":{"href_matches":["/admin/*","/comment/*","/search*","/feed/*"]}}]},"eagerness":"moderate"}]}</script>
 {% if plugin_head %}{{ plugin_head|safe }}{% endif %}

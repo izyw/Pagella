@@ -907,6 +907,77 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
     (out_html, toc)
 }
 
+/// 按 h2 分块（借鉴 Sukka 博客白屏优化）：把正文按 `<h2 ` 起始切成
+/// `<div class="story">…</div>` 块，配合 CSS `content-visibility: auto`
+/// 让屏外区块跳过样式与布局计算。无 h2 时原样返回；h1 不分块。
+/// 注意：调用点须在 sanitize 之后、且 `div` 在清洗白名单内（已含 div）。
+pub fn chunk_story(html: &str) -> String {
+    if !html.contains("<h2 ") && !html.contains("<h2>") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 256);
+    let mut rest = html;
+    let mut started = false;
+    loop {
+        // 找下一个 h2 起点（`<h2 ` 或 `<h2>`）
+        let mut next_at: Option<usize> = None;
+        let mut search_from = 0usize;
+        while search_from < rest.len() {
+            if let Some(rel) = rest[search_from..].find("<h2") {
+                let at = search_from + rel;
+                let after = at + 3;
+                if after < rest.len() && (rest.as_bytes()[after] == b' ' || rest.as_bytes()[after] == b'>') {
+                    next_at = Some(at);
+                    break;
+                }
+                search_from = at + 3;
+            } else {
+                break;
+            }
+        }
+        match next_at {
+            None => {
+                out.push_str(rest);
+                break;
+            }
+            Some(at) => {
+                out.push_str(&rest[..at]);
+                out.push_str("<div class=\"story\">");
+                started = true;
+                // 在临时缓冲区里先写出本题，再找下一个 h2 —— 用 rest 切片推进
+                rest = &rest[at..];
+                // 追加当前块内容到下一个 h2 前（下轮循环处理）
+                // 为避免无限循环：先把当前块的 head 之后内容整体搬运
+                let mut cur_end = rest.len();
+                let mut s2 = 3usize;
+                while s2 < rest.len() {
+                    if let Some(rel2) = rest[s2..].find("<h2") {
+                        let at2 = s2 + rel2;
+                        let after2 = at2 + 3;
+                        if after2 < rest.len() && (rest.as_bytes()[after2] == b' ' || rest.as_bytes()[after2] == b'>') {
+                            cur_end = at2;
+                            break;
+                        }
+                        s2 = at2 + 3;
+                    } else {
+                        break;
+                    }
+                }
+                out.push_str(&rest[..cur_end]);
+                out.push_str("</div>");
+                rest = &rest[cur_end..];
+                if rest.is_empty() {
+                    break;
+                }
+                // 继续下一块（rest 已以 <h2 开头）
+                continue;
+            }
+        }
+    }
+    let _ = started;
+    out
+}
+
 /// 组装最终 Rendered（含 sanitize / 摘要 / 警告 / 引用列表）。
 pub(crate) fn finish_render(
     md: &str,

@@ -75,6 +75,27 @@ pub fn banner(epoch: i64, theme: &str, html: &str) -> String {
     )
 }
 
+#[cfg(test)]
+mod squeeze_tests {
+    use super::squeeze_blank;
+
+    #[test]
+    fn squeezes_only_inter_tag_blanks() {
+        let h = "<div>\n  <p>hello</p>\n  <pre> a  b\n c </pre>\n</div>";
+        let o = squeeze_blank(h);
+        assert!(o.contains("<div><p>hello</p><pre> a  b\n c </pre>"), "{o}");
+        assert!(o.contains("</div>"), "{o}");
+    }
+
+    #[test]
+    fn keeps_script_verbatim() {
+        let h = "<div>\n<script>if (a) {  b( ); }</script>\n</div>";
+        let o = squeeze_blank(h);
+        assert!(o.contains("<script>if (a) {  b( ); }</script>"), "{o}");
+        assert!(o.contains("<div><script>"), "{o}");
+    }
+}
+
 /// 静态页原子写：内部改走 core 的 `atomic_write`（同目录唯一 tmp + write_all → 文件 fsync →
 /// rename → 父目录 fsync，审计 #4）。保留本函数签名（`std::io::Result`）供既有调用方，
 /// 失败原因经 anyhow 链转 io::Error 透传；Windows rename 覆盖不了已存在文件时 core 的
@@ -92,6 +113,79 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// 保守空白压缩：合并标签之间的纯空白（`>\s+<` → `><`），
+/// 但 `<pre>/<code>/<script>/<style>/<textarea>` 内部原样保留（代码与脚本敏感）。
+/// 仅用于 Tier 0 静态落盘，动态渲染路径不走这里（保持模板可读性）。
+fn squeeze_blank(html: &str) -> String {
+    const RAW_TAGS: &[&str] = &["<pre", "<code", "<script", "<style", "<textarea"];
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    // 先按原文错误：以下按段处理，段内 <pre..</pre> 等原样，段外合空白
+    loop {
+        // 找下一个原始标签起点
+        let mut raw_at: Option<(usize, &str)> = None;
+        for tag in RAW_TAGS {
+            if let Some(at) = rest.find(tag) {
+                if raw_at.map(|(a, _)| at < a).unwrap_or(true) {
+                    raw_at = Some((at, tag));
+                }
+            }
+        }
+        let Some((at, tag)) = raw_at else {
+            out.push_str(&squeeze_segment(rest));
+            break;
+        };
+        out.push_str(&squeeze_segment(&rest[..at]));
+        // 找到对应闭合标签（大小写不敏感近似：标签均为小写，由模板产生）
+        let close: &str = match tag {
+            "<pre" => "</pre>",
+            "<code" => "</code>",
+            "<script" => "</script>",
+            "<style" => "</style>",
+            _ => "</textarea>",
+        };
+        if let Some(rel) = rest[at..].find(close) {
+            let end = at + rel + close.len();
+            out.push_str(&rest[at..end]);
+            rest = &rest[end..];
+            if rest.is_empty() {
+                break;
+            }
+        } else {
+            out.push_str(&rest[at..]);
+            break;
+        }
+    }
+    out
+}
+
+fn squeeze_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    let b = seg.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'>' {
+            // 查看后续是否纯空白跟 < 或结尾
+            let mut j = i + 1;
+            let mut ws = 0usize;
+            while j < b.len() && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\n' || b[j] == b'\r') {
+                j += 1;
+                ws += 1;
+            }
+            if ws > 0 && (j >= b.len() || b[j] == b'<') {
+                out.push('>');
+                i = j;
+                continue;
+            }
+        }
+        // 非 ASCII 按字符推进，避免在多字节中间切分
+        let ch_len = seg[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&seg[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
 /// 写入单页静态文件；内容未变化时跳过。返回是否实际写入。
 pub fn write_page(
     static_dir: &Path,
@@ -102,7 +196,7 @@ pub fn write_page(
     write_br: bool,
 ) -> std::io::Result<bool> {
     let file = file_for(static_dir, url_path);
-    let body = format!("{}{}", banner(epoch, theme, html), html);
+    let body = format!("{}{}", banner(epoch, theme, html), squeeze_blank(html));
     if let Ok(existing) = fs::read(&file) {
         if existing == body.as_bytes() {
             return Ok(false);
