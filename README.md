@@ -7,13 +7,13 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | 项目 | 值 |
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
-| 镜像 | `izyw/pagella:0.9.6`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.9.6`（数据库 schema 8 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.9.9`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一；另有 `latest` 指向同版） |
+| 版本 | `0.9.9`（数据库 schema 9 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
 
-它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签，还能给每篇内容加自定义字段（名称到值的键值对，主题模板里用 `post.fields` 读取），每次修改自动留一份修订版本，可以回滚到任意一版（每篇最多保留 50 条）；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证，账号分管理员、编辑、作者、访客四种角色；也能用应用令牌走 JSON 接口发文章，或从 WordPress、Typecho、Markdown 导入已有内容。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 4 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
+它能做的事大概这些：用 Markdown 写文章，支持草稿、定时发布、私密、置顶、分类和标签，还能给每篇内容加自定义字段（名称到值的键值对，主题模板里用 `post.fields` 读取），每次修改自动留一份修订版本，可以回滚到任意一版（每篇最多保留 50 条）；文章链接可以自己定，既能设一整站的链接模板，也能给某一篇单独指定；站内搜索对中文友好（用 SQLite FTS5 的 trigram 分词，也就是按连续的三个字符来切词）；自动输出 RSS、Atom 和 sitemap；评论要审核，可以嵌套回复；上传的图片自动生成五档缩略图，还能转成 WebP。前台和后台在同一个进程里，页面在服务端直接拼好，没有前端构建这一步。后台支持 TOTP 两步验证与 WebAuthn 安全密钥（YubiKey、Windows Hello、手机通行密钥；密码通过后先验证密钥才进后台），账号分管理员、编辑、作者、访客四种角色；也能用应用令牌走 JSON 接口发文章，或从 WordPress、Typecho、Markdown 导入已有内容。默认主题「纸墨」跟着系统的深浅色走，手机上也能看，字体文件都放在本地，打开页面不会请求任何外部服务。主题是 MiniJinja 模板（跑在沙箱里，只能做模板该做的事）；插件内置 4 个，第三方插件用任何语言都能写，Pagella 把它当外部进程来调用。
 
 ## 为什么性能强
 
@@ -128,7 +128,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.9.6
+  izyw/pagella:0.9.9
 ```
 
 第一次启动会自动建库、建好管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -136,8 +136,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose（一个 `app` 容器 = Pagella + Nginx，在解压出来的发布包目录里执行）：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.6/pagella-0.9.6-linux-x86_64.tar.xz
-tar xJf pagella-0.9.6-linux-x86_64.tar.xz && cd pagella-0.9.6-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.9/pagella-0.9.9-linux-x86_64.tar.xz
+tar xJf pagella-0.9.9-linux-x86_64.tar.xz && cd pagella-0.9.9-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
@@ -190,7 +190,7 @@ docker compose up -d app
 
 ### JSON 接口与导入
 
-想从脚本、手机客户端或自动化流程发文章、管评论和用户、改站点设置，或者给别的程序提供免登录的只读数据，用 `/api/v1` 这组 JSON 接口，完整参考见 [docs/api-dev.md](docs/api-dev.md)。调用时带一个应用令牌：在后台「个人资料 → API 令牌」创建（要输当前密码确认，可设有效天数，0 表示不过期），或者命令行 `pagella token create --user admin --name 我的脚本`，也可以用现有令牌通过 `POST /api/v1/tokens` 自助再签一枚（同样要带当前密码复验），`GET /api/v1/tokens` 列出自己的令牌、`DELETE /api/v1/tokens/{id}` 撤销。令牌是 `pgl_` 开头加 64 位十六进制，**明文只在创建时显示一次**，数据库里只存哈希；忘了或怀疑泄露，到后台点撤销，或者执行 `pagella token revoke <编号>`，撤销后立刻失效。权限跟账号角色一致：管理员和编辑能读写全部内容，作者只能读写自己的文章，访客和未激活账号不能用；每个令牌每分钟最多 300 次请求，超了返回 429。目前接口包括：当前账号（`GET /api/v1/me`）；文章、页面与已注册自定义类型（`/api/v1/posts`，支持 `type` 过滤、`sticky`、`status=scheduled`）及修订历史（`GET /api/v1/posts/{id}/revisions`、`POST /api/v1/posts/{id}/revisions/{rid}/restore`）；评论（`/api/v1/comments`：管理员 / 编辑可列表、改状态与正文、删除，可写角色可提交并触发通知）；媒体（`/api/v1/media`：multipart 字段 `file` 或 JSON `{"data":"<base64>"}` 上传，可改 `title / alt / caption` 与删除）；分类、标签与自定义分类法（`/api/v1/metas` 支持 `parent_id` 层级与 `GET/PATCH/DELETE /api/v1/metas/{id}`）；注册表（`GET /api/v1/types`）；用户管理（`/api/v1/users` 完整 CRUD + `POST /api/v1/users/{id}/password` 改密，仅管理员，与后台共用全部校验与守卫：至少保留一名启用管理员、不能改自己角色/停用或删除自己，改密/停用/删除即踢会话并撤销其令牌）；站点选项（`/api/v1/options`，仅管理员，只暴露 / 只允许修改后台设置页同款白名单且 `GET` 隐藏敏感键）；免登录只读公开接口（`/api/v1/public/site|posts|posts/{id}|posts/{id}/comments|metas`，只给已发布未设密码的内容、已通过评论且不回邮箱/IP/UA，草稿/密码保护一律 404，含渲染后 `html`，每 IP 每分钟 300 次）；以及插件扩展路由（`/api/v1/ext/<plugin_id>/<path>`，插件声明 `api` 能力并挂 `api.route` 钩子即可响应）；鉴权文章正文存 Markdown，返回的 JSON 里不含渲染好的 HTML（公开只读接口则同时给 `html`）；自定义字段在条目里是 `fields` 对象（名称到字符串值，创建和修改时传入 `fields` 会整体替换，传 `null` 清空，不传则保持原值）；出错时统一返回 `{"error":{"code":"…","message":"…"}}`。；0.9.8 起另有管理面全量接口（以管理员为主）：仪表盘/审计/搜索/健康、主题与插件全套（zip 用 `zip_base64`）、导航小工具、备份恢复（须密码复验）与导入导出、个人安全（改密与两步验证开关须密码复验）、修订删除，细节见 [docs/api-dev.md](docs/api-dev.md) 2.10 节。
+想从脚本、手机客户端或自动化流程发文章、管评论和用户、改站点设置，或者给别的程序提供免登录的只读数据，用 `/api/v1` 这组 JSON 接口，完整参考见 [docs/api-dev.md](docs/api-dev.md)。调用时带一个应用令牌：在后台「个人资料 → API 令牌」创建（要输当前密码确认，可设有效天数，0 表示不过期），或者命令行 `pagella token create --user admin --name 我的脚本`，也可以用现有令牌通过 `POST /api/v1/tokens` 自助再签一枚（同样要带当前密码复验），`GET /api/v1/tokens` 列出自己的令牌、`DELETE /api/v1/tokens/{id}` 撤销。令牌是 `pgl_` 开头加 64 位十六进制，**明文只在创建时显示一次**，数据库里只存哈希；忘了或怀疑泄露，到后台点撤销，或者执行 `pagella token revoke <编号>`，撤销后立刻失效。权限跟账号角色一致：管理员和编辑能读写全部内容，作者只能读写自己的文章，访客和未激活账号不能用；每个令牌每分钟最多 300 次请求，超了返回 429。目前接口包括：当前账号（`GET /api/v1/me`）；文章、页面与已注册自定义类型（`/api/v1/posts`，支持 `type` 过滤、`sticky`、`status=scheduled`）及修订历史（`GET /api/v1/posts/{id}/revisions`、`POST /api/v1/posts/{id}/revisions/{rid}/restore`）；评论（`/api/v1/comments`：管理员 / 编辑可列表、改状态与正文、删除，可写角色可提交并触发通知）；媒体（`/api/v1/media`：multipart 字段 `file` 或 JSON `{"data":"<base64>"}` 上传，可改 `title / alt / caption` 与删除）；分类、标签与自定义分类法（`/api/v1/metas` 支持 `parent_id` 层级与 `GET/PATCH/DELETE /api/v1/metas/{id}`）；注册表（`GET /api/v1/types`）；用户管理（`/api/v1/users` 完整 CRUD + `POST /api/v1/users/{id}/password` 改密，仅管理员，与后台共用全部校验与守卫：至少保留一名启用管理员、不能改自己角色/停用或删除自己，改密/停用/删除即踢会话并撤销其令牌）；站点选项（`/api/v1/options`，仅管理员，只暴露 / 只允许修改后台设置页同款白名单且 `GET` 隐藏敏感键）；免登录只读公开接口（`/api/v1/public/site|posts|posts/{id}|posts/{id}/comments|metas`，只给已发布未设密码的内容、已通过评论且不回邮箱/IP/UA，草稿/密码保护一律 404，含渲染后 `html`，每 IP 每分钟 300 次）；以及插件扩展路由（`/api/v1/ext/<plugin_id>/<path>`，插件声明 `api` 能力并挂 `api.route` 钩子即可响应）；鉴权文章正文存 Markdown，返回的 JSON 里不含渲染好的 HTML（公开只读接口则同时给 `html`）；自定义字段在条目里是 `fields` 对象（名称到字符串值，创建和修改时传入 `fields` 会整体替换，传 `null` 清空，不传则保持原值）；出错时统一返回 `{"error":{"code":"…","message":"…"}}`。；0.9.8 起另有管理面全量接口（以管理员为主）：仪表盘/审计/搜索/健康、主题与插件全套（zip 用 `zip_base64`）、导航小工具、备份恢复（须密码复验）与导入导出、个人安全（改密与两步验证开关须密码复验）、修订删除，细节见 [docs/api-dev.md](docs/api-dev.md) 2.10 节；0.9.9 起个人安全另有 WebAuthn 安全密钥绑定（`GET /api/v1/profile/webauthn`、注册两步须密码复验、删除自己的凭据），见该文档 2.11 节。
 
 搬站用 `pagella import <路径>`：它会自己认出是哪种备份——Pagella 自己导出的 JSON、WordPress 导出的 WXR（`.xml`）、Typecho 的 `.dat` 备份、带 front-matter 的 Markdown 文件或整个目录。建议先用 `--dry-run` 看会导入多少条、跳过多少条，不写库；正式导入可加 `--author` 指定作者（默认第一位管理员）。已经有同 slug 文章会跳过不覆盖，同一份备份导两遍也不会出重复内容，评论的回复关系会保留。后台「工具」页也有导入框，粘贴同样几种格式的文本即可。WordPress 的图片等附件不会自动下载，需要另搬。Pagella 自己导出的 JSON 会带上自定义字段（`fields` 数组），导入时一并还原；修订历史只随数据库备份（`pagella backup` 或后台「立即备份」）保存，不进入 JSON 导出。
 
