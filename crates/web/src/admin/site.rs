@@ -21,7 +21,7 @@ const WIDGET_AREAS: &[(&str, &str, &str)] = &[
     ("sidebar", "侧栏", "首页与搜索页列表之后（页面最底部）"),
 ];
 
-fn parse_menu(text: &str) -> Result<String, String> {
+pub(crate) fn parse_menu(text: &str) -> Result<String, String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -52,7 +52,7 @@ fn parse_menu(text: &str) -> Result<String, String> {
 }
 
 /// 存储格式 → 行列表（宽松：无 `|` 的行当作只有文字）。
-fn read_rows(text: &str) -> Vec<(String, String)> {
+pub(crate) fn read_rows(text: &str) -> Vec<(String, String)> {
     text.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| match l.split_once('|') {

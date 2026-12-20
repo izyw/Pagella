@@ -153,6 +153,92 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
   https://blog.example.com/api/v1/tokens
 ```
 
+### 2.10 管理面全量接口（第二轮，0.9.8 起）
+
+管理员只用一把 API key 即可完成所有后台操作、永不打开管理界面。权限按后台矩阵分段：
+主题/插件/布局/工具/审计仅管理员；个人安全登录即可且只能管自己；仪表盘/搜索/健康任意登录角色。
+
+**仪表盘 · 审计 · 搜索 · 健康**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/dashboard` | 计数、近 7 天评论趋势、最近 8 条审计、待审评论 |
+| GET | `/api/v1/audit?action=&limit=&offset=` | 审计列表（仅管理员） |
+| GET | `/api/v1/search?q=&limit=&offset=` | 保存内容检索（仅已发布） |
+| GET | `/api/v1/health` | 与 `/healthz` 同构的健康信息 |
+
+**主题**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/themes` | 主题列表（含当前激活） |
+| POST | `/api/v1/themes` | 上传 zip：`{"zip_base64":"…"}` |
+| GET | `/api/v1/themes/{slug}` | 详情：清单元数据、设置项（含当前值/默认值）、全部文件 |
+| POST | `/api/v1/themes/{slug}/activate` | 激活（校验与后台一致，激活后重建静态页） |
+| DELETE | `/api/v1/themes/{slug}` | 删除用户主题（内置不可删、激活中不可删） |
+| GET | `/api/v1/themes/{slug}/files?f=layout.html` | 可编辑文件列表 + 当前文件内容 |
+| PUT/PATCH/POST | `/api/v1/themes/{slug}/files/{path}` | 保存文件：`{"path":"…","content":"…"}`（`path` 可含 `/`，须整段 URL 编码）。单文件单独删除到主题层删除：主题文件不能单独删除，用 `DELETE /themes/{slug}` 删整主题 |
+| GET | `/api/v1/themes/{slug}/settings` | 同主题详情中的 `settings` |
+| PUT/PATCH/POST | `/api/v1/themes/{slug}/settings` | 保存主题设置：`{"<设置key>":"<值>"}`，布尔也可直接传 `true/false`、数字传数字 |
+
+主题文件在已启用主题中保存时自动重载模板并增量重建（与后台一致）。
+
+**插件**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/plugins` | 插件列表（启用状态、钩子、权限、不可执行原因） |
+| POST | `/api/v1/plugins` | 上传 zip：`{"zip_base64":"…"}` |
+| GET | `/api/v1/plugins/{id}` | 详情（含设置项、日志路径） |
+| POST | `/api/v1/plugins/{id}/toggle` | 启停切换（与后台一致：触发生命周期钩子；写路径过滤器切换后后台重放全部内容） |
+| GET | `/api/v1/plugins/{id}/settings` | 同详情中的 `settings` |
+| PUT/PATCH/POST | `/api/v1/plugins/{id}/settings` | 保存插件设置：`{"<设置key>":"<值>"}` |
+| DELETE | `/api/v1/plugins/{id}` | 卸载用户插件（走完整卸载：生命周期/任务取消/设置清理；内置不可删） |
+| GET/POST | `/api/v1/plugins/{id}/ext/{path}` | 插件后台扩展页（`admin_page` 钩子）；路径至多两段，请求体为该扩展页入参文本，返回透传插件声明的状态码/内容类型/正文 |
+
+**导航与小工具**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/layout/menu/{name}` | 菜单项列表（`main` 页头导航；`footer`/`sidebar` 为兼容名） |
+| PUT/PATCH/POST | `/api/v1/layout/menu/{name}` | 保存菜单：`{"items":[{"label":"首页","url":"/"}]}` 或 `{"content":"文字 \| 链接\n…"}`，校验与后台一致 |
+| GET | `/api/v1/layout/widgets/{area}` | 小工具区配置（内置 id 列表、可用清单、自定义 HTML） |
+| PUT/PATCH/POST | `/api/v1/layout/widgets/{area}` | 保存：`{"widget_ids":["search"],"html":"…"}`（`html` ≤64KB） |
+
+**工具（仅管理员）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/tools/backups` | 备份列表（名称/大小/时间） |
+| GET | `/api/v1/tools/backups/{name}` | 单个备份摘要 |
+| GET | `/api/v1/tools/backups/{name}/download` | 下载备份文件（`application/octet-stream`） |
+| POST | `/api/v1/tools/backups/{name}/restore` | 恢复备份，须带 `{"password":"当前密码"}`。恢复前自动留底，留底失败即中止；恢复后清会话、重读选项/主题/插件、重建 |
+| GET | `/api/v1/tools/export` | 导出 JSON 文档（内容/分类标签/关系/评论/自定义字段） |
+| POST | `/api/v1/tools/import` | 导入：`{"data_base64":"…"}` 或 `{"data":"<正文文本>"}`（支持 Pagella JSON 导出 / WordPress WXR / Typecho .dat / Markdown）；`stem` 可选，Markdown 以此作 slug 回退 |
+| POST | `/api/v1/tools/rebuild` | 清缓存并触发全量静态重建（后台队列，不阻塞请求） |
+| POST | `/api/v1/tools/flush` | 仅清页面缓存 |
+| GET | `/api/v1/tools/check-update` | 检查更新状态说明 |
+
+**个人安全（登录即可，只能管自己）**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/profile` | 自己的资料 + 两步状态（是否启用 TOTP、待确认绑定、邮箱验证码登录开关） |
+| PUT/PATCH/POST | `/api/v1/profile` | 改显示名/邮箱/网址/时区（邮箱须含 `@`、时区须合法） |
+| POST | `/api/v1/profile/password` | 改自己密码：`{"old_password":"…","new_password":"…"}`（至少 10 位非弱口令、不能与旧密码或登录名相同）。改后当前令牌仍可用 |
+| POST | `/api/v1/profile/2fa/enable` | 开始启用 TOTP，须带 `{"password":"当前密码"}`，返回 `secret` 与 `otpauth_url` |
+| POST | `/api/v1/profile/2fa/confirm` | `{"code":"123456"}` 确认绑定，成功返回 10 个恢复码（仅此一次） |
+| POST | `/api/v1/profile/2fa/disable` | 关闭 TOTP，须带 `{"password":"当前密码"}` |
+
+**修订删除**
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| DELETE | `/api/v1/posts/{id}/revisions/{rid}` | 删除一条历史修订（页面同理：按内容类型落 `posts`/`pages` 权限段；作者只能删自己内容的修订） |
+
+全部接口与网页后台共用同一套校验、插件生命周期与重建逻辑，返回体与鉴权面错误格式一致：
+`{"error":{"code":"…","message":"…"}}`，限流每令牌每分钟 300 次。
+
 ## 3. 公开只读接口（免登录）
 
 只暴露已发布且未设访问密码的内容；草稿、隐藏、定时未到、密码保护内容一律返回 404（不泄露其存在性）。

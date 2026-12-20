@@ -215,6 +215,16 @@ async fn route(method: &Method, rest: &[&str], c: &Ctx) -> Response {
                 _ => method_not_allowed(),
             }
         }
+        ["v1", "posts", id, "revisions", rid] => {
+            let (Ok(id), Ok(rid)) = (id.parse::<i64>(), rid.parse::<i64>()) else { return not_found() };
+            if id <= 0 || rid <= 0 {
+                return not_found();
+            }
+            match method.as_str() {
+                "DELETE" => crate::api_admin::revision_delete_handler(&c.st, &c.actor.user.role, c.actor.user.id, &c.ip, id, rid).await,
+                _ => method_not_allowed(),
+            }
+        }
         ["v1", "metas"] => match method.as_str() {
             "GET" => metas_list(c).await,
             "POST" => metas_create(c).await,

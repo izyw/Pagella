@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod api;
+pub mod api_admin;
 pub mod api_ext;
 pub mod builtin;
 pub mod cache;
@@ -1568,7 +1569,9 @@ async fn root_dispatch(State(st): State<Arc<AppState>>, req: Request) -> Respons
             rest.as_slice(),
             ["v1", "tokens"] | ["v1", "tokens", _] | ["v1", "users"] | ["v1", "users", _] | ["v1", "users", _, "password"]
         );
-        if handled {
+        if api_admin::claims(&path) {
+            api_admin::dispatch(st, req).await
+        } else if handled {
             api_ext::dispatch(st, req).await
         } else {
             api::dispatch(st, req).await

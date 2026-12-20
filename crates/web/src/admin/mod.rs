@@ -3,8 +3,8 @@
 //! 后台所有响应 `Cache-Control: no-store`，CSP 带每请求 nonce，全部经过 6 环
 //! （安全头 → 会话校验 → 权限 → CSRF → 业务 → 审计）。
 
-mod content;
-mod site;
+pub(crate) mod content;
+pub(crate) mod site;
 
 use std::collections::HashMap;
 use std::sync::Arc;

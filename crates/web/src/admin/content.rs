@@ -6,7 +6,7 @@ use pagella_core::util::slugify_ascii;
 use pagella_render::{excerpt_from_html, html_hash, render_markdown, sanitize};
 
 /// 内容类型的权限分区：post 归 posts，page 归 pages，自定义类型归 posts。
-fn kind_section(kind: &str) -> &'static str {
+pub(crate) fn kind_section(kind: &str) -> &'static str {
     if kind == "page" {
         "pages"
     } else {
@@ -2374,7 +2374,7 @@ pub(super) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
 // ---------------------------------------------------------------------------
 
 /// 当前启用插件里是否存在写路径过滤器（filter.title / filter.content / filter.excerpt）。
-fn has_write_path_filter(st: &AppState) -> bool {
+pub(crate) fn has_write_path_filter(st: &AppState) -> bool {
     st.plugins.list().iter().any(|p| {
         p.enabled
             && p.hooks
@@ -2423,7 +2423,7 @@ async fn rerender_all_contents(st: &Arc<AppState>) -> usize {
 /// 顺序固定：静态页必须落在内容更新之后，否则会落盘旧内容。
 /// 审计 #7：重建尾段走静态队列（`spawn_static_rebuild` 独立线程 + 防抖），
 /// 不再在 async 任务里直跑 `rebuild_all` 占住 runtime worker 做全量渲染/压缩。
-fn spawn_plugin_change_rebuild(st: &Arc<AppState>) {
+pub(crate) fn spawn_plugin_change_rebuild(st: &Arc<AppState>) {
     let st = st.clone();
     tokio::spawn(async move {
         let n = rerender_all_contents(&st).await;
@@ -2654,7 +2654,7 @@ pub(super) async fn options_save(a: &mut Actx) -> Response {
 // 工具
 // ---------------------------------------------------------------------------
 
-fn list_backups(st: &AppState) -> Vec<(String, u64, i64)> {
+pub(crate) fn list_backups(st: &AppState) -> Vec<(String, u64, i64)> {
     let mut v: Vec<(String, u64, i64)> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(&st.backups_dir) {
         for ent in rd.flatten() {
@@ -2677,7 +2677,7 @@ fn list_backups(st: &AppState) -> Vec<(String, u64, i64)> {
     v
 }
 
-fn valid_backup_name(name: &str) -> bool {
+pub(crate) fn valid_backup_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 80
         && name.ends_with(".db")
@@ -2799,7 +2799,7 @@ pub(super) async fn tools_download(a: &Actx, name: &str) -> Response {
     a.with_cookies(resp)
 }
 
-async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String> {
+pub(crate) async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String> {
     let _guard = st.db.write().await;
     let mut conn = st.db.pool.acquire().await.map_err(|e| e.to_string())?;
     let src_str = src.display().to_string();
@@ -2909,7 +2909,7 @@ async fn restore_from(st: &AppState, src: &std::path::Path) -> Result<(), String
 }
 
 /// 恢复前留底：包住 `backup_to`，任何失败原样上抛，调用方据此中止恢复。
-async fn pre_restore_backup(db: &pagella_core::db::Db, pre: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) async fn pre_restore_backup(db: &pagella_core::db::Db, pre: &std::path::Path) -> anyhow::Result<()> {
     db.backup_to(pre).await
 }
 

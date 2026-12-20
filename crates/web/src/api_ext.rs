@@ -35,20 +35,20 @@ use crate::{client_ip_prefix, peer_ip_of_parts, AppState};
 const PUBLIC_RATE_LIMIT_PER_MIN: usize = 300;
 const ROLES: [&str; 4] = ["admin", "editor", "author", "visitor"];
 
-struct Actor {
-    user: User,
-    token: ApiToken,
+pub(crate) struct Actor {
+    pub(crate) user: User,
+    pub(crate) token: ApiToken,
 }
 
-struct Ctx {
-    st: Arc<AppState>,
-    actor: Actor,
-    ip: String,
-    query: HashMap<String, String>,
-    body: Bytes,
+pub(crate) struct Ctx {
+    pub(crate) st: Arc<AppState>,
+    pub(crate) actor: Actor,
+    pub(crate) ip: String,
+    pub(crate) query: HashMap<String, String>,
+    pub(crate) body: Bytes,
 }
 
-fn api_err(status: StatusCode, code: &str, msg: &str) -> Response {
+pub(crate) fn api_err(status: StatusCode, code: &str, msg: &str) -> Response {
     let mut resp = json_response(status, &json!({"error": {"code": code, "message": msg}}));
     if status == StatusCode::UNAUTHORIZED {
         resp.headers_mut()
@@ -60,11 +60,11 @@ fn api_err(status: StatusCode, code: &str, msg: &str) -> Response {
     resp
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     api_err(StatusCode::NOT_FOUND, "not_found", "接口或资源不存在")
 }
 
-fn method_not_allowed() -> Response {
+pub(crate) fn method_not_allowed() -> Response {
     api_err(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "该接口不支持此 HTTP 方法")
 }
 
@@ -83,7 +83,7 @@ fn valid_token_format(t: &str) -> bool {
     t.len() == 68 && t.starts_with("pgl_") && t[4..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-async fn authenticate(st: &AppState, headers: &HeaderMap) -> Result<Actor, Response> {
+pub(crate) async fn authenticate(st: &AppState, headers: &HeaderMap) -> Result<Actor, Response> {
     let Some(raw) = bearer_token(headers) else {
         return Err(api_err(
             StatusCode::UNAUTHORIZED,
@@ -116,7 +116,7 @@ async fn authenticate(st: &AppState, headers: &HeaderMap) -> Result<Actor, Respo
     Ok(Actor { user, token: tok })
 }
 
-fn json_body(c: &Ctx) -> Result<Value, Response> {
+pub(crate) fn json_body(c: &Ctx) -> Result<Value, Response> {
     if c.body.is_empty() {
         return Err(api_err(StatusCode::BAD_REQUEST, "invalid_json", "请求体为空，需要 JSON 对象"));
     }
@@ -130,25 +130,25 @@ fn json_body(c: &Ctx) -> Result<Value, Response> {
     Ok(v)
 }
 
-fn get_str(v: &Value, k: &str) -> Option<String> {
+pub(crate) fn get_str(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(|x| x.as_str()).map(|s| s.to_string())
 }
 
-fn get_i64(v: &Value, k: &str) -> Option<i64> {
+pub(crate) fn get_i64(v: &Value, k: &str) -> Option<i64> {
     v.get(k).and_then(|x| x.as_i64())
 }
 
-fn get_bool(v: &Value, k: &str) -> Option<bool> {
+pub(crate) fn get_bool(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
 }
 
-fn parse_pagination(c: &Ctx) -> (i64, i64) {
+pub(crate) fn parse_pagination(c: &Ctx) -> (i64, i64) {
     let limit = c.query.get("limit").and_then(|s| s.parse::<i64>().ok()).unwrap_or(20).clamp(1, 100);
     let offset = c.query.get("offset").and_then(|s| s.parse::<i64>().ok()).unwrap_or(0).max(0);
     (limit, offset)
 }
 
-async fn hash_password_blocking(st: &AppState, pw: String) -> Result<String, Response> {
+pub(crate) async fn hash_password_blocking(st: &AppState, pw: String) -> Result<String, Response> {
     // 与后台同一 Argon2 并发闸门，避免 API 绕过限流打满哈希资源。
     let Ok(_permit) = st.pw_sem.clone().try_acquire_owned() else {
         return Err(api_err(StatusCode::SERVICE_UNAVAILABLE, "busy", "服务繁忙，请稍后再试"));
@@ -162,7 +162,7 @@ async fn hash_password_blocking(st: &AppState, pw: String) -> Result<String, Res
     .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("密码哈希失败：{e}")))
 }
 
-async fn verify_password_blocking(st: &AppState, hash: String, pw: String) -> bool {
+pub(crate) async fn verify_password_blocking(st: &AppState, hash: String, pw: String) -> bool {
     // 与后台同一 Argon2 并发闸门，避免 API 绕过限流打满哈希资源。
     let Ok(_permit) = st.pw_sem.clone().try_acquire_owned() else {
         return false;
@@ -194,7 +194,7 @@ async fn revoke_all_tokens_of(st: &AppState, user_id: i64, except_id: i64) {
     }
 }
 
-fn user_json(u: &User) -> Value {
+pub(crate) fn user_json(u: &User) -> Value {
     json!({
         "id": u.id,
         "name": u.name,
