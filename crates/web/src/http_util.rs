@@ -11,6 +11,8 @@ use pagella_core::util::{constant_time_eq, hmac_sha256_hex, sign_cookie, verify_
 pub const SID_COOKIE: &str = "__Host-sid";
 pub const CSRF_COOKIE: &str = "__Host-csrf";
 pub const TWOFA_COOKIE: &str = "__Host-2fa";
+/// 邮箱验证码待验证凭据 cookie（与 TOTP 的 `__Host-2fa` 分离，互不通用）。
+pub const EMAIL_CODE_COOKIE: &str = "__Host-email-code";
 
 /// 解析 Cookie 请求头。
 pub fn cookie_map(headers: &HeaderMap) -> HashMap<String, String> {
@@ -257,6 +259,32 @@ pub fn verify_2fa_ticket(secret: &str, ticket: &str, now_ts: i64) -> Option<i64>
         return None;
     }
     Some(uid)
+}
+
+/// 邮箱验证码待验证凭据（绑定用户 id，5 分钟有效）。
+/// 与 TOTP 票据用不同的签名载荷前缀（`emailcode:`），两者不可互相冒充。
+pub fn make_email_code_ticket(secret: &str, uid: i64, now_ts: i64) -> String {
+    sign_cookie(secret, &format!("emailcode:{uid}:{now_ts}"))
+}
+
+pub fn verify_email_code_ticket(secret: &str, ticket: &str, now_ts: i64) -> Option<i64> {
+    let v = verify_cookie(secret, ticket)?;
+    let parts: Vec<&str> = v.split(':').collect();
+    if parts.len() != 3 || parts[0] != "emailcode" {
+        return None;
+    }
+    let uid: i64 = parts[1].parse().ok()?;
+    let ts: i64 = parts[2].parse().ok()?;
+    if now_ts - ts > 300 || ts - now_ts > 60 {
+        return None;
+    }
+    Some(uid)
+}
+
+/// 邮箱验证码的存储哈希：`HMAC(secret_key, "emailcode:{uid}:{code}")` 的 hex。
+/// 服务端只存这个哈希，不存明文；验证码本身仅存在于已发送的邮件正文与本次请求的栈上。
+pub fn email_code_hash(secret: &str, uid: i64, code: &str) -> String {
+    hmac_sha256_hex(secret.as_bytes(), format!("emailcode:{uid}:{code}").as_bytes())
 }
 
 /// 重置密码令牌：绑定 `sha256(完整口令哈希)` 摘要（审计 #6：旧版只取前 16 字符——前缀含
@@ -570,6 +598,25 @@ mod tests {
         let legacy = sign_cookie(secret, &format!("reset:7:{now}:{}", &h1[..16]));
         assert_eq!(verify_reset_token(secret, &legacy, h1, now + 10), Some(7), "旧 token 窗口内应可验");
         assert_eq!(verify_reset_token(secret, &legacy, h2_same_prefix, now + 10), Some(7), "旧口径窗口期按旧语义（前缀相同即放行）");
+    }
+
+    #[test]
+    fn email_code_ticket_and_code_hash() {
+        let secret = "aa";
+        let now = 1_800_000_000i64;
+        let t = make_email_code_ticket(secret, 7, now);
+        assert_eq!(verify_email_code_ticket(secret, &t, now + 10), Some(7));
+        assert_eq!(verify_email_code_ticket(secret, &t, now + 301), None, "5 分钟后应过期");
+        // 与 TOTP 票据不可互相冒充
+        let t2fa = make_2fa_ticket(secret, 7, now);
+        assert_eq!(verify_email_code_ticket(secret, &t2fa, now + 10), None);
+        // 验证码哈希：同一验证码+盐可复现，不同验证码/盐不一致；明文不落盘口径不含验证码本身
+        let h = email_code_hash(secret, 7, "123456");
+        assert_eq!(h.len(), 64);
+        assert_eq!(h, email_code_hash(secret, 7, "123456"));
+        assert_ne!(h, email_code_hash(secret, 7, "123457"));
+        assert_ne!(h, email_code_hash(secret, 8, "123456"));
+        assert_ne!(h, email_code_hash("bb", 7, "123456"));
     }
 
     #[test]

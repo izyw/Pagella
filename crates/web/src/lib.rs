@@ -400,6 +400,9 @@ pub struct MemState {
     pub login_fails: HashMap<String, (u32, i64)>,
     /// 2FA 启用中的待确认密钥：uid → secret。
     pub pending_2fa: HashMap<i64, String>,
+    /// 邮箱验证码登录的待验证记录：uid → (验证码 HMAC 哈希, 签发时间, 过期时间, 已错次数)。
+    /// 只存哈希、不存明文；进程重启即失效（与 pending_2fa 同口径）。
+    pub pending_email_codes: HashMap<i64, (String, i64, i64, u32)>,
 }
 
 /// 评论提交所需的最小文章信息（不随评论变动，按内容 epoch 失效）：
@@ -1006,6 +1009,9 @@ impl AppState {
                     recent.into_iter().take(4096).map(|(_, k)| k).collect();
                 g.login_fails.retain(|k, _| keep.contains(k));
             }
+        }
+        if !g.pending_email_codes.is_empty() {
+            g.pending_email_codes.retain(|_, (_, _, exp, _)| *exp > t);
         }
     }
 

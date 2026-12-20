@@ -94,6 +94,10 @@ pub struct SecurityConfig {
     pub argon2_parallelism: u32,
     /// 全局同时进行的 argon2 口令校验/哈希上限（防并发放大：每次校验占用数十 MB 内存与数百 ms CPU）。
     pub argon2_max_concurrency: usize,
+    /// 密码登录后是否要求邮箱验证码（第二因子）且未启用 TOTP 时触发。
+    /// 默认 false：升级不改变现有登录行为；开启后还要求用户邮箱非空且 SMTP 已配置，
+    /// 任一不满足时登录按「无法完成第二步」失败关闭（不降级为仅密码），详见部署文档。
+    pub login_email_code: bool,
     pub secret_key: String,
 }
 
@@ -203,6 +207,7 @@ impl Default for SecurityConfig {
             argon2_iterations: 3,
             argon2_parallelism: 4,
             argon2_max_concurrency: 2,
+            login_email_code: false,
             secret_key: String::new(),
         }
     }
@@ -396,6 +401,7 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
             "argon2_iterations",
             "argon2_parallelism",
             "argon2_max_concurrency",
+            "login_email_code",
             "secret_key",
         ],
     ),

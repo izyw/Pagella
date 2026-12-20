@@ -17,9 +17,9 @@ use serde_json::json;
 use pagella_core::models::User;
 use pagella_core::repo;
 use pagella_core::util::{
-    base32_decode, fmt_local, now, password_hash, password_is_weak, password_verify, random_hex, sha256_hex,
-    totp_new_secret, totp_otpauth_url, totp_secret_decrypt, totp_secret_needs_upgrade, totp_verify,
-    totp_verify_step, tz_parse,
+    base32_decode, constant_time_eq, fmt_local, now, password_hash, password_is_weak, password_verify, random_bytes,
+    random_hex, sha256_hex, totp_new_secret, totp_otpauth_url, totp_secret_decrypt, totp_secret_needs_upgrade,
+    totp_verify, totp_verify_step, tz_parse,
 };
 use pagella_core::version::APP_VERSION;
 
@@ -382,7 +382,7 @@ pub(crate) fn parse_datetime_local(s: &str, tz_name: &str) -> Option<i64> {
 fn is_auth_route(method: &Method, rest: &[String]) -> bool {
     let r: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     match (method.as_str(), r.as_slice()) {
-        (_, ["login"]) | (_, ["2fa"]) | (_, ["forgot"]) | (_, ["reset"]) => true,
+        (_, ["login"]) | (_, ["2fa"]) | (_, ["email-code"]) | (_, ["forgot"]) | (_, ["reset"]) => true,
         _ => false,
     }
 }
@@ -481,6 +481,8 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         ("POST", ["login"]) => login_submit(&mut a).await,
         ("GET", ["2fa"]) => twofa_page(&a),
         ("POST", ["2fa"]) => twofa_submit(&mut a).await,
+        ("GET", ["email-code"]) => email_code_page(&a),
+        ("POST", ["email-code"]) => email_code_submit(&mut a).await,
         ("GET", ["forgot"]) => forgot_page(&a),
         ("POST", ["forgot"]) => forgot_submit(&mut a).await,
         ("GET", ["reset"]) => reset_page(&a),
@@ -679,6 +681,7 @@ fn login_page(a: &Actx) -> Response {
         "2" => "<p class=\"flash err\">失败次数过多，已临时锁定 15 分钟。</p>",
         "3" => "<p class=\"flash err\">表单校验失败，请重试。</p>",
         "4" => "<p class=\"flash err\">服务繁忙，请稍后再试。</p>",
+        "5" => "<p class=\"flash err\">登录第二步不可用：本站要求邮箱验证码登录，但未配置 SMTP 或账号未填邮箱。请联系管理员处理。</p>",
         "denied" => {
             let r = a.query.get("r").map(|s| s.as_str()).unwrap_or("").trim().chars().take(100).collect::<String>();
             if r.is_empty() {
@@ -937,6 +940,58 @@ async fn login_submit(a: &mut Actx) -> Response {
         a.set_cookies.push(set_cookie(TWOFA_COOKIE, &ticket, Some(300), true));
         return a.redirect("/admin/2fa");
     }
+    if a.st.cfg.security.login_email_code {
+        // 邮箱验证码第二步：密码已通过。失败关闭——邮箱为空或 SMTP 未配置直接拒绝，
+        // 不降级为仅密码登录，也不把验证码显示在页面上（那等于没有第二步）。
+        let mail_ok = !user.mail.trim().is_empty()
+            && user.mail.contains('@')
+            && !a.st.cfg.mail.smtp_host.trim().is_empty();
+        if !mail_ok {
+            let _ = repo::audit(&a.st.db, user.id, "login.failed", &user.name, &a.ip, "邮箱验证码不可用（邮箱为空或 SMTP 未配置）").await;
+            emit_login_failed(a, &user.name, "email_code_unavailable").await;
+            return a.redirect("/admin/login?e=5");
+        }
+        // 重发冷却：60 秒内只允许签发一次（以现有记录的签发时间为准），防邮件轰炸。
+        let (limited, code) = {
+            let t = now();
+            let mut g = a.st.mem.lock().unwrap_or_else(|e| e.into_inner());
+            let limited = g
+                .pending_email_codes
+                .get(&user.id)
+                .map(|(_, issued, _, _)| t - *issued < 60)
+                .unwrap_or(false);
+            if limited {
+                (true, String::new())
+            } else {
+                let b = random_bytes(4);
+                let n = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) % 1_000_000;
+                let code = format!("{n:06}");
+                let hash = email_code_hash(&a.st.cfg.security.secret_key, user.id, &code);
+                g.pending_email_codes.insert(user.id, (hash, t, t + 600, 0));
+                (false, code)
+            }
+        };
+        if limited {
+            return a.redirect("/admin/email-code?e=2");
+        }
+        let site_name = a.st.site_opts().get_or("site_name", "Pagella");
+        let subject = format!("[{site_name}] 登录验证码");
+        let body_text = format!(
+            "你好 {}：\n\n你的登录验证码是：{code}\n\n10 分钟内有效。如非本人操作，请立即修改密码并检查账号安全。\n",
+            user.name
+        );
+        if let Err(e) = pagella_core::mail::send(&a.st.cfg.mail, &user.mail, &subject, &body_text).await {
+            a.st.mem.lock().unwrap_or_else(|e| e.into_inner()).pending_email_codes.remove(&user.id);
+            tracing::warn!("发送登录验证码失败：{e}");
+            let _ = repo::audit(&a.st.db, user.id, "login.failed", &user.name, &a.ip, "邮箱验证码发送失败").await;
+            emit_login_failed(a, &user.name, "email_code_send_failed").await;
+            return a.redirect("/admin/login?e=5");
+        }
+        let _ = repo::audit(&a.st.db, user.id, "login.email_code_issued", &user.name, &a.ip, "已发送邮箱验证码").await;
+        let ticket = make_email_code_ticket(&a.st.cfg.security.secret_key, user.id, now());
+        a.set_cookies.push(set_cookie(EMAIL_CODE_COOKIE, &ticket, Some(300), true));
+        return a.redirect("/admin/email-code");
+    }
     let (_id_hash, cookie) = match issue_session(&a.st, user.id, &a.ip, &ua, "password").await {
         Ok(v) => v,
         Err(reason) => {
@@ -1036,6 +1091,100 @@ async fn twofa_submit(a: &mut Actx) -> Response {
     a.set_cookies.push(clear_cookie(TWOFA_COOKIE));
     let _ = repo::user_touch_login(&a.st.db, uid).await;
     let _ = repo::audit(&a.st.db, uid, "login.success", &user.name, &a.ip, "2FA 登录").await;
+    a.st
+        .plugins
+        .run_action(
+            "action.user.login",
+            &a.st.db,
+            &json!({"user_id": uid, "name": user.name, "ip_prefix": a.ip}).to_string(),
+        )
+        .await;
+    a.redirect("/admin")
+}
+
+fn email_code_page(a: &Actx) -> Response {
+    let e = a.query.get("e").map(|s| s.as_str()).unwrap_or("");
+    let err = match e {
+        "1" => "<p class=\"flash err\">验证码不正确或已过期。</p>",
+        "2" => "<p class=\"flash err\">验证码发送太频繁，请等待 60 秒后再重新登录获取新码。</p>",
+        _ => "",
+    };
+    let body = format!(
+        "{err}<p class=\"muted\">验证码已发送到你的邮箱，10 分钟内有效。请输入邮件中的 6 位验证码。</p><form method=\"post\" action=\"/admin/email-code\" class=\"form stack\">{csrf}<label>验证码<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required autofocus></label><button class=\"btn primary\" type=\"submit\">验证并登录</button></form><p class=\"muted small\"><a href=\"/admin/login\">返回登录</a></p>",
+        csrf = a.form_hidden()
+    );
+    a.auth_page("邮箱验证码", &body)
+}
+
+async fn email_code_submit(a: &mut Actx) -> Response {
+    let form = a.form();
+    if !a.verify_post_csrf(&form) {
+        return a.redirect("/admin/email-code?e=1");
+    }
+    let Some(ticket) = cookie_value(&a.headers, EMAIL_CODE_COOKIE) else {
+        return a.redirect("/admin/login");
+    };
+    let Some(uid) = verify_email_code_ticket(&a.st.cfg.security.secret_key, &ticket, now()) else {
+        return a.redirect("/admin/login");
+    };
+    if !a.st.rate_limit(&format!("email-code:{uid}"), 10, 900) {
+        return a.redirect("/admin/login?e=2");
+    }
+    let Some(user) = repo::user_by_id(&a.st.db, uid).await.ok().flatten() else {
+        return a.redirect("/admin/login");
+    };
+    if user.activated == 0 || user.role == "visitor" || user.totp_enabled != 0 {
+        return a.redirect("/admin/login");
+    }
+    let code = form.get("code").map(|s| s.trim().to_string()).unwrap_or_default();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return a.redirect("/admin/email-code?e=1");
+    }
+    let expect = email_code_hash(&a.st.cfg.security.secret_key, uid, &code);
+    // 在锁内完成比对、计数与作废：错满 5 次烧毁本码；对则一次性移除（防重放）。
+    let outcome = {
+        let t = now();
+        let mut g = a.st.mem.lock().unwrap_or_else(|e| e.into_inner());
+        match g.pending_email_codes.get_mut(&uid) {
+            None => 0u8, // 无待验证记录（已过期被清理/未签发）
+            Some((hash, _, exp, tries)) => {
+                if *exp <= t {
+                    g.pending_email_codes.remove(&uid);
+                    0
+                } else if constant_time_eq(hash.as_bytes(), expect.as_bytes()) {
+                    g.pending_email_codes.remove(&uid);
+                    2 // 成功（用后即焚后置位在锁外处理，见下方 remove 幂等）
+                } else {
+                    *tries += 1;
+                    if *tries >= 5 {
+                        g.pending_email_codes.remove(&uid);
+                        0
+                    } else {
+                        1
+                    }
+                }
+            }
+        }
+    };
+    if outcome != 2 {
+        let _ = repo::audit(&a.st.db, uid, "login.failed", &user.name, &a.ip, "邮箱验证码验证失败").await;
+        emit_login_failed(a, &user.name, "email_code_failed").await;
+        return a.redirect("/admin/email-code?e=1");
+    }
+    let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let (_h, cookie) = match issue_session(&a.st, uid, &a.ip, &ua, "email_code").await {
+        Ok(v) => v,
+        Err(reason) => {
+            let _ = repo::audit(&a.st.db, uid, "login.denied", &user.name, &a.ip, &reason).await;
+            emit_login_failed(a, &user.name, "denied").await;
+            let qs = encode_query(&[("e", "denied"), ("r", &reason)]);
+            return a.redirect(&format!("/admin/login?{qs}"));
+        }
+    };
+    a.set_cookies.push(cookie);
+    a.set_cookies.push(clear_cookie(EMAIL_CODE_COOKIE));
+    let _ = repo::user_touch_login(&a.st.db, uid).await;
+    let _ = repo::audit(&a.st.db, uid, "login.success", &user.name, &a.ip, "邮箱验证码登录").await;
     a.st
         .plugins
         .run_action(
@@ -1656,7 +1805,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
             "<label class=\"field\"><span class=\"fl\">确认新密码</span><input type=\"password\" name=\"new2\" autocomplete=\"new-password\" minlength=\"10\" required></label>",
             "</div><div class=\"form-actions\"><button class=\"btn\" type=\"submit\">修改密码</button></div></form></section>",
             "<section class=\"sec\" id=\"sec-2fa\" aria-labelledby=\"h-2fa\">",
-            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-2fa\"><span class=\"sec-no\">03</span>两步验证（TOTP）</h2></div></div>",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-2fa\"><span class=\"sec-no\">03</span>两步验证（TOTP）</h2><p class=\"sec-desc\">{email_code_hint}</p></div></div>",
             "{totp_html}</section>",
             "<section class=\"sec\" id=\"sec-tokens\" aria-labelledby=\"h-tokens\">",
             "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-tokens\"><span class=\"sec-no\">04</span>API 令牌</h2></div></div>",
@@ -1684,6 +1833,15 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
         utz = esc(&user.timezone),
         role = esc(&user.role),
         totp_html = totp_html,
+        email_code_hint = if a.st.cfg.security.login_email_code {
+            if user.totp_enabled != 0 {
+                "本站已开启邮箱验证码登录，但你已启用 TOTP，登录时优先使用 TOTP。"
+            } else {
+                "本站已开启邮箱验证码登录：密码通过后会向你的邮箱发送 6 位验证码（10 分钟有效）。"
+            }
+        } else {
+            "邮箱验证码登录未开启（config.security.login_email_code=false）：未启用 TOTP 时仅需密码登录。"
+        },
         tokens_html = tokens_html,
         tz = esc(&tz),
     );
