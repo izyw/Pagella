@@ -382,7 +382,8 @@ pub(crate) fn parse_datetime_local(s: &str, tz_name: &str) -> Option<i64> {
 fn is_auth_route(method: &Method, rest: &[String]) -> bool {
     let r: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
     match (method.as_str(), r.as_slice()) {
-        (_, ["login"]) | (_, ["2fa"]) | (_, ["email-code"]) | (_, ["forgot"]) | (_, ["reset"]) => true,
+        (_, ["login"]) | (_, ["2fa"]) | (_, ["email-code"]) | (_, ["forgot"]) | (_, ["reset"])
+        | (_, ["webauthn"]) | (_, ["webauthn", "begin"]) | (_, ["webauthn", "finish"]) => true,
         _ => false,
     }
 }
@@ -483,6 +484,9 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         ("POST", ["2fa"]) => twofa_submit(&mut a).await,
         ("GET", ["email-code"]) => email_code_page(&a),
         ("POST", ["email-code"]) => email_code_submit(&mut a).await,
+        ("GET", ["webauthn"]) => webauthn_login_page(&a),
+        ("GET", ["webauthn", "begin"]) => webauthn_login_begin(&mut a).await,
+        ("POST", ["webauthn", "finish"]) => webauthn_login_finish(&mut a).await,
         ("GET", ["forgot"]) => forgot_page(&a),
         ("POST", ["forgot"]) => forgot_submit(&mut a).await,
         ("GET", ["reset"]) => reset_page(&a),
@@ -657,6 +661,9 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
             Ok(n) => token_revoke_post(&mut a, n).await,
             Err(_) => not_found(&a),
         },
+        ("POST", ["profile", "webauthn", "register-begin"]) => webauthn_register_begin(&mut a).await,
+        ("POST", ["profile", "webauthn", "register-finish"]) => webauthn_register_finish(&mut a).await,
+        ("POST", ["profile", "webauthn", "delete"]) => webauthn_delete_post(&mut a).await,
         ("POST", ["2fa", "enable"]) => twofa_enable_post(&mut a).await,
         ("POST", ["2fa", "confirm"]) => twofa_confirm_post(&mut a).await,
         ("POST", ["2fa", "disable"]) => twofa_disable_post(&mut a).await,
@@ -693,7 +700,7 @@ fn login_page(a: &Actx) -> Response {
         _ => "",
     };
     let body = format!(
-        "{err}<form method=\"post\" action=\"/admin/login\" class=\"form stack\">{csrf}<label>用户名或邮箱<input name=\"username\" autocomplete=\"username\" required autofocus></label><label>密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn primary\" type=\"submit\">登录</button></form><p class=\"muted small\"><a href=\"/admin/forgot\">忘记密码？</a></p>"
+        "{err}<form method=\"post\" action=\"/admin/login\" class=\"form stack\">{csrf}<label>用户名或邮箱<input name=\"username\" autocomplete=\"username\" required autofocus></label><label>密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn primary\" type=\"submit\">登录</button></form><p class=\"muted small\"><a href=\"/admin/forgot\">忘记密码？</a> · <a href=\"/admin/webauthn\">用安全密钥登录</a>（无密码，仅已绑定账号）</p>"
     ,
         err = err,
         csrf = a.form_hidden(),
@@ -939,6 +946,14 @@ async fn login_submit(a: &mut Actx) -> Response {
         let ticket = make_2fa_ticket(&a.st.cfg.security.secret_key, user.id, now());
         a.set_cookies.push(set_cookie(TWOFA_COOKIE, &ticket, Some(300), true));
         return a.redirect("/admin/2fa");
+    }
+    if crate::webauthn::user_has_credentials(&a.st, user.id).await {
+        // 已绑定安全密钥：先做 WebAuthn 第二步（页面 /admin/webauthn 经 JS 取挑战）。
+        // 用独立 cookie（WA_COOKIE）+ 专用票据（webauthn: 前缀）记住“密码已通过”的 uid（5 分钟），
+        // 与 TOTP/邮箱验证码票据载荷隔离、不可互相冒充。
+        let ticket = make_webauthn_ticket(&a.st.cfg.security.secret_key, user.id, now());
+        a.set_cookies.push(set_cookie(crate::webauthn::WA_COOKIE, &ticket, Some(300), true));
+        return a.redirect("/admin/webauthn");
     }
     if a.st.cfg.security.login_email_code {
         // 邮箱验证码第二步：密码已通过。失败关闭——邮箱为空或 SMTP 未配置直接拒绝，
@@ -1711,6 +1726,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
             a.form_hidden()
         )
     };
+    let wa_html = crate::webauthn::profile_section(a, user.id).await;
     let tz = a.tz();
     // ---- API 令牌 ----
     let new_token_html = match new_token {
@@ -1807,6 +1823,9 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
             "<section class=\"sec\" id=\"sec-2fa\" aria-labelledby=\"h-2fa\">",
             "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-2fa\"><span class=\"sec-no\">03</span>两步验证（TOTP）</h2><p class=\"sec-desc\">{email_code_hint}</p></div></div>",
             "{totp_html}</section>",
+            "<section class=\"sec\" id=\"sec-webauthn\" aria-labelledby=\"h-webauthn\">",
+            "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-webauthn\"><span class=\"sec-no\">03.5</span>安全密钥（WebAuthn）</h2></div></div>",
+            "{wa_html}</section>",
             "<section class=\"sec\" id=\"sec-tokens\" aria-labelledby=\"h-tokens\">",
             "<div class=\"sec-head\"><div><h2 class=\"sec-title\" id=\"h-tokens\"><span class=\"sec-no\">04</span>API 令牌</h2></div></div>",
             "{tokens_html}</section>",
@@ -1818,7 +1837,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
             "<dl class=\"kv\"><dt>邮箱</dt><dd>{mail}</dd><dt>个人网址</dt><dd>{url_text}</dd><dt>时区</dt><dd>{utz}</dd><dt>站点时区</dt><dd>{tz}</dd></dl>",
             "<form method=\"post\" action=\"/admin/logout\">{csrf}<button class=\"btn ghost sm\" type=\"submit\">退出登录</button></form></div>",
             "<div class=\"rail-box\"><p class=\"rail-label\">本页目录</p>",
-            "<nav class=\"set-nav\" aria-label=\"本页目录\"><a href=\"#sec-basic\"><span>01</span>基本资料</a><a href=\"#sec-password\"><span>02</span>修改密码</a><a href=\"#sec-2fa\"><span>03</span>两步验证</a><a href=\"#sec-tokens\"><span>04</span>API 令牌</a></nav>",
+            "<nav class=\"set-nav\" aria-label=\"本页目录\"><a href=\"#sec-basic\"><span>01</span>基本资料</a><a href=\"#sec-password\"><span>02</span>修改密码</a><a href=\"#sec-2fa\"><span>03</span>两步验证</a><a href=\"#sec-webauthn\"><span>03.5</span>安全密钥</a><a href=\"#sec-tokens\"><span>04</span>API 令牌</a></nav>",
             "<p class=\"rail-tip\">令牌明文只在创建时显示一次；无法查看时请撤销后重建。</p></div>",
             "</aside></div>",
         ),
@@ -1833,6 +1852,7 @@ async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_token: Option<&
         utz = esc(&user.timezone),
         role = esc(&user.role),
         totp_html = totp_html,
+        wa_html = wa_html,
         email_code_hint = if a.st.cfg.security.login_email_code {
             if user.totp_enabled != 0 {
                 "本站已开启邮箱验证码登录，但你已启用 TOTP，登录时优先使用 TOTP。"
@@ -1920,6 +1940,188 @@ async fn profile_password(a: &mut Actx) -> Response {
     emit_user_updated(a, user.id, &["password"]).await;
     a.audit("user.password", &user.name, "自行修改密码").await;
     a.redirect("/admin/profile?m=saved")
+}
+
+
+// ---------------------------------------------------------------------------
+// WebAuthn（安全密钥）：注册 / 删除 / 登录第二步
+// ---------------------------------------------------------------------------
+// 命名空间 /admin/webauthn*；核心逻辑在 crate::webauthn（RP 构造、校验、落库）。
+// 注册与删除需已登录会话 + CSRF（dispatch 已对非认证 POST 统一校验）。
+// 登录第二步走独立 cookie（WA_COOKIE）绑定 uid，挑战状态只在进程内存。
+
+fn wa_json_resp(a: &Actx, status: StatusCode, v: &serde_json::Value) -> Response {
+    a.with_cookies(json_response(status, v))
+}
+
+fn wa_err(a: &Actx, status: StatusCode, msg: &str) -> Response {
+    wa_json_resp(a, status, &json!({"error": msg, "ok": false}))
+}
+
+async fn webauthn_register_begin(a: &mut Actx) -> Response {
+    let Some(user) = a.user().cloned() else {
+        return wa_err(a, StatusCode::UNAUTHORIZED, "未登录");
+    };
+    let form = a.form();
+    let pw = a.f(&form, "password");
+    let hash = user.password_hash.clone();
+    let Some(ok) = argon2_run(&a.st, move || password_verify(&hash, &pw)).await else {
+        return wa_err(a, StatusCode::SERVICE_UNAVAILABLE, "服务繁忙，请稍后再试");
+    };
+    if !ok {
+        return wa_err(a, StatusCode::FORBIDDEN, "密码不正确");
+    }
+    match crate::webauthn::register_begin(a, user.id).await {
+        Ok(v) => wa_json_resp(a, StatusCode::OK, &v),
+        Err(e) => wa_err(a, StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn webauthn_register_finish(a: &mut Actx) -> Response {
+    let Some(user) = a.user().cloned() else {
+        return wa_err(a, StatusCode::UNAUTHORIZED, "未登录");
+    };
+    let form = a.form();
+    let label = a.f(&form, "label");
+    let raw = a.f(&form, "credential");
+    let cred: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return wa_err(a, StatusCode::BAD_REQUEST, &format!("凭据 JSON 解析失败：{e}")),
+    };
+    match crate::webauthn::register_finish(a, user.id, &label, &cred).await {
+        Ok(cid) => {
+            a.audit("user.webauthn.register", &user.name, &format!("cred={cid}")).await;
+            wa_json_resp(a, StatusCode::OK, &json!({"ok": true, "cred_id": cid}))
+        }
+        Err(e) => wa_err(a, StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn webauthn_delete_post(a: &mut Actx) -> Response {
+    let Some(user) = a.user().cloned() else {
+        return a.redirect("/admin/login");
+    };
+    let form = a.form();
+    let id = a.f(&form, "id").parse::<i64>().unwrap_or(0);
+    if id > 0 && crate::webauthn::delete_credential(a, user.id, id).await {
+        a.audit("user.webauthn.delete", &user.name, &format!("cred_row={id}")).await;
+    }
+    a.redirect("/admin/profile#sec-webauthn")
+}
+
+fn webauthn_login_page(a: &Actx) -> Response {
+    let e = a.query.get("e").map(|s| s.as_str()).unwrap_or("");
+    let err = match e {
+        "1" => "<p class=\"flash err\">安全密钥验证失败或已过期，请确认密钥与账号匹配后重试。</p>",
+        _ => "",
+    };
+    let body = format!(
+        concat!(
+            "{err}<p class=\"muted\">请触碰你的安全密钥（YubiKey）或使用指纹 / 面容。若浏览器没有弹出，请确认已在个人资料页绑定过安全密钥，并使用 https 站点地址访问。</p>",
+            "<form id=\"wa-login-form\" class=\"form stack\" method=\"post\" action=\"/admin/webauthn/finish\">",
+            "{csrf}",
+            "<button class=\"btn primary\" type=\"submit\" id=\"wa-login-btn\">使用安全密钥登录</button></form>",
+            "<p class=\"muted small\" id=\"wa-login-msg\" role=\"status\"></p>",
+            "<p class=\"muted small\"><a href=\"/admin/login\">返回密码登录</a></p>",
+            "<script nonce=\"{nonce}\">",
+            "document.getElementById('wa-login-form').addEventListener('submit', async (ev) => {{",
+            "  ev.preventDefault();",
+            "  const msg = document.getElementById('wa-login-msg'); const btn = document.getElementById('wa-login-btn');",
+            "  msg.textContent = '正在调起安全密钥…'; btn.disabled = true;",
+            "  try {{",
+            "    const r = await fetch('/admin/webauthn/begin'); const opts = await r.json();",
+            "    if (!r.ok) throw new Error(opts.error || '获取挑战失败');",
+            "    const b64d2 = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '=')), (c) => c.charCodeAt(0));",
+            "    const b64e2 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/[+]/g, '-').replace(/[/]/g, '_').replace(/=+$/, '');",
+            "    if (opts.challenge) opts.challenge = b64d2(opts.challenge);",
+            "    (opts.allowCredentials || []).forEach((c) => {{ if (c.id) c.id = b64d2(c.id); }});",
+            "    const assertion = await navigator.credentials.get({{publicKey: opts}});",
+            "    const assertionJson = {{ id: assertion.id, rawId: b64e2(assertion.rawId), type: assertion.type, response: {{ authenticatorData: b64e2(assertion.response.authenticatorData), clientDataJSON: b64e2(assertion.response.clientDataJSON), signature: b64e2(assertion.response.signature), userHandle: assertion.response.userHandle ? b64e2(assertion.response.userHandle) : null }} }};",
+            "    const fd = new FormData(ev.target); fd.set('assertion', JSON.stringify(assertionJson));",
+            "    const rf = await fetch('/admin/webauthn/finish', {{method:'POST', body: fd}});",
+            "    const out = await rf.json().catch(() => ({{}}));",
+            "    if (rf.redirected) {{ location.href = rf.url; return; }}",
+            "    if (!rf.ok) throw new Error(out.error || '验证失败');",
+            "    location.href = '/admin';",
+            "  }} catch (err2) {{ msg.textContent = '验证失败：' + err2.message; btn.disabled = false; }}",
+            "}});",
+            "</script>",
+        ),
+        err = err,
+        csrf = a.form_hidden(),
+        nonce = a.nonce,
+    );
+    a.auth_page("安全密钥登录", &body)
+}
+
+fn wa_bound_uid(a: &Actx) -> Option<i64> {
+    let ticket = cookie_value(&a.headers, crate::webauthn::WA_COOKIE)?;
+    verify_webauthn_ticket(&a.st.cfg.security.secret_key, &ticket, now())
+}
+
+async fn webauthn_login_begin(a: &mut Actx) -> Response {
+    // 绑定 uid 来自密码通过后签发的 WA_COOKIE；无票据则按“无密码直接登录”处理：
+    // 当前版本要求先有票据（即先输密码），未绑定者返回明确错误，避免枚举。
+    let Some(uid) = wa_bound_uid(a) else {
+        return wa_err(a, StatusCode::UNAUTHORIZED, "请先用密码登录，再验证安全密钥；或在个人资料页绑定安全密钥");
+    };
+    if !a.st.rate_limit(&format!("wa-login:{uid}"), 10, 900) {
+        return wa_err(a, StatusCode::TOO_MANY_REQUESTS, "尝试过于频繁，请稍后再试");
+    }
+    match crate::webauthn::auth_begin(a, Some(uid)).await {
+        Ok((v, sid)) => {
+            a.set_cookies.push(set_cookie(crate::webauthn::WA_COOKIE, &sid, Some(300), true));
+            wa_json_resp(a, StatusCode::OK, &v)
+        }
+        Err(e) => wa_err(a, StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn webauthn_login_finish(a: &mut Actx) -> Response {
+    let form = a.form();
+    if !a.verify_post_csrf(&form) {
+        return wa_err(a, StatusCode::FORBIDDEN, "表单校验失败，请返回并刷新页面后重试");
+    }
+    let Some(sid) = cookie_value(&a.headers, crate::webauthn::WA_COOKIE) else {
+        return wa_err(a, StatusCode::UNAUTHORIZED, "安全密钥验证已过期，请重新登录");
+    };
+    let raw = a.f(&form, "assertion");
+    let assertion: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return wa_err(a, StatusCode::BAD_REQUEST, &format!("断言 JSON 解析失败：{e}")),
+    };
+    match crate::webauthn::auth_finish(a, &sid, &assertion).await {
+        Ok((uid, _row_id)) => {
+            let Some(user) = repo::user_by_id(&a.st.db, uid).await.ok().flatten() else {
+                return wa_err(a, StatusCode::UNAUTHORIZED, "账号不存在");
+            };
+            if user.activated == 0 || user.role == "visitor" {
+                return wa_err(a, StatusCode::FORBIDDEN, "账号未激活或无后台权限");
+            }
+            let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let (_h, cookie) = match issue_session(&a.st, uid, &a.ip, &ua, "webauthn").await {
+                Ok(v) => v,
+                Err(reason) => return wa_err(a, StatusCode::FORBIDDEN, &reason),
+            };
+            a.set_cookies.push(cookie);
+            a.set_cookies.push(clear_cookie(crate::webauthn::WA_COOKIE));
+            let _ = repo::user_touch_login(&a.st.db, uid).await;
+            let _ = repo::audit(&a.st.db, uid, "login.success", &user.name, &a.ip, "安全密钥登录").await;
+            a.st.plugins
+                .run_action(
+                    "action.user.login",
+                    &a.st.db,
+                    &json!({"user_id": uid, "name": user.name, "ip_prefix": a.ip}).to_string(),
+                )
+                .await;
+            // fetch 跟随重定向后页面 JS 跳 /admin；此处给 JSON 兜底。
+            wa_json_resp(a, StatusCode::OK, &json!({"ok": true, "redirect": "/admin"}))
+        }
+        Err(e) => {
+            let _ = repo::audit(&a.st.db, 0, "login.failed", "webauthn", &a.ip, &e).await;
+            wa_err(a, StatusCode::UNAUTHORIZED, &e)
+        }
+    }
 }
 
 async fn twofa_enable_post(a: &mut Actx) -> Response {

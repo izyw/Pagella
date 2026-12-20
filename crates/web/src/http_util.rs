@@ -281,6 +281,27 @@ pub fn verify_email_code_ticket(secret: &str, ticket: &str, now_ts: i64) -> Opti
     Some(uid)
 }
 
+/// WebAuthn 待验证凭据（绑定用户 id，5 分钟有效）。
+/// 与 TOTP（`2fa:`）/邮箱验证码（`emailcode:`）用不同的签名载荷前缀，三者不可互相冒充；
+/// WebAuthn 有自己的 cookie（`__Host-webauthn`），密码通过后才签发本票据。
+pub fn make_webauthn_ticket(secret: &str, uid: i64, now_ts: i64) -> String {
+    sign_cookie(secret, &format!("webauthn:{uid}:{now_ts}"))
+}
+
+pub fn verify_webauthn_ticket(secret: &str, ticket: &str, now_ts: i64) -> Option<i64> {
+    let v = verify_cookie(secret, ticket)?;
+    let parts: Vec<&str> = v.split(':').collect();
+    if parts.len() != 3 || parts[0] != "webauthn" {
+        return None;
+    }
+    let uid: i64 = parts[1].parse().ok()?;
+    let ts: i64 = parts[2].parse().ok()?;
+    if now_ts - ts > 300 || ts - now_ts > 60 {
+        return None;
+    }
+    Some(uid)
+}
+
 /// 邮箱验证码的存储哈希：`HMAC(secret_key, "emailcode:{uid}:{code}")` 的 hex。
 /// 服务端只存这个哈希，不存明文；验证码本身仅存在于已发送的邮件正文与本次请求的栈上。
 pub fn email_code_hash(secret: &str, uid: i64, code: &str) -> String {
@@ -610,6 +631,13 @@ mod tests {
         // 与 TOTP 票据不可互相冒充
         let t2fa = make_2fa_ticket(secret, 7, now);
         assert_eq!(verify_email_code_ticket(secret, &t2fa, now + 10), None);
+        // WebAuthn 票据与另两者互不可冒充
+        let twa = make_webauthn_ticket(secret, 7, now);
+        assert_eq!(verify_webauthn_ticket(secret, &twa, now + 10), Some(7));
+        assert_eq!(verify_webauthn_ticket(secret, &twa, now + 301), None);
+        assert_eq!(verify_webauthn_ticket(secret, &t2fa, now + 10), None);
+        assert_eq!(verify_2fa_ticket(secret, &twa, now + 10), None);
+        assert_eq!(verify_email_code_ticket(secret, &twa, now + 10), None);
         // 验证码哈希：同一验证码+盐可复现，不同验证码/盐不一致；明文不落盘口径不含验证码本身
         let h = email_code_hash(secret, 7, "123456");
         assert_eq!(h.len(), 64);

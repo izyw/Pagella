@@ -34,6 +34,7 @@ image = { workspace = true }
 zip = { workspace = true }
 percent-encoding = "2"
 libmimalloc-sys = { workspace = true }
+webauthn-rs = { version = "0.6.3", features = ["danger-allow-state-serialisation"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

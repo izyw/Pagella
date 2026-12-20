@@ -239,6 +239,17 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
 全部接口与网页后台共用同一套校验、插件生命周期与重建逻辑，返回体与鉴权面错误格式一致：
 `{"error":{"code":"…","message":"…"}}`，限流每令牌每分钟 300 次。
 
+### 2.11 安全密钥（WebAuthn，0.9.9 起，需当前令牌且只能管自己）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/profile/webauthn` | 列出自己绑定的安全密钥（id、凭据 ID、名称、transports、绑定/最近使用时间） |
+| POST | `/api/v1/profile/webauthn/register-begin` | 开始绑定：`{"password":"当前密码","label":"可选名称"}`，返回浏览器 `navigator.credentials.create({publicKey})` 的 options（challenge/user.id 为 base64url 串，前端转 Uint8Array） |
+| POST | `/api/v1/profile/webauthn/register-finish` | 完成绑定：`{"label":"…","credential":{浏览器 attestation 的 JSON}}` |
+| POST / DELETE | `/api/v1/profile/webauthn/{id}/delete` | 删除自己的一枚凭据（id 为列表中的行 id） |
+
+凭据私钥从不离开认证器，服务端只存公钥与签名计数器；同一凭据不能重复绑定到别的账号。
+
 ## 3. 公开只读接口（免登录）
 
 只暴露已发布且未设访问密码的内容；草稿、隐藏、定时未到、密码保护内容一律返回 404（不泄露其存在性）。
@@ -311,7 +322,14 @@ print(status, feed["total"], [p["title"] for p in feed["items"]])
 
 1. **TOTP（优先）**：用户在「个人资料 → 两步验证」启用后，密码通过即跳 `/admin/2fa`，
    输入身份验证器 APP 的 6 位动态码或一次性恢复码。密钥加密存储、步号防重放、限速锁定均已实现。
-2. **邮箱验证码（可配）**：站点级开关 `config.security.login_email_code = true` 时，
+2. **WebAuthn 安全密钥（0.9.9 起）**：账号在「个人资料 → 安全密钥」绑定 YubiKey / 平台认证器 / 同步通行密钥后，
+   密码通过即跳 `/admin/webauthn`，浏览器调起密钥（触碰/指纹/面容）完成断言才签发会话。
+   凭据存 `webauthn_credentials` 表（公钥与计数器，不存私钥）；同一凭据不能绑两个账号，每人最多 10 枚；
+   本人可在个人资料页删除。票据为独立 cookie（`__Host-webauthn`）+ 专用签名载荷（`webauthn:` 前缀），
+   与 TOTP/邮箱验证码票据互不可冒充；过程状态只在进程内存（5 分钟）。优先级在 TOTP 之后、邮箱验证码之前；
+   未绑定账号行为不变。**前提**：必须以 https 站点地址访问（RP ID/Origin 取站点网址）；
+   http 下浏览器不开放 WebAuthn。绑定/登录的 API 见 2.11 节。
+3. **邮箱验证码（可配）**：站点级开关 `config.security.login_email_code = true` 时，
    未启用 TOTP 的账号在密码通过后会向账号邮箱发送 6 位验证码（10 分钟有效），
    跳 `/admin/email-code` 输入后才签发会话。规则：
    - 默认关闭，升级不改变现有登录行为；
@@ -321,7 +339,6 @@ print(status, feed["total"], [p["title"] for p in feed["items"]])
    - 错 5 次烧毁本码，成功后一次性作废；重发冷却 60 秒；验证限频 10 次/15 分钟；
    - 审计只记录签发/成功/失败，不记录验证码原文。
 
-**YubiKey / WebAuthn**：已评估但未纳入当前版本。落地前置条件：新增 WebAuthn 依赖
-（注册/断言挑战、凭据表、RP ID 与 Origin 校验、签名计数器、恢复流程）
-并用实体 YubiKey 在 USB/NFC 与主流浏览器上真机验证注册、登录、删除与恢复全流程后单独发版，
-避免未验证即上线导致管理员被锁。
+**YubiKey / WebAuthn**：0.9.9 已落地（见上第 2 项）。本版用 Chromium 虚拟平台认证器走通
+注册→登录→删除全流程；实体 YubiKey 建议在推广前用真机（USB/NFC + 主流浏览器）再验一轮，
+确认密钥绑定到本 RP 后登录无碍再发给全站用户。

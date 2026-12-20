@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.8 → 0.9.9：WebAuthn 安全密钥登录（数据库迁移 schema 8 → 9 / 新增依赖 webauthn-rs）
+
+本节对应 0.9.9（schema 升为 **9**，主题接口 1 / 插件接口 1 不变）。首次启动会先用 `VACUUM INTO` 在 `var/backups/` 留 `pre-migrate-8-<时间戳>.db` 副本，再执行 `migrations/0009_webauthn.sql` 新建 `webauthn_credentials` 表（凭据 ID 唯一、用户删除级联删除）。
+
+- **操作**：替换二进制或拉取新镜像并重启即可，迁移自动完成；`pagella --version` 显示 schema `9`。**不可降级**：迁移后旧版二进制会拒绝启动，回滚需用升级前备份恢复数据库或换回新版。
+- **怎么启用给用户**：用户在「个人资料 → 安全密钥」自行绑定（须输当前密码确认，可填名称，每人最多 10 枚）。未绑定账号登录行为完全不变；已绑定账号密码通过后先跳安全密钥页完成断言。
+- **前置条件**：WebAuthn 只在安全上下文可用——站点必须以 **https** 访问（RP ID/Origin 取后台设置的站点网址，其次 `server.public_url`）。http 部署下绑定按钮会调不起浏览器凭据框；本地调试可用 https://localhost。
+- **优先级**：TOTP → WebAuthn → 邮箱验证码。WebAuthn 票据独立（`__Host-webauthn` cookie + `webauthn:` 签名载荷），与 TOTP/邮箱验证码票据互不可冒充；注册/登录进行中的状态只存进程内存，重启后需重新点击开始。
+- **实体密钥建议**：上线前请用实体 YubiKey 在你的浏览器（USB/NFC）真机走一遍绑定→登录→删除，确认无误后再让全站推广（本版已用 Chromium 虚拟平台认证器走通全流程）。
+
 ## 0.9.7 → 0.9.8：API 管理面全量 + 邮箱验证码登录（无数据库迁移 / 新增可选配置 `security.login_email_code=false`）
 
 本节对应 0.9.8（schema 仍为 **8**，主题接口 1 / 插件接口 1 不变）。无迁移文件，替换二进制或拉取新镜像并重启即可。

@@ -18,6 +18,7 @@ pub mod public;
 pub mod render_public;
 pub mod site_ext;
 pub mod static_pages;
+pub mod webauthn;
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -404,6 +405,12 @@ pub struct MemState {
     /// 邮箱验证码登录的待验证记录：uid → (验证码 HMAC 哈希, 签发时间, 过期时间, 已错次数)。
     /// 只存哈希、不存明文；进程重启即失效（与 pending_2fa 同口径）。
     pub pending_email_codes: HashMap<i64, (String, i64, i64, u32)>,
+    /// WebAuthn 注册进行中的状态：uid → (PasskeyRegistration 序列化 JSON, 过期时间)。
+    /// 序列化共识由 webauthn-rs 的 danger-allow-state-serialisation 特性开启（仅本机内存流转，不下发客户端）。
+    pub pending_webauthn_reg: HashMap<i64, (String, i64)>,
+    /// WebAuthn 登录进行中的状态：key → (PasskeyAuthentication 序列化 JSON, 过期时间, 绑定 uid（Option: 登录取消绑定时为 None）)。
+    /// key = 随机 hex 挑战会话 id（同时作为短期 cookie 值下发浏览器）；进程重启即失效。
+    pub pending_webauthn_auth: HashMap<String, (String, i64, Option<i64>)>,
 }
 
 /// 评论提交所需的最小文章信息（不随评论变动，按内容 epoch 失效）：

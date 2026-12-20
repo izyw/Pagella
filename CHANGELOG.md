@@ -2,6 +2,16 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.9] - 2026-12-20
+
+**WebAuthn / 通行密钥登录（YubiKey、Windows Hello、手机通行密钥；数据库迁移 schema 8 → 9，新增独立依赖 webauthn-rs 0.6.3）**
+
+- **安全密钥绑定**：在「个人资料 → 安全密钥」绑定 YubiKey / 平台认证器 / 同步通行密钥（须当前密码复验，每人最多 10 枚）。凭据存入新表 `webauthn_credentials`（迁移 `0009_webauthn.sql`，启动自动执行并留迁移前副本）；同一凭据不能绑两个账号，删除用户级联清除其凭据。注册/登录状态只存在进程内存（5 分钟过期），重启失效需重新完成半路仪式（已绑定凭据不受影响）。
+- **登录第二步**：优先级 TOTP → WebAuthn → 邮箱验证码。已绑定凭据的账号密码通过后跳 `/admin/webauthn`，浏览器调起密钥完成断言才发会话；未绑定账号行为完全不变。断言票据用独立 cookie（`__Host-webauthn`）+ 专用签名载荷（`webauthn:` 前缀），与 TOTP/邮箱验证码票据互不可冒充；登录挑战限频 10 次/15 分钟，状态一次性作废防重放，计数器推进按 webauthn-rs 的 `update_credential` 回写。WebAuthn 要求安全上下文：必须以 https 站点地址访问（RP ID/Origin 取站点网址 `site_url`，其次 `server.public_url`）。
+- **API**：`GET /api/v1/profile/webauthn` 列表、`POST /api/v1/profile/webauthn/register-begin`（须密码，返回浏览器 options）、`POST /api/v1/profile/webauthn/register-finish`（`credential` 为 attestation 的 JSON）、`POST|DELETE /api/v1/profile/webauthn/{id}/delete` 删除自己的凭据。begin 返回的 options 里 challenge/user.id 等为 base64url 串，前端脚本负责转成 Uint8Array 并把 attestation/assertion 转回 JSON（页面已内置该转换）。
+- **文档**：`docs/api-dev.md` 第 6 节把 YubiKey/WebAuthn 段更新为已落地说明（含 https 前置、优先级与票据隔离）。
+- **测试**：`cargo test --locked --workspace` 全过（含新票据互不可冒充断言）；隔离站用 Chromium 虚拟平台认证器实测全流程通过：密码直登 → 个人页绑定 → 退出后密码登录跳安全密钥页 → 虚拟认证器断言登录成功 → 删除凭据 → 密码直登恢复。实体 YubiKey 真机验证仍建议上线前做一轮（USB/NFC 与主流浏览器）。
+
 ## [0.9.8] - 2026-12-20
 
 **API 管理面全量补齐 + 邮箱验证码登录（无数据库迁移：schema 仍为 8；`security.login_email_code` 默认关闭）**

@@ -139,6 +139,10 @@ pub fn claims(path: &str) -> bool {
             | ["v1", "profile", "2fa", "enable"]
             | ["v1", "profile", "2fa", "confirm"]
             | ["v1", "profile", "2fa", "disable"]
+            | ["v1", "profile", "webauthn"]
+            | ["v1", "profile", "webauthn", "register-begin"]
+            | ["v1", "profile", "webauthn", "register-finish"]
+            | ["v1", "profile", "webauthn", _, "delete"]
     )
 }
 
@@ -325,6 +329,22 @@ async fn route(method: &Method, rest: &[&str], c: &Ctx) -> Response {
         },
         ["v1", "profile", "2fa", "disable"] => match method.as_str() {
             "POST" => profile_2fa_disable(c).await,
+            _ => method_not_allowed(),
+        },
+        ["v1", "profile", "webauthn"] => match method.as_str() {
+            "GET" => profile_webauthn_list(c).await,
+            _ => method_not_allowed(),
+        },
+        ["v1", "profile", "webauthn", "register-begin"] => match method.as_str() {
+            "POST" => profile_webauthn_register_begin(c).await,
+            _ => method_not_allowed(),
+        },
+        ["v1", "profile", "webauthn", "register-finish"] => match method.as_str() {
+            "POST" => profile_webauthn_register_finish(c).await,
+            _ => method_not_allowed(),
+        },
+        ["v1", "profile", "webauthn", id, "delete"] => match method.as_str() {
+            "POST" | "DELETE" => profile_webauthn_delete(c, id).await,
             _ => method_not_allowed(),
         },
         _ => not_found(),
@@ -1544,6 +1564,101 @@ async fn profile_2fa_disable(c: &Ctx) -> Response {
     emit_user_updated(c, u.id, &["twofa"]).await;
     audit(c, "user.2fa.disable", &u.name, "停用 TOTP").await;
     json_response(StatusCode::OK, &json!({"totp_enabled": false}))
+}
+
+// ---- WebAuthn（安全密钥）API：列表 / 注册两步 / 删除 ----
+async fn profile_webauthn_list(c: &Ctx) -> Response {
+    // 借用 Actx 只读组装（list 不需要写 cookie）。
+    let a = crate::admin::Actx {
+        st: c.st.clone(),
+        method: axum::http::Method::GET,
+        path: "/api/v1/profile/webauthn".to_string(),
+        rest: Vec::new(),
+        query: c.query.clone(),
+        headers: axum::http::HeaderMap::new(),
+        body: c.body.clone(),
+        nonce: String::new(),
+        ip: c.ip.clone(),
+        user: Some(c.actor.user.clone()),
+        sid_hash: None,
+        csrf: String::new(),
+        csrf_cookie: String::new(),
+        set_cookies: Vec::new(),
+        plugin_head: String::new(),
+        plugin_footer: String::new(),
+        plugin_menu: String::new(),
+    };
+    let items = crate::webauthn::list_credentials_json(&a, c.actor.user.id).await;
+    json_response(StatusCode::OK, &json!({"items": items, "total": items.len() as i64}))
+}
+
+async fn webauthn_actx(c: &Ctx) -> crate::admin::Actx {
+    crate::admin::Actx {
+        st: c.st.clone(),
+        method: axum::http::Method::POST,
+        path: "/api/v1/profile/webauthn".to_string(),
+        rest: Vec::new(),
+        query: c.query.clone(),
+        headers: axum::http::HeaderMap::new(),
+        body: c.body.clone(),
+        nonce: String::new(),
+        ip: c.ip.clone(),
+        user: Some(c.actor.user.clone()),
+        sid_hash: None,
+        csrf: String::new(),
+        csrf_cookie: String::new(),
+        set_cookies: Vec::new(),
+        plugin_head: String::new(),
+        plugin_footer: String::new(),
+        plugin_menu: String::new(),
+    }
+}
+
+async fn profile_webauthn_register_begin(c: &Ctx) -> Response {
+    let v = match json_body(c) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Err(r) = need_password(c, &v).await {
+        return r;
+    }
+    let a = webauthn_actx(c).await;
+    match crate::webauthn::register_begin(&a, c.actor.user.id).await {
+        Ok(challenge) => json_response(StatusCode::OK, &challenge),
+        Err(e) => api_err(StatusCode::BAD_REQUEST, "webauthn_failed", &e),
+    }
+}
+
+async fn profile_webauthn_register_finish(c: &Ctx) -> Response {
+    let v = match json_body(c) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(cred) = v.get("credential") else {
+        return api_err(StatusCode::BAD_REQUEST, "missing_field", "缺少 credential（浏览器 attestation 的 toJSON 结果）");
+    };
+    let label = get_str(&v, "label").unwrap_or_default();
+    let a = webauthn_actx(c).await;
+    match crate::webauthn::register_finish(&a, c.actor.user.id, &label, cred).await {
+        Ok(cid) => {
+            audit(c, "user.webauthn.register", &c.actor.user.name, &format!("cred={cid}")).await;
+            json_response(StatusCode::OK, &json!({"ok": true, "cred_id": cid}))
+        }
+        Err(e) => api_err(StatusCode::BAD_REQUEST, "webauthn_failed", &e),
+    }
+}
+
+async fn profile_webauthn_delete(c: &Ctx, id: &str) -> Response {
+    let Ok(id) = id.parse::<i64>() else {
+        return not_found();
+    };
+    let a = webauthn_actx(c).await;
+    if crate::webauthn::delete_credential(&a, c.actor.user.id, id).await {
+        audit(c, "user.webauthn.delete", &c.actor.user.name, &format!("cred_row={id}")).await;
+        json_response(StatusCode::OK, &json!({"deleted": true, "id": id}))
+    } else {
+        not_found()
+    }
 }
 
 // ================= 修订删除（供 api.rs 的 posts 路径加挂同义路由由 lib.rs 转发） =================
