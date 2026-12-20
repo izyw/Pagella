@@ -5,7 +5,7 @@
 # 顺序固定、整体幂等：
 #   0) 非 serve 子命令（如 docker compose run --rm app pagella backup）降权后直接透传；
 #   1) 按 NGINX_CONF 选模板（nginx.conf.tmpl / nginx-https.conf.tmpl），envsubst 只替换
-#      DOMAIN / HTTP_PORT / HTTPS_PORT / HTTPS_PORT_SUFFIX，渲染到 /etc/nginx/conf.d/default.conf；nginx -t 预检，失败即退出并打印原因；
+#      DOMAIN / HTTP_PORT / HTTPS_PORT / HTTPS_PORT_SUFFIX / PUBLIC_HTTPS_PORT，渲染到 /etc/nginx/conf.d/default.conf；nginx -t 预检，失败即退出并打印原因；
 #   2) /opt/pagella/config/config.toml 不存在时：PAGELLA_INIT=1 则非交互 install（pagella 用户执行），否则提示并 exit 1；
 #   3) pagella migrate（幂等；schema 低于代码则升级，高于代码 exit 1 并打印降级提示）；
 #   4) 后台启动 pagella serve（uid 1000），等健康检查通过后启动 nginx（root master，daemon off）；
@@ -19,14 +19,17 @@ NGINX_TMPL_DIR="${NGINX_TMPL_DIR:-/etc/nginx/templates}"
 DOMAIN="${DOMAIN:-localhost}"
 HTTP_PORT="${HTTP_PORT:-80}"
 HTTPS_PORT="${HTTPS_PORT:-443}"
+# 对外 HTTPS 端口（Alt-Svc 用）：默认与监听端口一致；前置 SNI 分流/反代终结到其他公网端口时可单独设置
+PUBLIC_HTTPS_PORT="${PUBLIC_HTTPS_PORT:-$HTTPS_PORT}"
 PAGELLA_UID="${PAGELLA_UID:-1000}"
 PAGELLA_GID="${PAGELLA_GID:-1000}"
 
 # 端口校验（防止 .env 写错导致 nginx -t 报含糊错误）
 case "$HTTP_PORT" in ''|*[!0-9]*) echo "[pagella] HTTP_PORT 不合法：${HTTP_PORT}" >&2; exit 1 ;; esac
 case "$HTTPS_PORT" in ''|*[!0-9]*) echo "[pagella] HTTPS_PORT 不合法：${HTTPS_PORT}" >&2; exit 1 ;; esac
-if [ "$HTTP_PORT" -lt 1 ] || [ "$HTTP_PORT" -gt 65535 ] || [ "$HTTPS_PORT" -lt 1 ] || [ "$HTTPS_PORT" -gt 65535 ]; then
-    echo "[pagella] HTTP_PORT=${HTTP_PORT} / HTTPS_PORT=${HTTPS_PORT} 超出 1-65535" >&2
+case "$PUBLIC_HTTPS_PORT" in ''|*[!0-9]*) echo "[pagella] PUBLIC_HTTPS_PORT 不合法：${PUBLIC_HTTPS_PORT}" >&2; exit 1 ;; esac
+if [ "$HTTP_PORT" -lt 1 ] || [ "$HTTP_PORT" -gt 65535 ] || [ "$HTTPS_PORT" -lt 1 ] || [ "$HTTPS_PORT" -gt 65535 ] || [ "$PUBLIC_HTTPS_PORT" -lt 1 ] || [ "$PUBLIC_HTTPS_PORT" -gt 65535 ]; then
+    echo "[pagella] HTTP_PORT=${HTTP_PORT} / HTTPS_PORT=${HTTPS_PORT} / PUBLIC_HTTPS_PORT=${PUBLIC_HTTPS_PORT} 超出 1-65535" >&2
     exit 1
 fi
 # HTTPS 模板里 80→HTTPS 的 301 跳转要带上自定义 HTTPS 端口；默认 443 时留空不加端口
@@ -34,7 +37,7 @@ HTTPS_PORT_SUFFIX=""
 [ "$HTTPS_PORT" != "443" ] && HTTPS_PORT_SUFFIX=":${HTTPS_PORT}"
 
 export PAGELLA_CONFIG="$CONFIG_PATH"
-export DOMAIN HTTP_PORT HTTPS_PORT HTTPS_PORT_SUFFIX
+export DOMAIN HTTP_PORT HTTPS_PORT HTTPS_PORT_SUFFIX PUBLIC_HTTPS_PORT
 # 审计 #6：信任代理白名单默认回环（同容器 nginx 经 127.0.0.1:8787 反代）；用户已显式设置时尊重其值
 export PAGELLA__SERVER__TRUSTED_PROXIES="${PAGELLA__SERVER__TRUSTED_PROXIES:-127.0.0.1,::1}"
 
@@ -75,7 +78,7 @@ if [ ! -f "$TMPL" ]; then
     exit 1
 fi
 # 仅替换部署变量，$host / $scheme 等 nginx 变量原样保留（等价原官方入口的 NGINX_ENVSUBST_FILTER）
-envsubst '${DOMAIN} ${HTTP_PORT} ${HTTPS_PORT} ${HTTPS_PORT_SUFFIX}' < "$TMPL" > /etc/nginx/conf.d/default.conf
+envsubst '${DOMAIN} ${HTTP_PORT} ${HTTPS_PORT} ${HTTPS_PORT_SUFFIX} ${PUBLIC_HTTPS_PORT}' < "$TMPL" > /etc/nginx/conf.d/default.conf
 
 # tmpfs 挂载的 /var/cache/nginx 属主为 root，nginx worker（nginx 用户）需要读写权限
 mkdir -p /var/cache/nginx/client_temp /var/cache/nginx/proxy_temp /var/cache/nginx/fastcgi_temp \
