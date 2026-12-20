@@ -21,7 +21,7 @@ Pagella 是一个开源的博客引擎：一个 Rust 程序 + 一个 SQLite 数�
 ## 快速试跑：一个容器（HTTP，映射到 8080）
 
 ```bash
-docker pull izyw/pagella:0.9.10
+docker pull izyw/pagella:0.9.11
 
 docker run -d --name pagella --restart unless-stopped \
   -p 8080:80 \
@@ -29,7 +29,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.9.10
+  izyw/pagella:0.9.11
 ```
 
 第一次启动会自动建库、建管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -62,7 +62,7 @@ docker run -d --name pagella --restart unless-stopped --network host \
   -e PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
   --tmpfs /var/cache/nginx:size=64m \
-  izyw/pagella:0.9.10
+  izyw/pagella:0.9.11
 curl -I http://blog.example.com/healthz   # 期望 200
 ```
 
@@ -92,7 +92,7 @@ docker run -d --name pagella --restart unless-stopped --network host \
   -e PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
   --tmpfs /var/cache/nginx:size=64m \
-  izyw/pagella:0.9.10
+  izyw/pagella:0.9.11
 ```
 
 HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/2、HTTP/3），并且需要 `--network host` 才能绑定宿主机的 80/443 与 UDP 443。
@@ -127,11 +127,11 @@ HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/
 | `/etc/letsencrypt`（只读） | 证书（由 certbot 写入宿主目录后挂入） |
 | `/var/www/certbot`（只读） | ACME HTTP-01 验证目录 |
 
-备份：`docker exec pagella pagella backup`（或起一个临时容器 `docker run --rm -v pagella_config:/opt/pagella/config -v pagella_resources:/opt/pagella/resources -v pagella_data:/opt/pagella/var izyw/pagella:0.9.10 pagella backup`），只备 `blog.db`，一致性副本写到卷里的 `/opt/pagella/var/backups/`。
+备份：`docker exec pagella pagella backup`（或起一个临时容器 `docker run --rm -v pagella_config:/opt/pagella/config -v pagella_resources:/opt/pagella/resources -v pagella_data:/opt/pagella/var izyw/pagella:0.9.11 pagella backup`），只备 `blog.db`，一致性副本写到卷里的 `/opt/pagella/var/backups/`。
 
 ## 标签
 
-本仓库每次发布推送带版本号的标签（当前为 `0.9.10`），并同时让 `latest` 指向最新上传的那一版，方便直接 `docker pull izyw/pagella` 拉到最新；正式部署建议固定版本号（如 `izyw/pagella:0.9.10`），历史版本的源码与二进制见 <https://github.com/izyw/pagella/releases>。升级步骤与回滚见 <https://github.com/izyw/pagella/blob/main/UPGRADE.md>。
+本仓库每次发布推送带版本号的标签（当前为 `0.9.11`），并同时让 `latest` 指向最新上传的那一版，方便直接 `docker pull izyw/pagella` 拉到最新；正式部署建议固定版本号（如 `izyw/pagella:0.9.11`），历史版本的源码与二进制见 <https://github.com/izyw/pagella/releases>。升级步骤与回滚见 <https://github.com/izyw/pagella/blob/main/UPGRADE.md>。
 
 ## 定位与限制
 

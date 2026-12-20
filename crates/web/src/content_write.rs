@@ -305,6 +305,33 @@ pub async fn content_write(
     let (text_rewritten, att_ids) = rewrite_attachment_refs(st, cid_hint(existing.as_ref()), &text).await;
     text = text_rewritten;
     let refs = preload_refs(st, &text, &site_pre).await;
+    // 图片宽高预留（借鉴 Sukka 博客图片组件）：块外预查本站媒体尺寸并备好回调，
+    // 块内渲染时注入 render 的 thread-local，<img> 会带 width/height，
+    // 浏览器据此算 aspect-ratio 避免 CLS。尺寸表在块外构造，避免借用冲突。
+    let media_size_map: std::collections::HashMap<String, (i64, i64)> = {
+        let mut m: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for part in text.split("/media/").skip(1) {
+            let rel: String = part.chars().take_while(|c| !matches!(c, ' ' | '"' | '\'' | ')' | ']' | '>' | '?' | '#')).collect();
+            if !rel.is_empty() && seen.insert(rel.clone()) {
+                let p1 = format!("/media/{rel}");
+                if let Ok(Some(mrow)) = repo::media_by_path(&st.db, &p1).await {
+                    m.insert(rel.clone(), (mrow.width, mrow.height));
+                } else if let Ok(Some(mrow)) = repo::media_by_path(&st.db, &rel).await {
+                    m.insert(rel.clone(), (mrow.width, mrow.height));
+                }
+                let _ = &rel;
+            }
+        }
+        m
+    };
+    let media_size_arc: std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync> = {
+        let m = std::sync::Arc::new(media_size_map);
+        std::sync::Arc::new(move |src: &str| {
+            let key = src.strip_prefix("/media/").unwrap_or(src);
+            m.get(key).copied()
+        })
+    };
     let (rendered, warnings, links) = {
     let rt = st.themes.runtime();
     let fields_obj: Map<String, Value> = fields.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
@@ -361,7 +388,10 @@ pub async fn content_write(
         hook: Some(&hook_cb),
         resolve_ref: Some(&resolve_cb),
     };
-    render_markdown_hooked(&text, &hooks)
+    pagella_render::set_media_size(Some(media_size_arc.clone()));
+    let rendered_inner = render_markdown_hooked(&text, &hooks);
+    pagella_render::set_media_size(None);
+    rendered_inner
     };
     let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
     let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;

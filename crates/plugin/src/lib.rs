@@ -455,10 +455,11 @@ impl NativePlugin for CodeCopy {
                     if !host.has_cap("assets") {
                         return Ok(None);
                     }
-                    // 非阻塞加载：media=print 先不挡首屏渲染，load 后切回 all（与主题 async_css 同一写法，
+                    // 阻塞加载（0.9.11）：原 media=print 异步写法在样式到达前会裸奔（评论区同类教训），
+                    // 该样式仅几百字节，阻塞成本可忽略；与主题 paper.css/post.css 同一策略。
                     // 该内联处理器已在 CSP 的 'unsafe-hashes' 白名单中）。正文页首屏按钮样式由主题内联 critical 兜底。
                     Ok(Some(
-                        "<link rel=\"stylesheet\" href=\"/assets/plugins/code-copy/code-copy.css\" media=\"print\" onload=\"this.media='all'\">".to_string(),
+                        "<link rel=\"stylesheet\" href=\"/assets/plugins/code-copy/code-copy.css\">".to_string(),
                     ))
                 }
                 sdk::HOOK_FILTER_FOOTER => {

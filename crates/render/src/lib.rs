@@ -317,9 +317,102 @@ pub(crate) fn extract_lang(open_tag: &str) -> String {
     String::new()
 }
 
-pub(crate) fn img_with_attrs<'a>(tag: &'a str, img_index: &mut usize) -> String {
+thread_local! {
+    static MEDIA_SIZE: std::cell::RefCell<Option<std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 注入站内媒体尺寸查询（渲染期同步回调）：src（如 `/media/x.png`）→ (宽, 高)。
+/// 由 web 层在渲染前设置，渲染完务必 `set` 回 None（见 `set_media_size` 的 RAII 约定说明）。
+pub fn set_media_size(f: Option<std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync>>) {
+    MEDIA_SIZE.with(|c| *c.borrow_mut() = f);
+}
+
+fn media_dims(src: &str) -> Option<(i64, i64)> {
+    MEDIA_SIZE.with(|c| c.borrow().as_ref().and_then(|f| f(src)))
+}
+
+fn extract_attr(tag: &str, name: &str) -> Option<String> {
+    // 形如 `src="..."` / `src='...'`（comrak 输出均为双引号，这里兼容单引号）
+    let needle = format!("{name}=\"");
+    if let Some(pos) = tag.find(&needle) {
+        let rest = &tag[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    let needle2 = format!("{name}='");
+    if let Some(pos) = tag.find(&needle2) {
+        let rest = &tag[pos + needle2.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(rest[..end].to_string());
+        }
+    }
+    None
+}
+
+fn has_attr(tag: &str, name: &str) -> bool {
+    // 属性名以空白或标签起始为界，避免 `data-width` 误判为 width
+    let mut i = 0;
+    let b = tag.as_bytes();
+    while i < b.len() {
+        if (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n') && tag[i + 1..].starts_with(name) {
+            let after = i + 1 + name.len();
+            if after >= b.len() || b[after] == b'=' || b[after] == b' ' || b[after] == b'>' || b[after] == b'/' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn img_with_attrs(tag: &str, img_index: &mut usize) -> String {
+    img_with_attrs_with(tag, img_index, None)
+}
+
+pub(crate) fn img_with_attrs_with<'a>(
+    tag: &'a str,
+    img_index: &mut usize,
+    media_size: Option<&dyn Fn(&str) -> Option<(i64, i64)>>,
+) -> String {
     let first = *img_index == 0;
     *img_index += 1;
+    // 借鉴 Sukka 博客图片组件（宽高比盒子 + 等比占位）：站内媒体图若缺宽高，
+    // 按 src 查媒体库尺寸补上 width/height，浏览器据此算 aspect-ratio，
+    // 图片到达前就预留高度，避免 Layout Shift（CLS）。外链图保持原样。
+    let dims = {
+        let from_param = media_size.and_then(|f| {
+            let src = extract_attr(tag, "src")?;
+            let clean = src.split(['?', '#']).next().unwrap_or("");
+            f(clean)
+        });
+        from_param.or_else(|| {
+            let src = extract_attr(tag, "src")?;
+            let clean = src.split(['?', '#']).next().unwrap_or("");
+            media_dims(clean)
+        })
+    };
+    if let Some((w, h)) = dims {
+        if w > 0 && h > 0 && !has_attr(tag, "width") && !has_attr(tag, "height") {
+            let (head, tail) = if let Some(stripped) = tag.strip_suffix("/>") {
+                (stripped, "/>")
+            } else if let Some(stripped) = tag.strip_suffix('>') {
+                (stripped, ">")
+            } else {
+                (tag, "")
+            };
+            let mut out = String::with_capacity(tag.len() + 96);
+            out.push_str(head.trim_end());
+            out.push_str(&format!(" width=\"{w}\" height=\"{h}\" loading=\"lazy\" decoding=\"async\""));
+            if first {
+                out.push_str(" fetchpriority=\"high\"");
+            }
+            out.push(' ');
+            out.push_str(tail);
+            return out;
+        }
+    }
     let (head, tail) = if let Some(stripped) = tag.strip_suffix("/>") {
         (stripped, "/>")
     } else if let Some(stripped) = tag.strip_suffix('>') {
@@ -667,6 +760,17 @@ mod tests {
         assert!(r.html.contains("点我"));
         assert!(!r.excerpt.contains("alert"), "摘要应从清洗后 HTML 重算：{}", r.excerpt);
         assert!(r.excerpt.contains("标题"));
+    }
+
+    #[test]
+    fn image_gets_media_dimensions_when_known() {
+        set_media_size(Some(std::sync::Arc::new(|src: &str| {
+            if src == "/media/a.png" { Some((1200, 630)) } else { None }
+        })));
+        let r = render_markdown("![a](/media/a.png)\n\n![b](/media/b.png)\n");
+        set_media_size(None);
+        assert!(r.html.contains("width=\"1200\" height=\"630\""), "{}", r.html);
+        assert_eq!(r.html.matches("width=").count(), 1, "{}", r.html);
     }
 
     #[test]

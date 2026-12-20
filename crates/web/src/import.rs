@@ -1704,7 +1704,33 @@ pub async fn run_import(
         let title_arg = json!({"post_id": 0, "title": title_in}).to_string();
         let title_out = st.plugins.run_filter("filter.title", db, &title_arg).await;
         let title = pagella_plugin::filter_field(&title_out, "title").unwrap_or_else(|| title_in.clone());
+        // 图片宽高预留（与保存路径一致）：导入渲染前预查本站媒体尺寸注入。
+        let media_size_map_imp: std::collections::HashMap<String, (i64, i64)> = {
+            let mut m: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for part in draft.text.split("/media/").skip(1) {
+                let rel: String = part.chars().take_while(|c| !matches!(c, ' ' | '"' | '\'' | ')' | ']' | '>' | '?' | '#')).collect();
+                if !rel.is_empty() && seen.insert(rel.clone()) {
+                    let p1 = format!("/media/{rel}");
+                    if let Ok(Some(mrow)) = repo::media_by_path(db, &p1).await {
+                        m.insert(rel.clone(), (mrow.width, mrow.height));
+                    } else if let Ok(Some(mrow)) = repo::media_by_path(db, &rel).await {
+                        m.insert(rel.clone(), (mrow.width, mrow.height));
+                    }
+                }
+            }
+            m
+        };
+        let media_size_arc_imp: std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync> = {
+            let m = std::sync::Arc::new(media_size_map_imp);
+            std::sync::Arc::new(move |src: &str| {
+                let key = src.strip_prefix("/media/").unwrap_or(src);
+                m.get(key).copied()
+            })
+        };
+        pagella_render::set_media_size(Some(media_size_arc_imp));
         let rendered = render_markdown(&draft.text);
+        pagella_render::set_media_size(None);
         let content_arg = json!({"post_id": 0, "html": rendered.html}).to_string();
         let content_out = st.plugins.run_filter("filter.content", db, &content_arg).await;
         // 审计 #6 补漏：与正文保存路径一致，插件输出入库前二次清洗。

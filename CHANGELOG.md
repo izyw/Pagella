@@ -2,6 +2,15 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.11] - 2026-12-20
+
+**修复 0.9.10 目录调整遗留：主题/插件静态资源 404（评论区无样式）+ 首屏体验优化（无数据库迁移：schema 仍为 9；`RENDERER_VERSION` 0.1.4 → 0.1.5 触发存量文章重渲）**
+
+- **评论区无样式修复（P0）**：0.9.10 把运行目录 `usr/` 改名为 `resources/` 后，Nginx 四份模板（`deploy/nginx/*.tmpl`）的主题/插件 `alias` 仍指向 `/opt/pagella/usr/...`，导致 `paper.css`、`post.css`、`theme.js`、`post.js` 与插件资源全部 404。文章正文靠内联关键 CSS 顶着、评论区样式全在外部文件里，所以评论表单裸奔。本版把四份模板的 alias 全部改到 `/opt/pagella/resources/...`，并同步后台提示文案与源码注释里的旧路径表述。回归保障：E2E 已有“应用直连”静态断言，本版另在发版验证中加经 Nginx（18443）直测 CSS/JS 200。
+- **CSS 改阻塞加载（借鉴 Sukka 博客的“无内联、双文件阻塞”取舍）**：原 `media="print" onload` 异步写法首屏靠内联关键 CSS 顶着、完整样式晚到就闪变/裸奔。本版把主题 `paper.css`/`post.css` 与内置 `code-copy.css` 全部改为普通阻塞加载（gzip 后分别约 4.4KB / 1.9KB / 0.3KB，阻塞成本可忽略），去掉重复引用；内联关键 CSS 保留作首帧兜底。
+- **图片宽高预留（借鉴 Sukka 博客图片组件）**：Markdown 渲染时按站内媒体路径预查尺寸表，给缺宽高的 `<img>` 自动补 `width`/`height`（媒体宽高在上传时已入库），浏览器据此计算 `aspect-ratio` 预留高度，消除图片晚到时的布局跳动（CLS）。外链图片、已手动写宽高的图片不受影响；覆盖后台保存与导入两条写路径，`RENDERER_VERSION` 升级后存量文章在下次静态重建时统一补齐。
+- **测试**：`cargo test --locked --workspace` 全过（含新增图片宽高回归）；`scripts/e2e.sh` 同步断言无异步 CSS 残留；发版时另验博客机经 Nginx 的主题 CSS/JS 全部 200。
+
 ## [0.9.10] - 2026-12-20
 
 **目录结构调整（无数据库迁移：schema 仍为 9；运行目录 `usr/` 改名 `resources/`，仓库布局重组）**

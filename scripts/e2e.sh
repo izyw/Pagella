@@ -144,12 +144,12 @@ C=$(api GET /)
 need "首页 200（性能复核）" "$C" "200"
 HOME_HTML=$(body)
 need "首页内联 <style nonce>" "$HOME_HTML" '<style nonce="'
-need "首页异步 CSS 非阻塞（media=print onload）" "$HOME_HTML" "media=\"print\" onload=\"this.media='all'\""
+if printf '%s' "$HOME_HTML" | grep -q 'media="print" onload'; then bad "首页残留异步 CSS（media=print onload）"; else ok "首页 CSS 无异步残留（阻塞加载）"; fi
 need "预加载 Fraunces woff2（font/woff2 + crossorigin）" "$HOME_HTML" 'fraunces-latin-wght.woff2" as="font" type="font/woff2" crossorigin'
 need "Speculation Rules（moderate）" "$HOME_HTML" 'type="speculationrules"'
 need "预渲染白名单排除 admin/comment/search/feed" "$HOME_HTML" '"eagerness":"moderate"'
 CSP=$(hdr content-security-policy)
-need "CSP 放行异步样式内联处理器（unsafe-hashes）" "$CSP" "'unsafe-hashes'"
+need "CSP 样式哈希保留（阻塞加载后无害兼容）" "$CSP" "'unsafe-hashes'"
 if printf '%s' "$CSP" | grep -q "'unsafe-inline'"; then bad "CSP 不应包含 'unsafe-inline'"; else ok "CSP 不含 'unsafe-inline'"; fi
 C=$(api GET /assets/themes/default/paper.css -H "Accept-Encoding: br")
 need "paper.css → 200" "$C" "200"
@@ -225,12 +225,11 @@ C=$(api GET /admin -b "$JAR"); need "取后台 csrf_token（接入测试）" "$C
 TOK=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
 [ -n "$TOK" ] && ok "取到后台表单 csrf_token" || bad "未取到后台表单 csrf_token"
 
-# 0.9.3：启用内置 code-copy 插件后，head 中的插件样式应为非阻塞加载（media=print + onload），随后停用恢复
+# 0.9.11：启用内置 code-copy 插件后，head 中的插件样式应为阻塞加载（无 media=print 异步），随后停用恢复
 C=$(api POST /admin/plugins/code-copy/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
 need "启用内置 code-copy 插件 → 303" "$C" "303"
 C=$(api GET /); need "启用 code-copy 后首页 → 200" "$C" "200"
-need "code-copy.css 非阻塞加载（media=print onload）" "$(body)" "href=\"/assets/plugins/code-copy/code-copy.css\" media=\"print\" onload=\"this.media='all'\""
-if printf '%s' "$(body)" | grep -q 'code-copy.css">'; then bad "head 仍存在阻塞式 code-copy.css link"; else ok "head 无阻塞式 code-copy.css link"; fi
+need "code-copy.css 阻塞加载" "$(body)" "href=\"/assets/plugins/code-copy/code-copy.css\""; if printf '%s' "$(body)" | grep -q 'media="print" onload'; then bad "code-copy 残留异步加载"; else ok "code-copy 无异步残留"; fi
 C=$(api GET /assets/plugins/code-copy/code-copy.css); need "code-copy.css → 200" "$C" "200"
 C=$(api POST /admin/plugins/code-copy/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
 need "停用内置 code-copy 插件 → 303" "$C" "303"

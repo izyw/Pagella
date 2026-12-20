@@ -30,6 +30,14 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.10 → 0.9.11：修复静态资源 404 + 首屏体验优化（无数据库迁移 / `RENDERER_VERSION` 0.1.4 → 0.1.5）
+
+本节对应 0.9.11（schema 仍为 **9**，主题接口 1 / 插件接口 1 不变）。**无数据库迁移**文件，替换二进制或拉取新镜像并重启即可。
+
+- **操作**：替换二进制或拉取新镜像并重启；`pagella --version` 显示 `0.9.11`、schema 仍为 `9`。首次启动会按新 `RENDERER_VERSION` 重新生成静态页（图片补宽高、CSS 改阻塞），主题文件本身无变化。
+- **改了什么**：Nginx 四份模板的主题/插件静态 `alias` 由 `/opt/pagella/usr/...` 改到 `/opt/pagella/resources/...`（0.9.10 目录改名时的遗漏修复）；主题 `paper.css`/`post.css` 与插件 `code-copy.css` 由异步（`media="print" onload`）改为阻塞加载；Markdown 图片在渲染时按媒体库尺寸自动补 `width`/`height` 预留宽高比。
+- **手工排查（若仍有个别主题样式缺失）**：确认内层 Nginx 已用新模板渲染（`grep -n "alias.*resources" /etc/nginx/conf.d/default.conf`），自定义主题的静态目录须在 `resources/themes/<slug>/` 下。
+
 ## 0.9.9 → 0.9.10：目录结构调整（无数据库迁移；运行目录 `usr/` 改名 `resources/`，仓库布局重组）
 
 本节对应 0.9.10（schema 仍为 **9**，主题接口 1 / 插件接口 1 不变）。**无数据库迁移**，替换二进制或拉取新镜像并重启即可。本版是开发期的一次彻底目录调整（尚无真实部署用户），与内容无关的变化为：
