@@ -277,20 +277,119 @@ fn totp_code(secret: &[u8], counter: u64) -> Option<String> {
     Some(format!("{:06}", bin % 1_000_000))
 }
 
-pub fn totp_verify(secret_b32: &str, code: &str, ts: i64) -> bool {
-    let Some(secret) = base32_decode(secret_b32) else { return false };
+/// TOTP 校验并返回命中的时间步（30 秒步进的计数器值）。无命中返回 `None`。
+/// 防重放靠调用方把返回的 step 与库内 `totp_last_step` 做原子比较（见 repo::totp_claim_step）。
+pub fn totp_verify_step(secret: &[u8], code: &str, ts: i64) -> Option<i64> {
     let code = code.trim();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
     let step = ts.div_euclid(30);
     for d in [-1i64, 0, 1] {
-        let c = (step + d).max(0) as u64;
-        if totp_code(&secret, c).as_deref() == Some(code) {
-            return true;
+        let c = step + d;
+        if c < 0 {
+            continue;
+        }
+        if totp_code(secret, c as u64).as_deref() == Some(code) {
+            return Some(c);
         }
     }
-    false
+    None
+}
+
+pub fn totp_verify(secret_b32: &str, code: &str, ts: i64) -> bool {
+    let Some(secret) = base32_decode(secret_b32) else { return false };
+    totp_verify_step(&secret, code, ts).is_some()
+}
+
+// ---------- TOTP secret 加密存储（审计 #6） ----------
+//
+// 库内 `users.totp_secret` 不再存 base32 明文，格式为 `v1:<nonce_hex>:<ct_hex>:<tag_hex>`：
+// - 主密钥 = `config.security.secret_key`（HKDF 式派生：enc/mac 两把子密钥各由一次
+//   HMAC-SHA256(master, 固定标签) 得到，互不相关）；
+// - 密钥流 = HMAC-SHA256(enc_key, nonce ‖ counter_be64) 逐块生成后与明文 XOR（流密码）；
+// - tag = HMAC-SHA256(mac_key, "pagella-totp-tag-v1" ‖ nonce ‖ ct)，解密时恒定时间比对，防篡改。
+// 强度边界：这是 encrypt-then-MAC 构造，机密性等价于 HMAC 流密码 + 128 位随机 nonce、
+// 完整性等价于 256 位 MAC，与 AES-GCM / ChaCha20-Poly1305 同级（均为 AEAD 语义）；
+// 现有依赖里没有 aes-gcm/chacha20poly1305（已核 Cargo.lock 无对应 crate），
+// 故不新增重依赖，用已有 sha2/hmac 自研。nonce 每次加密随机生成，明文仅 20 字节密钥，
+// 块数恒为 1，性能与长度都无虑。主密钥轮换不在范围（轮换后旧 v1 数据无法解密，
+// 需先用旧密钥批量重加密——与会话签名密钥同生命周期）。
+// 兼容窗口：无 `v1:` 前缀的旧明文仍可读（`totp_secret_decrypt` 原样返回），
+// 新写入一律走 v1；登录验证成功时惰性升级（见 admin 两步验证路径）。
+
+const TOTP_STORE_PREFIX: &str = "v1:";
+
+fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC 接受任意长度密钥");
+    for p in parts {
+        mac.update(p);
+    }
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn totp_store_keys(master: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    (
+        hmac_sha256(master, &[b"pagella-totp-enc-v1"]),
+        hmac_sha256(master, &[b"pagella-totp-mac-v1"]),
+    )
+}
+
+fn totp_store_xor(key: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u64 = 0;
+    let mut done = 0usize;
+    while done < data.len() {
+        let block = hmac_sha256(key, &[nonce, &counter.to_be_bytes()]);
+        let take = (data.len() - done).min(block.len());
+        out.extend(data[done..done + take].iter().zip(&block[..take]).map(|(a, b)| a ^ b));
+        done += take;
+        counter += 1;
+    }
+    out
+}
+
+fn totp_store_tag(mac_key: &[u8], nonce: &[u8], ct: &[u8]) -> Vec<u8> {
+    hmac_sha256(mac_key, &[b"pagella-totp-tag-v1", nonce, ct])
+}
+
+/// 把 TOTP secret（base32 明文）加密成库内存储格式。`master` = secret_key 文本字节。
+pub fn totp_secret_encrypt(master: &[u8], plain_b32: &str) -> String {
+    let (enc_key, mac_key) = totp_store_keys(master);
+    let nonce = random_bytes(16);
+    let ct = totp_store_xor(&enc_key, &nonce, plain_b32.as_bytes());
+    let tag = totp_store_tag(&mac_key, &nonce, &ct);
+    format!(
+        "{TOTP_STORE_PREFIX}{}:{}:{}",
+        hex::encode(&nonce),
+        hex::encode(&ct),
+        hex::encode(&tag)
+    )
+}
+
+/// 解密库内存储值：`v1:` 前缀走新格式（tag 校验失败返回 `None`），无前缀按旧明文原样返回。
+pub fn totp_secret_decrypt(master: &[u8], stored: &str) -> Option<String> {
+    let Some(rest) = stored.strip_prefix(TOTP_STORE_PREFIX) else {
+        return Some(stored.to_string());
+    };
+    let mut it = rest.split(':');
+    let nonce = hex::decode(it.next()?).ok()?;
+    let ct = hex::decode(it.next()?).ok()?;
+    let tag = hex::decode(it.next()?).ok()?;
+    if it.next().is_some() || nonce.is_empty() || tag.len() != 32 {
+        return None;
+    }
+    let (enc_key, mac_key) = totp_store_keys(master);
+    if !constant_time_eq(&tag, &totp_store_tag(&mac_key, &nonce, &ct)) {
+        return None;
+    }
+    let plain = totp_store_xor(&enc_key, &nonce, &ct);
+    String::from_utf8(plain).ok()
+}
+
+/// 库内值是否还是旧明文格式（需要惰性升级）。
+pub fn totp_secret_needs_upgrade(stored: &str) -> bool {
+    !stored.starts_with(TOTP_STORE_PREFIX)
 }
 
 pub fn totp_otpauth_url(secret_b32: &str, issuer: &str, account: &str) -> String {
@@ -652,5 +751,73 @@ mod atomic_tests {
 
     fn lock_path_exists(dir: &Path) -> bool {
         dir.join(".migrate.lock").exists()
+    }
+}
+
+// ---------- TOTP 加固单元测试（审计 #6） ----------
+
+#[cfg(test)]
+mod totp_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn totp_encrypt_roundtrip_and_tamper() {
+        let master = b"test-master-key-0123456789abcdef";
+        let plain = totp_new_secret();
+        let enc = totp_secret_encrypt(master, &plain);
+        assert!(enc.starts_with("v1:"), "应写新格式：{enc}");
+        assert!(!enc.contains(&plain), "密文不得含明文");
+        assert_eq!(totp_secret_decrypt(master, &enc).as_deref(), Some(plain.as_str()));
+        // 换主密钥解不开
+        assert_eq!(totp_secret_decrypt(b"wrong-master-key", &enc), None);
+        // 篡改任一字符（tag 区）解不开
+        let mut tampered: Vec<char> = enc.chars().collect();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == '0' { '1' } else { '0' };
+        let t: String = tampered.into_iter().collect();
+        assert_eq!(totp_secret_decrypt(master, &t), None);
+        // 同一明文两次加密结果不同（随机 nonce）
+        assert_ne!(totp_secret_encrypt(master, &plain), enc);
+        // 空明文（停用写空串由调用方处理，这里只测非空往返）
+        assert_eq!(
+            totp_secret_decrypt(master, &totp_secret_encrypt(master, "JBSWY3DPEHPK3PXP")).as_deref(),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+    }
+
+    #[test]
+    fn totp_legacy_plaintext_compat() {
+        let master = b"any-master";
+        assert_eq!(totp_secret_decrypt(master, "JBSWY3DPEHPK3PXP").as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(totp_secret_needs_upgrade("JBSWY3DPEHPK3PXP"));
+        assert_eq!(totp_secret_decrypt(master, "").as_deref(), Some(""));
+        assert!(totp_secret_needs_upgrade(""));
+        let enc = totp_secret_encrypt(master, "JBSWY3DPEHPK3PXP");
+        assert!(!totp_secret_needs_upgrade(&enc));
+        // 畸形 v1 串返回 None 而非 panic
+        assert_eq!(totp_secret_decrypt(master, "v1:zz:yy:xx"), None);
+        assert_eq!(totp_secret_decrypt(master, "v1:onlyone"), None);
+    }
+
+    #[test]
+    fn totp_verify_step_returns_matched_step() {
+        let secret_b32 = totp_new_secret();
+        let secret = base32_decode(&secret_b32).unwrap();
+        let ts = 1_800_000_000i64;
+        let step = ts.div_euclid(30);
+        for d in [-1i64, 0, 1] {
+            let code = totp_code(&secret, (step + d) as u64).unwrap();
+            assert_eq!(totp_verify_step(&secret, &code, ts), Some(step + d));
+        }
+        let bad = totp_code(&secret, (step + 5) as u64).unwrap();
+        if bad != totp_code(&secret, step as u64).unwrap() {
+            assert_eq!(totp_verify_step(&secret, &bad, ts), None);
+        }
+        assert_eq!(totp_verify_step(&secret, "12345", ts), None);
+        assert_eq!(totp_verify_step(&secret, "abcdef", ts), None);
+        // 旧 totp_verify 转发行为不变
+        let code = totp_code(&secret, step as u64).unwrap();
+        assert!(totp_verify(&secret_b32, &code, ts));
+        assert!(!totp_verify(&secret_b32, "000000", ts) || code == "000000");
     }
 }

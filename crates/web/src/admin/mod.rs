@@ -17,14 +17,15 @@ use serde_json::json;
 use pagella_core::models::User;
 use pagella_core::repo;
 use pagella_core::util::{
-    fmt_local, now, password_hash, password_is_weak, password_verify, random_hex, sha256_hex,
-    totp_new_secret, totp_otpauth_url, totp_verify, tz_parse,
+    base32_decode, fmt_local, now, password_hash, password_is_weak, password_verify, random_hex, sha256_hex,
+    totp_new_secret, totp_otpauth_url, totp_secret_decrypt, totp_secret_needs_upgrade, totp_verify,
+    totp_verify_step, tz_parse,
 };
 use pagella_core::version::APP_VERSION;
 
 use crate::http_util::*;
 use crate::render_public;
-use crate::{client_ip_prefix, current_admin_user, AppState};
+use crate::{client_ip_prefix, current_admin_user, peer_ip_of_parts, AppState};
 
 pub(crate) fn esc(s: &str) -> String {
     pagella_render::escape_html(s)
@@ -392,6 +393,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let query = parse_pairs(req.uri().query().unwrap_or(""));
     let (parts, body) = req.into_parts();
+    let peer = peer_ip_of_parts(&parts);
     let limit = (st.cfg.server.max_body_mb.max(1) as usize) * 1024 * 1024 + 1024 * 1024;
     let body = match axum::body::to_bytes(body, limit).await {
         Ok(b) => b,
@@ -409,7 +411,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         }
     };
     let csrf = make_csrf(&st.cfg.security.secret_key, &csrf_cookie, now());
-    let ip = client_ip_prefix(&st, &headers);
+    let ip = client_ip_prefix(&st, &headers, peer.as_deref());
     let segs: Vec<String> = path
         .trim_matches('/')
         .split('/')
@@ -836,6 +838,12 @@ async fn inject_admin_chrome(a: &mut Actx) {
 /// 用户名全局维度的登录失败锁定阈值（防多 IP 换着打同一个账号；单 IP 维度仍为 5 次）。
 const LOGIN_USER_FAIL_MAX: u32 = 20;
 
+/// 时序抹平时用的固定假口令哈希（审计 #6）：一条合法格式的 Argon2id PHC 串
+/// （参数与默认配置同口径：m=65536,t=3,p=4），登录查无此人时拿它走一次 password_verify，
+/// 使不存在分支耗时与真实用户密码错分支对齐。假哈希内容不对应任何已知口令，verify 必失败。
+const DUMMY_PASSWORD_HASH: &str = "$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQAAAAAAAAAAA$RdescudvJCsgt3ub+b+dWRWJTmaaJObG";
+
+
 /// 在全局 argon2 并发上限（`security.argon2_max_concurrency`）内执行一次口令校验/哈希。
 /// 拿不到许可立即返回 `None`，由调用方提示「服务繁忙」，避免大量并发登录/改密把 CPU 与内存打爆。
 async fn argon2_run<T, F>(st: &AppState, f: F) -> Option<T>
@@ -882,6 +890,12 @@ async fn login_submit(a: &mut Actx) -> Response {
     let user = match repo::user_by_login(&a.st.db, &username).await {
         Ok(Some(u)) => u,
         _ => {
+            // 时序抹平（审计 #6）：用户不存在分支也走一次真实 Argon2 verify（固定假哈希），
+            // 与「用户存在但密码错」分支耗时对齐，防枚举账号。走同一 argon2_run 闸门；
+            // 服务繁忙拿不到许可时同样按不存在处理（不回显差异）。
+            let dummy_hash = DUMMY_PASSWORD_HASH.to_string();
+            let pw_dummy = password.clone();
+            let _ = argon2_run(&a.st, move || password_verify(&dummy_hash, &pw_dummy)).await;
             a.st.login_record_fail(&key);
             a.st.login_record_fail(&user_key);
             let _ = repo::audit(&a.st.db, 0, "login.failed", &username, &a.ip, "用户不存在").await;
@@ -979,8 +993,26 @@ async fn twofa_submit(a: &mut Actx) -> Response {
     };
     let code = form.get("code").map(|s| s.trim().to_string()).unwrap_or_default();
     let mut ok = false;
+    let mut totp_hit_step: Option<i64> = None;
     if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) {
-        ok = totp_verify(&user.totp_secret, &code, now());
+        // 审计 #6：先解密库内 secret（v1 加密/旧明文双兼容），命中步号后原子认领防重放；
+        // 认领失败（影响 0 行）同验证码二次提交，按失败处理。
+        let master = a.st.cfg.security.secret_key.as_bytes();
+        if let Some(plain) = totp_secret_decrypt(master, &user.totp_secret) {
+            if let Some(secret_bytes) = base32_decode(&plain) {
+                if let Some(step) = totp_verify_step(&secret_bytes, &code, now()) {
+                    if repo::totp_claim_step(&a.st.db, uid, step).await.unwrap_or(false) {
+                        ok = true;
+                        totp_hit_step = Some(step);
+                        // 惰性升级：旧明文验证成功后改写为 v1 加密格式（一个版本窗口）。
+                        if totp_secret_needs_upgrade(&user.totp_secret) {
+                            let _ = repo::totp_secret_upgrade(&a.st.db, master, uid, &plain).await;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = totp_hit_step;
     } else if code.len() >= 6 {
         let h = sha256_hex(code.to_uppercase().as_bytes());
         ok = repo::recovery_code_consume(&a.st.db, uid, &h).await.unwrap_or(false);
@@ -1775,7 +1807,7 @@ async fn twofa_confirm_post(a: &mut Actx) -> Response {
     if !totp_verify(&secret, code.trim(), now()) {
         return a.message_page("操作失败", "验证码不正确，请检查身份验证器时间后重试。");
     }
-    let _ = repo::user_set_totp(&a.st.db, user.id, &secret, true).await;
+    let _ = repo::user_set_totp_encrypted(&a.st.db, a.st.cfg.security.secret_key.as_bytes(), user.id, &secret, true).await;
     let mut codes: Vec<String> = Vec::new();
     let mut hashes: Vec<String> = Vec::new();
     for _ in 0..10 {
@@ -1930,8 +1962,9 @@ async fn preview(a: &mut Actx) -> Response {
     let r = pagella_render::render_markdown(&text);
     let content_arg = json!({"post_id": 0, "html": r.html}).to_string();
     let content_out = a.st.plugins.run_filter("filter.content", &a.st.db, &content_arg).await;
-    let html = pagella_plugin::filter_field(&content_out, "html")
-        .unwrap_or_else(|| r.html.clone());
+    // 预览同样二次清洗（审计 #6）：filter.content 输出经 sanitize 再回显。
+    let html = pagella_render::sanitize(&pagella_plugin::filter_field(&content_out, "html")
+        .unwrap_or_else(|| r.html.clone()));
     let resp = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
@@ -2031,6 +2064,15 @@ pub(crate) fn parse_multipart(headers: &HeaderMap, body: &[u8]) -> Result<Vec<Mp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dummy_hash_is_wellformed_and_rejects() {
+        // 审计 #6 时序抹平：假哈希必须是合法 PHC 串（verify 走完整 Argon2 计算而非解析失败短路），
+        // 且对任意口令都判失败。
+        assert!(DUMMY_PASSWORD_HASH.starts_with("$argon2id$v=19$"));
+        assert!(!password_verify(DUMMY_PASSWORD_HASH, "anything-123"));
+        assert!(!password_verify(DUMMY_PASSWORD_HASH, ""));
+    }
 
     #[test]
     fn multipart_parser_extracts_file() {

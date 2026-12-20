@@ -8,7 +8,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
 | 镜像 | `izyw/pagella:0.9.5`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一） |
-| 版本 | `0.9.5`（数据库 schema 7 · 主题接口 1 · 插件接口 1） |
+| 版本 | `0.9.5`（数据库 schema 8 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)

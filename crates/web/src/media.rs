@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use pagella_core::repo;
-use pagella_core::util::{atomic_write, fmt_local, now, random_hex, sha256_hex};
+use pagella_core::util::{atomic_write, fmt_local, hmac_sha256_hex, now, random_hex, sha256_hex};
 
 use crate::AppState;
 
@@ -276,10 +276,12 @@ pub fn derived_dir(st: &AppState) -> std::path::PathBuf {
     st.data_dir.join("derived")
 }
 
-/// 派生参数签名（防止任意尺寸刷盘）：`sha256(secret|path|w|h|mode|anchor|fm|q)` 前 16 位。
+/// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived|path|w|h|mode|anchor|fm|q")` 前 16 位
+/// （审计 #6：旧裸 `sha256(secret|...)` 有长度扩展面；改 HMAC 后签名不可延拓伪造）。
+/// 注意：改键控后旧签名 URL 全部失效，派生图按新签名重新生成（缓存文件名即签名，无残留）。
 pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
-    let raw = format!("{secret}|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}");
-    sha256_hex(raw.as_bytes())[..16].to_string()
+    let raw = format!("derived|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}");
+    hmac_sha256_hex(secret.as_bytes(), raw.as_bytes())[..16].to_string()
 }
 
 /// 生成签名派生 URL（B1）。
@@ -456,6 +458,11 @@ mod tests {
         assert_eq!(a.len(), 16);
         let c = derived_sig("sec", "2026/a.png", 640, 480, "fill", "bottom", "webp", 80);
         assert_ne!(a, c);
+        // 审计 #6：新签名是 HMAC(secret, 参数串)，与旧裸 sha256(secret|...) 不同；
+        // 且换密钥签名必变（密钥真正在起作用）。
+        let old_style = sha256_hex(b"sec|2026/a.png|640|480|fill|top|webp|80")[..16].to_string();
+        assert_ne!(a, old_style, "应已切换为 HMAC 口径");
+        assert_ne!(a, derived_sig("other-secret", "2026/a.png", 640, 480, "fill", "top", "webp", 80));
         assert_eq!(derived_ext_mime("jpg"), ("jpg", "image/jpeg"));
         assert_eq!(derived_ext_mime("png"), ("png", "image/png"));
         assert_eq!(derived_ext_mime("webp"), ("webp", "image/webp"));

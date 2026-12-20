@@ -1240,9 +1240,15 @@ pub fn session_id_hash(sid: &str) -> String {
 
 /// 读取请求的客户端 IP（仅用于生成 ip_prefix；信任代理时取 X-Forwarded-For 第一段）。
 /// 0.8.1：全程借用请求头字符串，仅在最后生成一次前缀（搜索/评论热路径每请求少 2 次字符串分配）。
-pub fn client_ip_prefix(st: &AppState, headers: &axum::http::HeaderMap) -> String {
+///
+/// 审计 #6 白名单：`peer` 为连接对端 IP 字符串（由路由层从 `ConnectInfo<SocketAddr>` 注入
+/// 请求扩展后透传）。规则：`trust_proxy=false` 不读转发头；名单非空时仅当对端命中名单才读；
+/// 名单为空且 `trust_proxy=true` 时保持旧行为（无条件信任，启动时已 warn，见 config validate）。
+/// 名单项支持精确 IP 与 CIDR（`127.0.0.0/8`、`::1`；IPv4 映射 IPv6 归一后比较）。
+/// 对端未知（extensions 无 ConnectInfo，如测试构造的请求）时名单非空按不信任处理。
+pub fn client_ip_prefix(st: &AppState, headers: &axum::http::HeaderMap, peer: Option<&str>) -> String {
     let mut raw: &str = "";
-    if st.cfg.server.trust_proxy {
+    if st.cfg.server.trust_proxy && peer_in_trusted_proxies(&st.cfg.server.trusted_proxies, peer) {
         if let Some(s) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
@@ -1265,6 +1271,81 @@ pub fn client_ip_prefix(st: &AppState, headers: &axum::http::HeaderMap) -> Strin
     } else {
         pagella_core::util::ip_prefix(raw)
     }
+}
+
+/// 对端 IP 是否在可信代理名单内：名单为空返回 true（旧行为兼容，见 client_ip_prefix 说明）；
+/// 非空时逐项匹配（精确 IP 或 CIDR）。解析失败的名单项跳过（不放行）。
+fn peer_in_trusted_proxies(list: &[String], peer: Option<&str>) -> bool {
+    if list.is_empty() {
+        return true;
+    }
+    let Some(peer) = peer else { return false };
+    let Some(peer_ip) = parse_ip(peer) else { return false };
+    list.iter().any(|e| ip_in_entry(peer_ip, e.trim()))
+}
+
+fn parse_ip(s: &str) -> Option<std::net::IpAddr> {
+    let s = s.trim().trim_start_matches('[').trim_end_matches(']');
+    match s.parse::<std::net::IpAddr>() {
+        Ok(ip) => Some(normalize_ip(ip)),
+        Err(_) => s
+            .rsplit_once(':')
+            .and_then(|(host, _port)| host.parse::<std::net::IpAddr>().ok())
+            .map(normalize_ip),
+    }
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => std::net::IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+fn ip_in_entry(peer: std::net::IpAddr, entry: &str) -> bool {
+    if entry.is_empty() {
+        return false;
+    }
+    let Some((net_s, prefix_s)) = entry.split_once('/') else {
+        return parse_ip(entry) == Some(peer);
+    };
+    let Ok(prefix): Result<u32, _> = prefix_s.trim().parse() else { return false };
+    let Some(net) = parse_ip(net_s) else { return false };
+    match (peer, net) {
+        (std::net::IpAddr::V4(p), std::net::IpAddr::V4(n)) => {
+            if prefix > 32 {
+                return false;
+            }
+            let mask: u32 = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+            (u32::from(p) & mask) == (u32::from(n) & mask)
+        }
+        (std::net::IpAddr::V6(p), std::net::IpAddr::V6(n)) => {
+            if prefix > 128 {
+                return false;
+            }
+            let mask: u128 = if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) };
+            (u128::from(p) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// 从请求扩展里取连接对端 IP 字符串（serve 时 axum 注入 ConnectInfo；测试请求无此扩展时为 None）。
+pub fn peer_ip_of(req: &Request) -> Option<String> {
+    req.extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+}
+
+/// 请求扩展版：调用方已把 Request 拆成 parts 时用（parts.extensions 与 req.extensions 同源）。
+pub fn peer_ip_of_parts(parts: &axum::http::request::Parts) -> Option<String> {
+    parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
 }
 
 /// 访问日志快速直写（JSON 模式）：热路径自己拼出与 tracing JSON 层一致的单行 JSON，
@@ -1499,7 +1580,10 @@ pub async fn serve(state: Arc<AppState>) -> Result<()> {
     // 主线程（accept 循环所在的线程）同样持有自己的 mimalloc 线程堆：每 5 秒轮询一次回收代际，
     // 让维护任务触发的空闲回收也覆盖主线程（0.8.2）。
     let serve_fut = std::future::IntoFuture::into_future(
-        axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()),
+        // 审计 #6：into_make_service_with_connect_info 使每个请求扩展带 ConnectInfo<SocketAddr>，
+    // 供 client_ip_prefix 做 trusted_proxies 白名单判定（对端 IP 不可伪造）。
+    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal()),
     );
     tokio::pin!(serve_fut);
     let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -1842,5 +1926,31 @@ mod tests {
         assert_eq!(stored, at, "存入的应为信号到达时刻");
         let stored_deadline: tokio::time::Instant = (stored + Duration::from_secs(30)).into();
         assert_eq!(stored_deadline, deadline, "截止点应为信号时刻 + 30s");
+    }
+
+    #[test]
+    fn trusted_proxy_allowlist_matching() {
+        // 审计 #6 函数级：名单为空恒 true（旧行为兼容）；非空严格匹配（精确/CIDR/IPv6 ::1）。
+        let v4 = |s: &str| s.parse::<std::net::IpAddr>().ok().map(normalize_ip);
+        assert!(peer_in_trusted_proxies(&[], None));
+        assert!(peer_in_trusted_proxies(&[], Some("203.0.113.9")));
+        let list: Vec<String> = ["127.0.0.0/8".into(), "::1".into()].to_vec();
+        assert!(peer_in_trusted_proxies(&list, Some("127.0.0.1")));
+        assert!(peer_in_trusted_proxies(&list, Some("127.5.6.7")));
+        assert!(!peer_in_trusted_proxies(&list, Some("128.0.0.1")));
+        assert!(peer_in_trusted_proxies(&list, Some("::1")));
+        assert!(!peer_in_trusted_proxies(&list, Some("::2")));
+        assert!(!peer_in_trusted_proxies(&list, None), "名单非空且对端未知应不信任");
+        assert!(!peer_in_trusted_proxies(&list, Some("not-an-ip")));
+        // 精确 IP 与带端口的对端串
+        assert!(peer_in_trusted_proxies(&["203.0.113.9".into()], Some("203.0.113.9:54321")));
+        assert!(peer_in_trusted_proxies(&["203.0.113.0/24".into()], Some("203.0.113.200")));
+        assert!(!peer_in_trusted_proxies(&["203.0.113.0/24".into()], Some("203.0.114.1")));
+        // IPv4 映射 IPv6 归一
+        assert_eq!(v4("::ffff:127.0.0.1"), "127.0.0.1".parse::<std::net::IpAddr>().ok().map(normalize_ip));
+        assert!(peer_in_trusted_proxies(&list, Some("::ffff:127.0.0.1")));
+        // 畸形名单项不放行、不 panic
+        assert!(!peer_in_trusted_proxies(&["garbage/99".into()], Some("127.0.0.1")));
+        assert!(!peer_in_trusted_proxies(&["127.0.0.0/33".into()], Some("127.0.0.1")));
     }
 }

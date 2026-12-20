@@ -569,13 +569,18 @@ pub fn render_markdown_hooked(
     (Rendered { html, toc, excerpt }, warnings, links)
 }
 
-/// 带 `filter.content` 插件过滤的 Markdown 渲染（插件在 ammonia 之后执行，输出即入库 html）。
+/// 带 `filter.content` 插件过滤的 Markdown 渲染（插件在 ammonia 之后执行，输出**再过一次**
+/// `sanitize()` 才入库，审计 #6）。强制二次清洗的兼容影响：插件输出里的 `<script>`、事件
+/// 属性、非白名单标签/属性会被剥掉（与正文清洗同口径，含高亮 `language-*`/`tok-*` class）；
+/// 需要原始 HTML 直通的插件须另走未来的 `filter.raw_html` capability（本次不做开口子，
+/// 放行口在 content_write/plugin 侧，不在本函数）。摘要从清洗后 HTML 重算。
 pub fn render_markdown_with<F>(md: &str, content_filter: F) -> Rendered
 where
     F: FnOnce(&str) -> String,
 {
     let mut r = render_markdown(md);
-    r.html = content_filter(&r.html);
+    let filtered = content_filter(&r.html);
+    r.html = sanitize(&filtered);
     r.excerpt = excerpt_from_html(&r.html, 150);
     r
 }
@@ -644,6 +649,24 @@ mod tests {
         let r = render_markdown("hello <script>alert(1)</script> world\n");
         assert!(!r.html.contains("<script"));
         assert!(r.html.contains("hello"));
+    }
+
+    #[test]
+    fn filter_output_is_re_sanitized() {
+        // 审计 #6：filter.content 输出再过 sanitize——script/事件属性/危险 href 被剥，
+        // 白名单内标签与高亮 class 保留，摘要从清洗后重算。
+        let r = render_markdown_with("# 标题\n\nhello\n", |html| {
+            format!(
+                "{html}<script>alert(1)</script><p onclick=\"evil()\">点我</p><a href=\"javascript:alert(1)\">x</a><span class=\"tok-k\">kw</span>"
+            )
+        });
+        assert!(!r.html.contains("<script"), "script 应被剥：{}", r.html);
+        assert!(!r.html.contains("onclick"), "事件属性应被剥：{}", r.html);
+        assert!(!r.html.contains("javascript:"), "危险 href 应被剥：{}", r.html);
+        assert!(r.html.contains("tok-k"), "高亮 class 应保留：{}", r.html);
+        assert!(r.html.contains("点我"));
+        assert!(!r.excerpt.contains("alert"), "摘要应从清洗后 HTML 重算：{}", r.excerpt);
+        assert!(r.excerpt.contains("标题"));
     }
 
     #[test]

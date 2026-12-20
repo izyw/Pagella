@@ -23,7 +23,7 @@ use pagella_core::version::APP_VERSION;
 use crate::content_write::{content_write, restore_revision, ContentDraft, WriteError};
 use crate::http_util::*;
 use crate::render_public;
-use crate::{client_ip_prefix, AppState};
+use crate::{client_ip_prefix, peer_ip_of_parts, AppState};
 
 /// 每令牌每分钟请求上限。
 const API_RATE_LIMIT_PER_MIN: usize = 300;
@@ -137,6 +137,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     let path = req.uri().path().to_string();
     let query = parse_pairs(req.uri().query().unwrap_or(""));
     let (parts, body) = req.into_parts();
+    let peer = peer_ip_of_parts(&parts);
     let headers = parts.headers;
     let actor = match authenticate(&st, &headers).await {
         Ok(a) => a,
@@ -158,7 +159,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     } else {
         Bytes::new()
     };
-    let ip = client_ip_prefix(&st, &headers);
+    let ip = client_ip_prefix(&st, &headers, peer.as_deref());
     let segs: Vec<String> = path
         .trim_matches('/')
         .split('/')

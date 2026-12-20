@@ -18,8 +18,12 @@ bind = "127.0.0.1:8787"
 workers = 0
 # 站点对外地址（生成绝对链接、RSS、sitemap 与 Cookie Secure 判定）；pagella install 会写入
 public_url = "https://example.com"
-# 位于反代之后：信任 X-Forwarded-For / X-Forwarded-Proto 取客户端 IP 与协议
+# 位于反代之后：信任 X-Forwarded-For / X-Real-IP 取客户端 IP 与协议。
+# trusted_proxies 非空时仅当连接对端（反代进程 IP）命中名单才读转发头；名单为空且
+# trust_proxy=true 时保持旧行为（无条件信任，启动时 warn）。精确 IP 与 CIDR 均可，
+# 如 ["127.0.0.1", "::1"] 或 ["127.0.0.0/8"]；环境变量：PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1
 trust_proxy = true
+trusted_proxies = []
 # 请求体上限（MB），与 Nginx client_max_body_size 12m 对齐
 max_body_mb = 12
 # 是否输出 X-Powered-By: Pagella/0.9.5 响应头
@@ -66,8 +70,7 @@ webp_quality = 75
 session_ttl_days = 30
 # 会话绝对有效期（天），到期后必须重新登录
 session_absolute_days = 90
-# 是否校验 CSRF 令牌（生产环境务必保持 true）
-csrf = true
+# CSRF 校验无条件执行（审计 #6 起删 security.csrf 死配置；旧配置含 csrf=true 仅会被告警忽略）
 # Argon2id 参数：内存（KiB）、迭代次数、并行度
 argon2_memory_kib = 65536
 argon2_iterations = 3

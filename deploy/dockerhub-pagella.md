@@ -59,6 +59,7 @@ docker run -d --name pagella --restart unless-stopped --network host \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com \
   -e PAGELLA__SERVER__TRUST_PROXY=true \
+  -e PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
   --tmpfs /var/cache/nginx:size=64m \
   izyw/pagella:0.9.5
@@ -88,6 +89,7 @@ docker run -d --name pagella --restart unless-stopped --network host \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com \
   -e PAGELLA__SERVER__TRUST_PROXY=true \
+  -e PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
   --tmpfs /var/cache/nginx:size=64m \
   izyw/pagella:0.9.5
@@ -110,6 +112,7 @@ HTTPS 模板同时监听 80（只做 ACME 验证并 301 跳转）和 443（HTTP/
 | `PAGELLA_INIT_ADMIN_USER` / `PAGELLA_INIT_ADMIN_MAIL` / `PAGELLA_INIT_SITE_NAME` / `PAGELLA_INIT_TIMEZONE` | 初始管理员用户名、邮箱、站点名、时区 |
 | `PAGELLA__SERVER__PUBLIC_URL` | 对外访问地址（如 `https://blog.example.com`） |
 | `PAGELLA__SERVER__TRUST_PROXY=true` | 位于同容器 Nginx 后面时打开（Compose 已默认设置） |
+| `PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1` | 审计 #6：可信代理白名单（精确 IP/CIDR，逗号分隔）；仅名单内对端连接才读转发头。入口脚本默认回环名单 |
 | `PAGELLA__<SECTION>__<KEY>` | 覆盖 `config.toml` 里任意一项，如 `PAGELLA__LOG__JSON=true` |
 
 优先级：环境变量 > 配置文件 > 默认值。

@@ -15,6 +15,9 @@ pub struct User {
     pub timezone: String,
     pub totp_secret: String,
     pub totp_enabled: i64,
+    /// 最近一次成功验证的时间步（审计 #6 防重放；schema 8 起）。
+    #[serde(default)]
+    pub totp_last_step: i64,
     pub created_at: i64,
     pub activated: i64,
     pub logged_at: i64,

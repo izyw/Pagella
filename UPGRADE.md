@@ -30,6 +30,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.5 → 0.9.5（安全加固 / 数据库迁移 schema 7 → 8 / 新增配置 `server.trusted_proxies`）
+
+本节对应审计 #6 一组安全修复，尚标注在当前开发版 0.9.5 上（版本号不变，schema 升为 **8**，主题接口 1 / 插件接口 1 不变）。首次启动（`serve` / `migrate`）会先留 `blog.db.bak`，再在一个事务内执行 `migrations/0008_totp_hardening.sql`：为 `users` 增加 `totp_last_step INTEGER NOT NULL DEFAULT 0`。
+
+- **操作**：替换二进制或拉取新镜像并重启即可，迁移自动完成；`pagella --version` 的 schema 显示 `8`。**不可降级**：迁移后旧版二进制会拒绝启动，回滚需用升级前备份恢复数据库。
+- **TOTP 防重放与加密存储**：两步验证命中时间步后原子认领（`totp_last_step` 严格递增），同验证码二次提交被拒；`users.totp_secret` 改为 `v1:` 加密格式存储（HMAC-SHA256 流式 XOR + 完整性标签，密钥由 `security.secret_key` 派生），旧明文在下次登录验证成功时惰性升级（兼容窗口一个版本周期）；停用/重新启用会清零步号。恢复码路径不变。
+- **filter 二次清洗**：`filter.content` 插件输出入库前强制再过一次 ammonia 白名单清洗（摘要从清洗后重算）。插件输出里的 `<script>`、事件属性等会被剥除——依赖原始 HTML 直通的插件将受影响（暂无 `filter.raw_html` 放行口，后续版本评估）。
+- **trusted_proxies 白名单**：新增 `server.trusted_proxies`（精确 IP 或 CIDR，如 `["127.0.0.0/8", "::1"]`）。仅当连接对端命中名单才读 `X-Forwarded-For`/`X-Real-IP`；名单为空且 `trust_proxy=true` 时保持旧行为并在启动时 warn。官方 Docker 部署（同机回环反代）默认名单为 `127.0.0.1,::1`；自建反代的裸机部署建议按反代进程 IP 配置。
+- **删 `security.csrf` 死配置**：CSRF 校验全仓无条件执行，该开关从未生效，现删除。旧配置文件含 `csrf = true` 会触发「未知键」告警后忽略，不阻断启动，可择机删行。
+- **顺带加固**：管理端搜索 LIKE 转义 `%/_/\`；密码重置令牌改绑 `sha256(完整口令哈希)`（在途旧令牌 30 分钟窗口双验）；派生图签名改 HMAC-SHA256（旧签名 URL 失效、自动重签）；登录用户不存在分支补一次假哈希 Argon2 校验抹时序。
+
 ## 0.9.4 → 0.9.5：后台皮肤与前台主题解耦、后台左上角品牌改为 Pagella（无数据库迁移 / 配置完全兼容）
 
 `pagella --version` 为 `0.9.5`；数据库 schema 仍为 7，主题接口 1 / 插件接口 1 不变，前台页面与静态页产物零变化。属于普通 PATCH 升级。

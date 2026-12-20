@@ -14,7 +14,7 @@ use pagella_core::util::{now, random_hex};
 use crate::cache::CachedResponse;
 use crate::http_util::*;
 use crate::render_public::{self, RenderCtx, Route};
-use crate::{client_ip_prefix, AppState, CommentPostInfo};
+use crate::{client_ip_prefix, peer_ip_of, peer_ip_of_parts, AppState, CommentPostInfo};
 
 /// 搜索限频：每个客户端 IP 在窗口内最多允许的搜索请求数。
 /// 2 字及以下查询走 `LIKE %q%` 全表扫，且不同查询词不会被结果缓存命中，高频刷会打满 CPU。
@@ -233,7 +233,8 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
     // 6) 路由解析（仅 /search 需要查询串；其余 GET 不再无条件解析 query 分配 HashMap）
     let route = if path == "/search" || path == "/search/" {
         // 搜索限频（按客户端 IP 每 60 秒最多 SEARCH_RATE_MAX 次）：2 字查询走 LIKE 全表扫，不同查询词不会命中结果缓存。
-        let ip = client_ip_prefix(&st, req.headers());
+        let peer = peer_ip_of(&req);
+        let ip = client_ip_prefix(&st, req.headers(), peer.as_deref());
         if !st.rate_limit_with("search:", &ip, SEARCH_RATE_MAX, SEARCH_RATE_WINDOW_SECS) {
             return text_response(StatusCode::TOO_MANY_REQUESTS, "搜索太频繁，请稍后再试");
         }
@@ -1206,6 +1207,7 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
         return resp;
     }
     let (parts, body) = req.into_parts();
+    let peer = peer_ip_of_parts(&parts);
     let headers = parts.headers;
     let Ok(bytes) = axum::body::to_bytes(body, COMMENT_BODY_MAX).await else {
         return text_response(StatusCode::PAYLOAD_TOO_LARGE, "请求体过大");
@@ -1243,7 +1245,7 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     }
 
     // 4) 限频：评论间隔
-    let ip = client_ip_prefix(&st, &headers);
+    let ip = client_ip_prefix(&st, &headers, peer.as_deref());
     let interval = site.int("comment_interval_sec", 30).max(0);
     if interval > 0 {
         if let Ok(Some(last)) = repo::last_comment_time_by_ip(&st.db, &ip).await {

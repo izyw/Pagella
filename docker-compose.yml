@@ -27,6 +27,8 @@ services:
       - .env
     environment:
       PAGELLA__SERVER__TRUST_PROXY: "true"
+      # 审计 #6：仅同机回环反代（nginx）的连接才读转发头取真实客户端 IP
+      PAGELLA__SERVER__TRUSTED_PROXIES: "127.0.0.1,::1"
       PAGELLA__SERVER__PUBLIC_URL: "${PUBLIC_URL}"
       PAGELLA__LOG__JSON: "true"
       DOMAIN: "${DOMAIN}"

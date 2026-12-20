@@ -35,6 +35,8 @@ HTTPS_PORT_SUFFIX=""
 
 export PAGELLA_CONFIG="$CONFIG_PATH"
 export DOMAIN HTTP_PORT HTTPS_PORT HTTPS_PORT_SUFFIX
+# 审计 #6：信任代理白名单默认回环（同容器 nginx 经 127.0.0.1:8787 反代）；用户已显式设置时尊重其值
+export PAGELLA__SERVER__TRUSTED_PROXIES="${PAGELLA__SERVER__TRUSTED_PROXIES:-127.0.0.1,::1}"
 
 # 以 pagella 用户跑一条命令（已是非 root 时直接执行，便于本地调试）
 as_pagella() {

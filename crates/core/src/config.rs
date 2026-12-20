@@ -39,6 +39,10 @@ pub struct ServerConfig {
     pub workers: usize,
     pub public_url: String,
     pub trust_proxy: bool,
+    /// 信任代理白名单：连接对端 IP 命中（精确 IP 或 CIDR，如 `127.0.0.0/8`、`::1`）时才读
+    /// X-Forwarded-For / X-Real-IP（审计 #6）。空 = trust_proxy=true 时保持旧行为（无条件信任）
+    /// 并在启动时 warn；非空 = 严格按名单（名单外的对端一律不读转发头）。
+    pub trusted_proxies: Vec<String>,
     pub max_body_mb: u64,
     pub x_powered_by: bool,
 }
@@ -82,7 +86,9 @@ pub struct MediaConfig {
 pub struct SecurityConfig {
     pub session_ttl_days: u64,
     pub session_absolute_days: u64,
-    pub csrf: bool,
+    // security.csrf 配置已删除（审计 #6）：CSRF 校验在全仓无条件执行
+    // （admin dispatch 统一 verify_post_csrf + 公开页 verify_csrf_stateless），
+    // 该开关从未被读取。旧配置文件里的 csrf=true 会被 unknown_keys 告警忽略、不阻断启动。
     pub argon2_memory_kib: u32,
     pub argon2_iterations: u32,
     pub argon2_parallelism: u32,
@@ -154,6 +160,7 @@ impl Default for ServerConfig {
             workers: 0,
             public_url: "http://127.0.0.1:8787".into(),
             trust_proxy: true,
+            trusted_proxies: Vec::new(),
             max_body_mb: 12,
             x_powered_by: true,
         }
@@ -192,7 +199,6 @@ impl Default for SecurityConfig {
         Self {
             session_ttl_days: 30,
             session_absolute_days: 90,
-            csrf: true,
             argon2_memory_kib: 65536,
             argon2_iterations: 3,
             argon2_parallelism: 4,
@@ -302,7 +308,20 @@ impl Config {
                 .entry(section)
                 .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
             if let Some(t) = entry.as_table_mut() {
-                t.insert(key, env_value(&v));
+                // 数组型键（如 server.trusted_proxies）：环境变量用逗号分隔字符串传入，
+                // 如 PAGELLA__SERVER__TRUSTED_PROXIES=127.0.0.1,::1（审计 #6 的 Docker 默认接线）。
+                let value = if matches!(key.as_str(), "trusted_proxies" | "env_allow" | "http_allow") && v != "[]" {
+                    toml::Value::Array(
+                        v.split(',')
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| toml::Value::String(s.to_string()))
+                            .collect(),
+                    )
+                } else {
+                    env_value(&v)
+                };
+                t.insert(key, value);
             }
         }
         let cfg: Config = value.try_into().context("config 字段类型不匹配")?;
@@ -315,6 +334,11 @@ impl Config {
         }
         if !self.server.public_url.starts_with("http://") && !self.server.public_url.starts_with("https://") {
             bail!("server.public_url 必须以 http:// 或 https:// 开头");
+        }
+        if self.server.trust_proxy && self.server.trusted_proxies.is_empty() {
+            tracing::warn!(
+                "server.trust_proxy=true 但 trusted_proxies 为空：旧行为兼容模式——无条件信任 X-Forwarded-For/X-Real-IP（同机回环反代部署默认如此）；建议显式配置 server.trusted_proxies（如 [\"127.0.0.0/8\", \"::1\"]）收紧为白名单"
+            );
         }
         if let Err(e) = crate::util::tz_parse("Asia/Shanghai") {
             bail!("时区数据库初始化失败：{e}");
@@ -356,7 +380,7 @@ impl Config {
 
 /// 已知配置键（用于未知键诊断与 `pagella config show` 来源标注）。
 pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
-    ("server", &["bind", "workers", "public_url", "trust_proxy", "max_body_mb", "x_powered_by"]),
+    ("server", &["bind", "workers", "public_url", "trust_proxy", "trusted_proxies", "max_body_mb", "x_powered_by"]),
     ("database", &["path", "busy_timeout_ms", "write_lock_timeout_ms"]),
     (
         "cache",
@@ -368,7 +392,6 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
         &[
             "session_ttl_days",
             "session_absolute_days",
-            "csrf",
             "argon2_memory_kib",
             "argon2_iterations",
             "argon2_parallelism",

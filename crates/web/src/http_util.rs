@@ -259,9 +259,23 @@ pub fn verify_2fa_ticket(secret: &str, ticket: &str, now_ts: i64) -> Option<i64>
     Some(uid)
 }
 
-/// 重置密码令牌：绑定当前口令哈希片段，改密后自动失效。
+/// 重置密码令牌：绑定 `sha256(完整口令哈希)` 摘要（审计 #6：旧版只取前 16 字符——前缀含
+/// 算法/参数字面量，同参数下不同口令哈希前缀相同，绑定形同虚设；改密只要参数不变就不会失效）。
+/// 兼容窗口：验证端同时接受旧绑定（前 16 字符）一个版本周期，注释标注于此——旧令牌至多活 30 分钟，
+/// 下个版本删除旧分支。绑定值经 `:` 分隔嵌入签名载荷；新绑定是 64 位 hex，与旧 16 字符可区分。
+fn reset_token_bound(pw_hash: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(pw_hash.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn reset_token_bound_legacy(pw_hash: &str) -> String {
+    pw_hash[..pw_hash.len().min(16)].to_string()
+}
+
 pub fn make_reset_token(secret: &str, uid: i64, pw_hash: &str, now_ts: i64) -> String {
-    let bound = format!("reset:{uid}:{now_ts}:{}", &pw_hash[..pw_hash.len().min(16)]);
+    let bound = format!("reset:{uid}:{now_ts}:{}", reset_token_bound(pw_hash));
     sign_cookie(secret, &bound)
 }
 
@@ -277,10 +291,11 @@ pub fn verify_reset_token(secret: &str, token: &str, pw_hash: &str, now_ts: i64)
     if now_ts - ts > 1800 || ts - now_ts > 60 {
         return None;
     }
-    if bound != &pw_hash[..pw_hash.len().min(16)] {
-        return None;
+    // 双验窗口（审计 #6，一个版本周期）：新绑定优先，旧前-16-字符绑定兜底在途旧 token。
+    if bound == reset_token_bound(pw_hash) || bound == reset_token_bound_legacy(pw_hash) {
+        return Some(uid);
     }
-    Some(uid)
+    None
 }
 
 /// 构建 CSP（带 nonce）。
@@ -538,6 +553,23 @@ mod tests {
         assert_eq!(verify_reset_token(secret, &r, "$argon2id$v=19$abcdefghijklmnop", now + 10), Some(7));
         assert_eq!(verify_reset_token(secret, &r, "$argon2id$v=19$CHANGEDHASHxxxxxx", now + 10), None);
         assert_eq!(verify_reset_token(secret, &r, "$argon2id$v=19$abcdefghijklmnop", now + 4000), None);
+    }
+
+    #[test]
+    fn reset_token_new_binding_and_legacy_window() {
+        // 审计 #6：新绑定绑完整哈希摘要——同前缀不同哈希（改密后盐/哈希变了）必须失效；
+        // 在途旧 token（前 16 字符绑定，手工按旧口径签发）窗口期内仍可验（一个版本周期）。
+        let secret = "aa";
+        let now = 1_800_000_000i64;
+        let h1 = "$argon2id$v=19$m=65536$AAAAAAAAAAAAAAAAAAAAAA$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+        let h2_same_prefix = "$argon2id$v=19$m=65536$CCCCCCCCCCCCCCCCCCCCCC$DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD";
+        let r = make_reset_token(secret, 7, h1, now);
+        assert_eq!(verify_reset_token(secret, &r, h1, now + 10), Some(7));
+        assert_eq!(verify_reset_token(secret, &r, h2_same_prefix, now + 10), None, "新绑定必须对同前缀异哈希失效");
+        // 旧口径在途 token：reset:7:now:<前16字符>
+        let legacy = sign_cookie(secret, &format!("reset:7:{now}:{}", &h1[..16]));
+        assert_eq!(verify_reset_token(secret, &legacy, h1, now + 10), Some(7), "旧 token 窗口内应可验");
+        assert_eq!(verify_reset_token(secret, &legacy, h2_same_prefix, now + 10), Some(7), "旧口径窗口期按旧语义（前缀相同即放行）");
     }
 
     #[test]

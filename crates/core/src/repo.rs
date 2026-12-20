@@ -203,9 +203,50 @@ pub async fn user_set_password(db: &Db, id: i64, hash: &str) -> Result<()> {
 
 pub async fn user_set_totp(db: &Db, id: i64, secret: &str, enabled: bool) -> Result<()> {
     let _g = db.write().await;
-    sqlx::query("UPDATE users SET totp_secret = ?, totp_enabled = ? WHERE id = ?")
+    // 启停都清零 last_step（审计 #6）：重新启用同密钥也不能被旧步号挡住首次登录；
+    // 停用清空 secret 时 last_step 同步归零，避免残留步号污染下次启用。
+    sqlx::query("UPDATE users SET totp_secret = ?, totp_enabled = ?, totp_last_step = 0 WHERE id = ?")
         .bind(secret)
         .bind(if enabled { 1 } else { 0 })
+        .bind(id)
+        .execute(&db.pool)
+        .await?;
+    Ok(())
+}
+
+/// TOTP 加密存储：把明文 base32 secret 加密后写入（调用方已解密/新生成明文时用）。
+/// 与 [`user_set_totp`] 的区别仅在加密与否；两个入口都清零 last_step。
+pub async fn user_set_totp_encrypted(db: &Db, master: &[u8], id: i64, plain_b32: &str, enabled: bool) -> Result<()> {
+    let stored = if plain_b32.is_empty() {
+        String::new()
+    } else {
+        crate::util::totp_secret_encrypt(master, plain_b32)
+    };
+    user_set_totp(db, id, &stored, enabled).await
+}
+
+/// 防重放步号认领（审计 #6）：原子地把 `totp_last_step` 抬到 `step`，
+/// 仅当当前值严格小于 `step` 时生效。返回是否认领成功（false = 该步已用过/更旧，判重放）。
+pub async fn totp_claim_step(db: &Db, id: i64, step: i64) -> Result<bool> {
+    let _g = db.write().await;
+    let r = sqlx::query("UPDATE users SET totp_last_step = ? WHERE id = ? AND totp_last_step < ?")
+        .bind(step)
+        .bind(id)
+        .bind(step)
+        .execute(&db.pool)
+        .await?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// 惰性升级单个用户的 TOTP secret 存储格式（旧明文 → v1 加密）。已加密/空值时 no-op。
+pub async fn totp_secret_upgrade(db: &Db, master: &[u8], id: i64, stored: &str) -> Result<()> {
+    if stored.is_empty() || !crate::util::totp_secret_needs_upgrade(stored) {
+        return Ok(());
+    }
+    let enc = crate::util::totp_secret_encrypt(master, stored);
+    let _g = db.write().await;
+    sqlx::query("UPDATE users SET totp_secret = ? WHERE id = ?")
+        .bind(enc)
         .bind(id)
         .execute(&db.pool)
         .await?;
@@ -765,11 +806,12 @@ pub async fn admin_list_contents(
         where_sql.push_str(" AND status = ?");
     }
     if q.is_some() {
-        where_sql.push_str(" AND (title LIKE ? OR text LIKE ?)");
+        // LIKE 转义（审计 #6）：用户输入里的 % / _ / \ 按字面搜索，见 like_pattern。
+        where_sql.push_str(" AND (title LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')");
     }
     let mut count_sql = format!("SELECT COUNT(*) AS c FROM contents WHERE {}", where_sql);
     let list_sql = format!("SELECT * FROM contents WHERE {} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?", where_sql);
-    let p: String = q.map(|s| format!("%{}%", s)).unwrap_or_default();
+    let p: String = q.map(like_pattern).unwrap_or_default();
 
     let mut cq = sqlx::query(&count_sql).bind(r#type);
     if let Some(s) = status {
@@ -1276,7 +1318,8 @@ pub async fn comments_admin(
         w.push_str(" AND cid = ?");
     }
     if q.is_some() {
-        w.push_str(" AND (author LIKE ? OR text LIKE ?)");
+        // LIKE 转义（审计 #6）：与 like_pattern 口径一致。
+        w.push_str(" AND (author LIKE ? ESCAPE '\\' OR text LIKE ? ESCAPE '\\')");
     }
     let count_sql = format!("SELECT COUNT(*) AS c FROM comments WHERE {}", w);
     let list_sql = format!(
@@ -1292,7 +1335,7 @@ pub async fn comments_admin(
             cq = cq.bind(c);
         }
         if let Some(qs) = q {
-            let p = format!("%{}%", qs);
+            let p = like_pattern(qs);
             cq = cq.bind(p.clone()).bind(p);
         }
         cq.fetch_one(&db.pool).await?.try_get("c")?
@@ -1305,7 +1348,7 @@ pub async fn comments_admin(
         lq = lq.bind(c);
     }
     if let Some(qs) = q {
-        let p = format!("%{}%", qs);
+        let p = like_pattern(qs);
         lq = lq.bind(p.clone()).bind(p);
     }
     let rows = lq.bind(limit).bind(offset).fetch_all(&db.pool).await?;
@@ -1657,7 +1700,8 @@ pub async fn all_published_for_static(db: &Db) -> Result<Vec<Content>> {
 
 pub async fn set_user_totp_enabled(db: &Db, id: i64, enabled: bool) -> Result<()> {
     let _g = db.write().await;
-    sqlx::query("UPDATE users SET totp_enabled = ? WHERE id = ?")
+    // 同步清零 last_step（审计 #6），与 user_set_totp 口径一致。
+    sqlx::query("UPDATE users SET totp_enabled = ?, totp_last_step = 0 WHERE id = ?")
         .bind(if enabled { 1 } else { 0 })
         .bind(id)
         .execute(&db.pool)
@@ -3545,4 +3589,93 @@ pub async fn list_contents_brief(
             ))
         })
         .collect())
+}
+
+#[cfg(test)]
+mod audit6_tests {
+    use super::*;
+
+    // 审计 #6：LIKE 转义——q 里的 %/_/\ 按字面匹配，不再当通配符放大结果集；
+    // totp_claim_step 同验证码二次提交被拒（last_step 原子更新逻辑直测）。
+    #[tokio::test]
+    async fn audit6_like_escape_and_totp_claim() {
+        assert_eq!(like_pattern("a%b_c\\d"), "%a\\%b\\_c\\\\d%");
+        // 与 mod tests 的 seed_db 同口径（本测试模块在文件末尾，无法直接复用其私有 helper）。
+        let dir = std::env::temp_dir().join(format!(
+            "pagella-core-audit6-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let db = Db::connect(&dir.join("blog.db"), 5000).await.expect("连接测试库");
+        assert_eq!(db.migrate().await.expect("迁移"), crate::version::SCHEMA_VERSION);
+        sqlx::query("INSERT INTO users(id, name, slug, mail, password_hash, role, created_at) VALUES(1,'t','t','t@example.com','x','admin',1)")
+            .execute(&db.pool)
+            .await
+            .expect("插入测试用户");
+        let mk = |slug: &str, title: &str, text: &str| ContentInput {
+            title: title.into(),
+            title_raw: title.into(),
+            slug: slug.into(),
+            r#type: "post".into(),
+            status: "draft".into(),
+            author_id: 1,
+            created_at: 1,
+            modified_at: 1,
+            text: text.into(),
+            html: String::new(),
+            html_hash: "h".into(),
+            excerpt: String::new(),
+            allow_comment: 0,
+            password: String::new(),
+            template: String::new(),
+            sort_order: 0,
+            cover_media_id: None,
+            url_path: String::new(),
+            lang: String::new(),
+            translation_key: String::new(),
+        };
+        content_create(&db, &mk("p1", "100% 覆盖率", "正文")).await.expect("建文1");
+        content_create(&db, &mk("p2", "普通标题", "正文")).await.expect("建文2");
+        // 字面 % 搜索只命中 p1（未转义时会命中全部）
+        let (rows, total) = admin_list_contents(&db, "post", None, Some("%"), 10, 0).await.expect("列表");
+        assert_eq!(total, 1, "字面 % 应只命中含 % 的标题");
+        assert_eq!(rows[0].slug, "p1");
+        let (_, total2) = admin_list_contents(&db, "post", None, Some("_"), 10, 0).await.expect("列表_");
+        assert_eq!(total2, 0, "字面 _ 不应命中任意单字符标题");
+        let (_, total3) = admin_list_contents(&db, "post", None, Some("普通"), 10, 0).await.expect("列表普通");
+        assert_eq!(total3, 1);
+
+        // 评论搜索同样转义
+        comment_insert(&db, &CommentInput {
+            cid: 1,
+            parent_id: 0,
+            author_id: 0,
+            author: "a%b".into(),
+            mail: String::new(),
+            url: String::new(),
+            ip_prefix: "0.0.0".into(),
+            agent: String::new(),
+            text: "x".into(),
+            status: "approved".into(),
+        })
+        .await
+        .expect("评论");
+        let (_, ctotal) = comments_admin(&db, None, None, Some("%"), 10, 0).await.expect("评论列表");
+        assert_eq!(ctotal, 1, "评论字面 % 只命中字面行");
+
+        // TOTP 防重放：同一 step 认领一次成功、再认领（含更旧步）失败；启停清零后可再认领。
+        assert!(totp_claim_step(&db, 1, 100).await.expect("认领1"));
+        assert!(!totp_claim_step(&db, 1, 100).await.expect("认领1重"), "同 step 二次提交应判重放");
+        assert!(!totp_claim_step(&db, 1, 99).await.expect("认领旧"), "更旧 step 应拒绝");
+        assert!(totp_claim_step(&db, 1, 101).await.expect("认领新"));
+        user_set_totp(&db, 1, "JBSWY3DPEHPK3PXP", true).await.expect("启用清零");
+        let u = user_by_id(&db, 1).await.expect("读用户").expect("存在");
+        assert_eq!(u.totp_last_step, 0, "启停应清零 last_step");
+        assert!(totp_claim_step(&db, 1, 100).await.expect("清零后可再认领"));
+        set_user_totp_enabled(&db, 1, false).await.expect("停用清零");
+        let u2 = user_by_id(&db, 1).await.expect("读用户2").expect("存在");
+        assert_eq!(u2.totp_last_step, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
