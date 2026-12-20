@@ -334,7 +334,7 @@ pub fn extract_zip_safe(bytes: &[u8], dest: &Path) -> Result<()> {
     let mut total: u64 = 0;
     for i in 0..zip.len() {
         let mut f = zip.by_index(i).context("读取 zip 条目失败")?;
-        let name = f.name().to_string();
+        let name = f.name().context("zip 条目名无效")?.into_owned();
         if let Some(mode) = f.unix_mode() {
             if mode & 0o170000 == 0o120000 {
                 bail!("zip 含符号链接条目：{name}");

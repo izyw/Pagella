@@ -58,6 +58,42 @@ pub fn sniff_mime(data: &[u8]) -> Option<&'static str> {
     None
 }
 
+/// 图片预检上限：单边像素与总像素（解码像素前拒绝，避免 decompression bomb）。
+pub const MAX_IMAGE_DIM: u32 = 20_000;
+pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
+/// 解码二道防线分配上限：50MP × 8B/像素预留。
+pub const MAX_DECODE_ALLOC: u64 = MAX_IMAGE_PIXELS * 8;
+
+/// 仅读取头部 dimensions 做限额预检（不解码像素）。
+/// GIF 的 dimensions 为逻辑屏幕尺寸（首帧画布），先按此拦截超限声明。
+pub fn precheck_image(data: &[u8]) -> Result<(u32, u32)> {
+    let reader = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| anyhow!("图片格式识别失败: {e}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| anyhow!("图片尺寸预检失败: {e}"))?;
+    if w == 0 || h == 0 {
+        bail!("图片尺寸非法：{w}x{h}");
+    }
+    if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        bail!("图片单边尺寸超过上限 {MAX_IMAGE_DIM}：{w}x{h}");
+    }
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels > MAX_IMAGE_PIXELS {
+        bail!("图片总像素超过上限 {MAX_IMAGE_PIXELS}：{w}x{h}（{pixels} 像素）");
+    }
+    Ok((w, h))
+}
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
 fn encode(dynimg: &image::DynamicImage, fmt: image::ImageFormat) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
     let mut cur = Cursor::new(&mut buf);
@@ -85,22 +121,30 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
     let t = now();
     let yyyy = fmt_local(t, tz, "%Y");
     let mm = fmt_local(t, tz, "%m");
-    let sha8 = &sha256_hex(data)[..8];
+    // sha 前 16 位 hex：降低同月碰撞概率。旧 8 位文件名留在盘上，新路径生成新文件后由 store_upload
+    // 按 media.path 查表复用；media.path 为 TEXT UNIQUE 无长度约束，两种长度可共存。
+    let sha16 = &sha256_hex(data)[..16];
     let dir_rel = format!("{yyyy}/{mm}");
     let dir_abs = st.media_dir.join(&dir_rel);
     fs::create_dir_all(&dir_abs).with_context(|| format!("创建媒体目录失败: {}", dir_abs.display()))?;
 
     let (ext, out_bytes, width, height, variants): (String, Vec<u8>, u32, u32, Vec<MediaVariant>) =
         if mime == "image/gif" {
-            // GIF：保留原文件（不重编码，避免丢动画帧）
-            let img = image::load_from_memory(data).map_err(|e| anyhow!("GIF 解码失败: {e}"))?;
-            let (w, h) = (img.width(), img.height());
+            // GIF：预检通过后保留原字节（不重编码，避免丢动画帧）；预检尺寸为逻辑屏幕（首帧画布）。
+            let (w, h) = precheck_image(data)?;
             ("gif".to_string(), data.to_vec(), w, h, Vec::new())
         } else {
+            // 先读头部 dimensions 拦截超限声明，再全解码（二道防线见 decode_oriented）。
+            let (pw, ph) = precheck_image(data)?;
             let img = decode_oriented(data)?;
             let (w, h) = (img.width(), img.height());
-            if w == 0 || h == 0 || w > 20000 || h > 20000 {
-                bail!("图片尺寸非法：{w}x{h}");
+            if w != pw || h != ph {
+                // 解码尺寸与预检不一致（如 EXIF 方向交换宽高）时仍按同一上限兜底校验。
+                if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM
+                    || u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS
+                {
+                    bail!("图片尺寸非法：{w}x{h}");
+                }
             }
             // 非 GIF 重编码（剥 EXIF 等元数据）
             let (ext, fmt) = match mime {
@@ -135,7 +179,7 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
                 let th = ((h as u64 * tw as u64) / (w as u64)).max(1) as u32;
                 let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
                 let Ok(buf) = encode(&resized, variant_fmt) else { continue };
-                let rel = format!("{dir_rel}/{sha8}-{tw}.{variant_ext}");
+                let rel = format!("{dir_rel}/{sha16}-{tw}.{variant_ext}");
                 let abs = st.media_dir.join(&rel);
                 if let Err(e) = fs::write(&abs, &buf) {
                     tracing::warn!("写入变体失败 {}: {e}", abs.display());
@@ -151,7 +195,7 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
             (ext.to_string(), encoded, w, h, variants)
         };
 
-    let rel = format!("{dir_rel}/{sha8}.{ext}");
+    let rel = format!("{dir_rel}/{sha16}.{ext}");
     let abs = st.media_dir.join(&rel);
     fs::write(&abs, &out_bytes).with_context(|| format!("写入媒体文件失败: {}", abs.display()))?;
     Ok(Processed {
@@ -171,7 +215,7 @@ pub async fn store_upload(st: &std::sync::Arc<AppState>, data: Vec<u8>, author_i
     let processed = tokio::task::spawn_blocking(move || process_and_store(&st2, &data, author_id, max_mb as i64))
     .await
     .map_err(|e| anyhow!("媒体处理任务失败: {e}"))??;
-    // 相同内容在同月重复上传：路径按 sha256 前 8 位生成，直接复用已有记录（避免 media.path 唯一约束报错）
+    // 相同内容同月重传按 media.path 查表复用（避免 path 唯一约束报错）；8 位旧路径与 16 位新路径可共存。
     if let Ok(Some(existing)) = repo::media_by_path(&st.db, &processed.path).await {
         return Ok(existing.id);
     }
@@ -254,22 +298,50 @@ pub fn derived_ext_mime(fm: &str) -> (&'static str, &'static str) {
 }
 
 /// 按 EXIF Orientation 旋转/翻转后的解码（B1）。
+/// 二道防线：`ImageReader::limits` 注入单边 20000 与 50MP×8B 分配上限；
+/// 预检已在调用方完成，此处仍独立拦截，防止其它调用点绕过。
 pub fn decode_oriented(data: &[u8]) -> Result<image::DynamicImage> {
     use image::ImageDecoder;
-    if let Ok(reader) = image::ImageReader::new(Cursor::new(data)).with_guessed_format() {
-        if let Ok(mut dec) = reader.into_decoder() {
-            let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
-            if let Ok(mut img) = image::DynamicImage::from_decoder(dec) {
-                img.apply_orientation(orientation);
-                return Ok(img);
-            }
+    let mut reader = match image::ImageReader::new(Cursor::new(data)).with_guessed_format() {
+        Ok(r) => r,
+        Err(e) => {
+            bail!("图片解码失败: {e}");
+        }
+    };
+    reader.limits(decode_limits());
+    if let Ok(mut dec) = reader.into_decoder() {
+        let (dw, dh) = dec.dimensions();
+        if dw > MAX_IMAGE_DIM || dh > MAX_IMAGE_DIM
+            || u64::from(dw) * u64::from(dh) > MAX_IMAGE_PIXELS
+        {
+            bail!("图片尺寸超过预检上限：{dw}x{dh}");
+        }
+        let orientation = dec.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+        if let Ok(mut img) = image::DynamicImage::from_decoder(dec) {
+            img.apply_orientation(orientation);
+            return Ok(img);
         }
     }
-    image::load_from_memory(data).map_err(|e| anyhow!("图片解码失败: {e}"))
+    // 兜底路径同样先过预检上限，避免 load_from_memory 全量解码超限图。
+    let _ = precheck_image(data)?;
+    load_from_memory_limited(data)
+}
+
+fn load_from_memory_limited(data: &[u8]) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(data))
+        .with_guessed_format()
+        .map_err(|e| anyhow!("图片解码失败: {e}"))?;
+    reader.limits(decode_limits());
+    reader
+        .decode()
+        .map_err(|e| anyhow!("图片解码失败: {e}"))
 }
 
 /// 最大派生边长。
 pub const DERIVED_MAX_DIM: u32 = 4096;
+
+/// fill 中间图像素硬顶：超过此值改走等比 fit 分支，避免数百 MB 中间图。
+pub const DERIVED_FILL_MAX_PIXELS: u64 = 16_000_000;
 
 /// 生成/读取派生图：源在 media_dir，缓存落在 data/derived/<sig>.<ext>。
 pub fn render_derived(
@@ -304,16 +376,21 @@ pub fn render_derived(
         let scale = (fw as f64 / ow as f64).max(fh as f64 / oh as f64);
         let rw = ((ow as f64 * scale).ceil() as u32).max(fw);
         let rh = ((oh as f64 * scale).ceil() as u32).max(fh);
-        let resized = img.resize_exact(rw, rh, filter);
-        let (sx, sy) = (rw - fw, rh - fh);
-        let (cx, cy) = match anchor {
-            "top" => (sx / 2, 0),
-            "bottom" => (sx / 2, sy),
-            "left" => (0, sy / 2),
-            "right" => (sx, sy / 2),
-            _ => (sx / 2, sy / 2),
-        };
-        resized.crop_imm(cx, cy, fw, fh)
+        // 硬顶：中间图超过 16MP 时改走等比 fit（目标框内），不再做可能数百 MB 的 resize_exact。
+        if u64::from(rw) * u64::from(rh) > DERIVED_FILL_MAX_PIXELS {
+            img.resize(fw.max(1), fh.max(1), filter)
+        } else {
+            let resized = img.resize_exact(rw, rh, filter);
+            let (sx, sy) = (rw - fw, rh - fh);
+            let (cx, cy) = match anchor {
+                "top" => (sx / 2, 0),
+                "bottom" => (sx / 2, sy),
+                "left" => (0, sy / 2),
+                "right" => (sx, sy / 2),
+                _ => (sx / 2, sy / 2),
+            };
+            resized.crop_imm(cx, cy, fw, fh)
+        }
     } else {
         let (fw, fh) = match (tw, th) {
             (0, 0) => (ow, oh),
@@ -395,5 +472,71 @@ mod tests {
             .unwrap();
         let dec = decode_oriented(&buf).unwrap();
         assert_eq!((dec.width(), dec.height()), (4, 2));
+    }
+
+    /// 最小 PNG：合法魔数 + IHDR（宽/高/位深 8/颜色类型 2/压缩 0/过滤 0/隔行 0）+ CRC
+    /// + 一个合法 zlib 空块 IDAT（对 1x1 RGB 足够，对超限声明仅作解码器头部就绪）+ IEND。
+    /// `image` 的 PNG decoder 构造需读到 IDAT 后才返回，故纯 IHDR 会 EOF；这里补最小 IDAT。
+    /// 数据本身仍不足以解码超限像素，`into_dimensions()` 只读头部即可拿到尺寸。
+    fn png_header_only(w: u32, h: u32) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, ty: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ty);
+            out.extend_from_slice(data);
+            // CRC32(type + data)（PNG 多项式，标准反射实现，内联避免引入新依赖）。
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in ty.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            out.extend_from_slice(&(crc ^ 0xFFFF_FFFF).to_be_bytes());
+        }
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        // zlib 空 stored 块：78 01（无压缩 zlib 头）+ 01 00 00 FF FF（LEN=0,NLEN）+ Adler32(1)。
+        chunk(&mut png, b"IDAT", &[0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01]);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn precheck_rejects_oversized_declared_dimensions_without_decode() {
+        // 20001 单边超限：截断 PNG 头已足以拒绝，不进入全解码。
+        let big = png_header_only(20_001, 1);
+        let err = precheck_image(&big).unwrap_err();
+        assert!(format!("{err}").contains("单边尺寸"), "err={err}");
+
+        // 20000x20000：单边未超但总像素 400M 超 50MP 上限。
+        let huge_pixels = png_header_only(20_000, 20_000);
+        let err = precheck_image(&huge_pixels).unwrap_err();
+        assert!(format!("{err}").contains("总像素"), "err={err}");
+    }
+
+    #[test]
+    fn precheck_allows_small_png_and_50mp_boundary() {
+        // 正常小 PNG（真实编码）通过。
+        let mut img = image::RgbaImage::new(4, 2);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([10, 20, 30, 255]);
+        }
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(precheck_image(&buf).unwrap(), (4, 2));
+
+        // 10000x5000 = 恰 50MP，应通过（上限为 <=）。
+        let boundary = png_header_only(10_000, 5_000);
+        assert_eq!(precheck_image(&boundary).unwrap(), (10_000, 5_000));
+
+        // 10000x5001 = 50,010,000 像素，超限被拒。
+        let over = png_header_only(10_000, 5_001);
+        assert!(precheck_image(&over).is_err());
     }
 }
