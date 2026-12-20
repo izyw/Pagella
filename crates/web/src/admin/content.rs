@@ -2418,8 +2418,10 @@ async fn rerender_all_contents(st: &Arc<AppState>) -> usize {
     n
 }
 
-/// 插件变更后的统一收尾（后台）：重放写路径过滤器 → 失效页面缓存 → 重建 Tier 0 静态页。
+/// 插件变更后的统一收尾（后台）：重放写路径过滤器 → 失效页面缓存 → 静态页重建。
 /// 顺序固定：静态页必须落在内容更新之后，否则会落盘旧内容。
+/// 审计 #7：重建尾段走静态队列（`spawn_static_rebuild` 独立线程 + 防抖），
+/// 不再在 async 任务里直跑 `rebuild_all` 占住 runtime worker 做全量渲染/压缩。
 fn spawn_plugin_change_rebuild(st: &Arc<AppState>) {
     let st = st.clone();
     tokio::spawn(async move {
@@ -2429,11 +2431,7 @@ fn spawn_plugin_change_rebuild(st: &Arc<AppState>) {
             let _ = st.bump_epoch().await;
         }
         let _ = crate::static_pages::rotate_to_old(&st);
-        match crate::static_pages::rebuild_all(&st).await {
-            Ok(n) => tracing::info!("静态落盘重建完成：{n} 页"),
-            Err(e) => tracing::warn!("静态落盘重建失败：{e:#}"),
-        }
-        crate::static_pages::cleanup_old(&st);
+        st.spawn_static_rebuild();
     });
 }
 
@@ -3070,13 +3068,12 @@ pub(super) async fn tools_rebuild(a: &mut Actx) -> Response {
         a.audit("cache.flush", "static", "重放写路径过滤器并重建（后台）").await;
         return a.redirect("/admin/tools?m=rebuilt");
     }
-    match crate::static_pages::rebuild_all(&a.st).await {
-        Ok(n) => {
-            a.audit("cache.flush", "static", &format!("重建 {n} 页")).await;
-            a.redirect("/admin/tools?m=rebuilt")
-        }
-        Err(e) => a.message_page("重建失败", &format!("{e:#}")),
-    }
+    // 审计 #7：不再在请求内 await 全量 rebuild_all（大站可达数十秒、占住请求连接）；
+    // 改走静态队列（独立线程 + 防抖），完成页数见日志/静态页状态提示。
+    let _ = crate::static_pages::rotate_to_old(&a.st);
+    a.st.spawn_static_rebuild();
+    a.audit("cache.flush", "static", "触发全量静态重建（后台队列）").await;
+    a.redirect("/admin/tools?m=rebuilt")
 }
 
 pub(super) async fn tools_flush(a: &mut Actx) -> Response {

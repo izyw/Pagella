@@ -1889,6 +1889,43 @@ async fn build_content_bundle(
     })
 }
 
+/// 批量按 id 取内容（单条 IN 查询；缺失 id 不在结果里）。供相关文章等批量拼装使用，
+/// 避免逐篇 `content_by_id` 的 N+1。放在本模块而非 repo,是为避开并行改动对 repo.rs 的占用，
+/// 语义与 `repo::content_by_id` 一致（SELECT * + FromRow）。
+async fn contents_by_ids(st: &AppState, ids: &[i64]) -> HashMap<i64, Content> {
+    let mut map: HashMap<i64, Content> = HashMap::new();
+    if ids.is_empty() {
+        return map;
+    }
+    let ph = vec!["?"; ids.len()].join(",");
+    let sql = format!("SELECT * FROM contents WHERE id IN ({ph})");
+    let mut q = sqlx::query_as::<_, Content>(&sql);
+    for id in ids {
+        q = q.bind(id);
+    }
+    match q.fetch_all(&st.db.pool).await {
+        Ok(rows) => {
+            for c in rows {
+                map.insert(c.id, c);
+            }
+        }
+        Err(e) => {
+            tracing::warn!("批量取内容失败（回退空结果）: {e:#}");
+        }
+    }
+    map
+}
+
+/// 按入参 id 顺序从批量结果里取出仍为已发布的内容（缺失 / 非 publish 跳过）。
+/// 与旧逐个 `content_by_id` + 状态过滤的顺序与结果一致，供 related 批量拼装与单测共用。
+fn ordered_published_contents(ids: &[i64], by_id: &HashMap<i64, Content>) -> Vec<Content> {
+    ids.iter()
+        .filter_map(|id| by_id.get(id))
+        .filter(|c| c.status == "publish")
+        .cloned()
+        .collect()
+}
+
 async fn render_content(
     st: &Arc<AppState>,
     c: &Content,
@@ -1917,12 +1954,21 @@ async fn render_content(
     let is_post = bundle.is_post;
     let comment_open = bundle.comment_open;
     let allow_comment = bundle.allow_comment;
-    // B3：翻译组（同 translation_key 的其他语言版本）
+    // B3：翻译组（同 translation_key 的其他语言版本）。批量取关联：译文数量小但同样一次查齐，
+    // 避免逐个 rels_for_content（与 related 同口径）。
     let mut translations: Vec<Value> = Vec::new();
     if !c.translation_key.trim().is_empty() {
-        for t in repo::translations_for(&st.db, c.translation_key.trim(), c.id).await.unwrap_or_default() {
-            let trels = repo::rels_for_content(&st.db, t.id).await.unwrap_or_default();
-            let turl = permalink(&t, site, first_category_slug(&trels));
+        let tlist = repo::translations_for(&st.db, c.translation_key.trim(), c.id).await.unwrap_or_default();
+        let tids: Vec<i64> = tlist.iter().map(|t| t.id).collect();
+        let trells = if tids.is_empty() {
+            HashMap::new()
+        } else {
+            repo::rels_for_contents(&st.db, &tids).await.unwrap_or_default()
+        };
+        for t in tlist {
+            let empty: Vec<Meta> = Vec::new();
+            let trels = trells.get(&t.id).unwrap_or(&empty);
+            let turl = permalink(&t, site, first_category_slug(trels));
             translations.push(json!({"id": t.id, "lang": t.lang, "title": t.title, "url": turl}));
         }
     }
@@ -1939,21 +1985,29 @@ async fn render_content(
             })
         })
         .collect();
-    // B4：相关内容（写路径打分 → 直接读表）
+    // B4：相关内容（写路径打分 → 直接读表）。批量取齐：content（IN）+ rels + fields 各一次，
+    // 查询数从最坏 ~3N（related_limit 20 => ~60）降到 ~4（related_for 本身 1 条）。
     let mut related: Vec<Value> = Vec::new();
-    for (rid, _score) in repo::related_for(&st.db, c.id, site.int("related_limit", 6).clamp(1, 20)).await.unwrap_or_default() {
-        if let Ok(Some(rc_)) = repo::content_by_id(&st.db, rid).await {
-            if rc_.status != "publish" {
-                continue;
+    {
+        let scored = repo::related_for(&st.db, c.id, site.int("related_limit", 6).clamp(1, 20)).await.unwrap_or_default();
+        let rids: Vec<i64> = scored.iter().map(|(id, _)| *id).collect();
+        if !rids.is_empty() {
+            let by_id = contents_by_ids(st, &rids).await;
+            let picked = ordered_published_contents(&rids, &by_id);
+            if !picked.is_empty() {
+                let pids: Vec<i64> = picked.iter().map(|p| p.id).collect();
+                let rels_map = repo::rels_for_contents(&st.db, &pids).await.unwrap_or_default();
+                let fields_map = repo::fields_for_contents(&st.db, &pids).await.unwrap_or_default();
+                for rc_ in &picked {
+                    let empty_metas: Vec<Meta> = Vec::new();
+                    let rrels = rels_map.get(&rc_.id).unwrap_or(&empty_metas);
+                    let rfields: Vec<(String, String)> = fields_map
+                        .get(&rc_.id)
+                        .map(|fs| fs.iter().map(|f| (f.name.clone(), f.value.clone())).collect())
+                        .unwrap_or_default();
+                    related.push(crate::site_ext::theme_card(st, rc_, rrels, &rfields).await);
+                }
             }
-            let rrels = repo::rels_for_content(&st.db, rc_.id).await.unwrap_or_default();
-            let rfields: Vec<(String, String)> = repo::fields_for_content(&st.db, rc_.id)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|f| (f.name, f.value))
-                .collect();
-            related.push(crate::site_ext::theme_card(st, &rc_, &rrels, &rfields).await);
         }
     }
     // 模板上下文直接用 serde_json::Map 组装（不用 json! 包大对象）：
@@ -2656,5 +2710,54 @@ mod tests {
         let s = c["snippet_html"].as_str().unwrap();
         assert!(s.contains("<mark>x</mark>"));
         assert!(!s.contains("<script>"));
+    }
+
+    fn mk_content(id: i64, status: &str) -> Content {
+        Content {
+            id,
+            title: format!("t{id}"),
+            title_raw: format!("t{id}"),
+            slug: format!("s{id}"),
+            r#type: "post".to_string(),
+            status: status.to_string(),
+            author_id: 1,
+            created_at: 100 + id,
+            modified_at: 200 + id,
+            text: String::new(),
+            html: String::new(),
+            html_hash: String::new(),
+            excerpt: String::new(),
+            comments_num: 0,
+            views: 0,
+            allow_comment: 1,
+            password: String::new(),
+            template: String::new(),
+            sort_order: 0,
+            cover_media_id: None,
+            url_path: String::new(),
+            sticky: 0,
+            lang: String::new(),
+            translation_key: String::new(),
+        }
+    }
+
+    /// related 批量拼装的顺序/过滤与旧逐个查一致：保序、跳过缺失与非 publish。
+    #[test]
+    fn ordered_published_preserves_order_and_filters() {
+        let mut by_id: HashMap<i64, Content> = HashMap::new();
+        by_id.insert(3, mk_content(3, "publish"));
+        by_id.insert(1, mk_content(1, "publish"));
+        by_id.insert(2, mk_content(2, "draft"));
+        by_id.insert(5, mk_content(5, "publish"));
+        // 4 缺失（已删除）、2 是草稿：应跳过；顺序按入参 [5,2,4,3,1]
+        let ids = [5i64, 2, 4, 3, 1];
+        let got: Vec<i64> = ordered_published_contents(&ids, &by_id).iter().map(|c| c.id).collect();
+        assert_eq!(got, vec![5, 3, 1]);
+        // 空输入 / 全缺失
+        assert!(ordered_published_contents(&[], &by_id).is_empty());
+        assert!(ordered_published_contents(&[9, 8], &by_id).is_empty());
+        // 重复 id 保持出现次数（与旧循环逐条 push 的行为一致）
+        let dup: Vec<i64> = ordered_published_contents(&[1, 1], &by_id).iter().map(|c| c.id).collect();
+        assert_eq!(dup, vec![1, 1]);
     }
 }

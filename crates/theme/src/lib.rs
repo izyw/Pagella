@@ -56,6 +56,31 @@ pub fn take_deps() -> Vec<String> {
     RENDER_DEPS.with(|d| std::mem::take(&mut *d.borrow_mut()))
 }
 
+/// 时区解析进程级缓存（审计 #7）：`date` / `time_format` 每次模板渲染都调 `tz_parse`
+/// （IANA 名称 → `chrono_tz::Tz` 的解析含查表），同一时区名在进程内恒定，缓存后只查表。
+/// 失败不缓存错误结果：非法时区每次都走解析并报错，保持现有错误语义。
+/// 缓存规模有界（时区名种类有限）：超上限整体清空一次兜底，防异常键撑内存。
+static TZ_CACHE: OnceLock<RwLock<HashMap<String, chrono_tz::Tz>>> = OnceLock::new();
+
+fn tz_cached(name: &str) -> Result<chrono_tz::Tz, minijinja::Error> {
+    let cell = TZ_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Ok(g) = cell.read() {
+        if let Some(tz) = g.get(name) {
+            return Ok(*tz);
+        }
+    }
+    let parsed = pagella_core::util::tz_parse(name).map_err(|e| {
+        minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+    })?;
+    if let Ok(mut g) = cell.write() {
+        if g.len() >= 256 {
+            g.clear();
+        }
+        g.insert(name.to_string(), parsed);
+    }
+    Ok(parsed)
+}
+
 /// 站点当前语言（B3：主题 `t()` 文案翻译；由宿主启动时从站点设置写入）。
 pub fn set_site_lang(lang: &str) {
     static L: OnceLock<Mutex<String>> = OnceLock::new();
@@ -660,9 +685,7 @@ impl ThemeEngine {
                 let zone = tz
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| default_tz_date.clone());
-                let parsed = pagella_core::util::tz_parse(&zone).map_err(|e| {
-                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
-                })?;
+                let parsed = tz_cached(&zone)?;
                 Ok(fmt_local(secs, parsed, &fmt))
             },
         );
@@ -878,9 +901,7 @@ impl ThemeEngine {
                 let zone = tz
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| default_tz.clone());
-                let parsed = pagella_core::util::tz_parse(&zone).map_err(|e| {
-                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
-                })?;
+                let parsed = tz_cached(&zone)?;
                 Ok(fmt_local(secs, parsed, &fmt))
             });
             env.add_filter("truncate", |v: Value, n: usize, suffix: Option<String>| -> String {
@@ -1577,5 +1598,18 @@ mod tests {
         let bak_content = fs::read(root.join(baks[0])).unwrap();
         assert_eq!(bak_content, b"old-css");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// tz 缓存：同名命中同值、失败不缓存且每次都报错（保持现有错误语义）。
+    #[test]
+    fn tz_cached_same_name_same_value_and_failure_not_cached() {
+        let a = tz_cached("Asia/Shanghai").unwrap();
+        let b = tz_cached("Asia/Shanghai").unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, pagella_core::util::tz_parse("Asia/Shanghai").unwrap());
+        assert!(tz_cached("Not/AZone").is_err());
+        assert!(tz_cached("Not/AZone").is_err());
+        // 失败后合法名仍可解析（未污染缓存）
+        assert_eq!(tz_cached("UTC").unwrap(), chrono_tz::UTC);
     }
 }

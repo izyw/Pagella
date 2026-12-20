@@ -23,7 +23,7 @@ pub mod registry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -547,8 +547,40 @@ pub struct PluginInfo {
 
 struct PluginSet {
     entries: Vec<Arc<PluginEntry>>,
-    /// 已启用且可执行插件声明的全部钩子（reload 时预计算，`has_hook` 热路径 O(1) 查询）。
+    /// 已启用且可执行插件声明的全部钩子（reload 时预计算，`has_hook` 溢出回退查询）。
     hooks: HashSet<String>,
+    /// 钩子名 → bit 下标（reload 时按字典序分配，≤64 个时 `hook_bits` 完整覆盖）。
+    hook_index: HashMap<String, u32>,
+    /// `hook_bits` 是否完整覆盖 `hooks`：钩子种类 >64 时为 false，has_hook 回退 HashSet（见 `has_hook`）。
+    hook_bits_complete: bool,
+    /// 已启用钩子位图镜像：bit i 置位 ⟺ `hook_index` 中下标为 i 的钩子已启用。
+    /// `has_hook` 快路径只做原子读 + 一次哈希查表（映射表不变时只有读锁竞争极低），
+    /// 免除原「读锁 + Arc 克隆整集 + HashSet 查询」。reload 时整体重置。
+    hook_bits: AtomicU64,
+}
+
+impl PluginSet {
+    fn new(entries: Vec<Arc<PluginEntry>>, hooks: HashSet<String>) -> Self {
+        let mut names: Vec<&String> = hooks.iter().collect();
+        names.sort();
+        let mut hook_index: HashMap<String, u32> = HashMap::new();
+        let mut bits: u64 = 0;
+        for (i, n) in names.iter().enumerate() {
+            if i >= 64 {
+                break;
+            }
+            hook_index.insert((*n).clone(), i as u32);
+            bits |= 1u64 << i;
+        }
+        let complete = hook_index.len() == hooks.len();
+        PluginSet {
+            entries,
+            hooks,
+            hook_index,
+            hook_bits_complete: complete,
+            hook_bits: AtomicU64::new(bits),
+        }
+    }
 }
 
 pub struct PluginEngine {
@@ -665,7 +697,7 @@ impl PluginEngine {
         PluginEngine {
             plugins_dir,
             data_dir,
-            state: RwLock::new(Arc::new(PluginSet { entries: Vec::new(), hooks: HashSet::new() })),
+            state: RwLock::new(Arc::new(PluginSet::new(Vec::new(), HashSet::new()))),
             mail: RwLock::new(None),
             registry: RwLock::new(registry::Registrations::default()),
         }
@@ -794,7 +826,7 @@ impl PluginEngine {
         }
         let (regs, per) = registry::merge_registrations(&raw);
         *self.registry.write().unwrap_or_else(|e| e.into_inner()) = regs;
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PluginSet { entries: entries.clone(), hooks });
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PluginSet::new(entries.clone(), hooks));
 
         // 注册定时任务重建：先清掉旧的 reg:* 任务，再按本次注册结果写入；停用插件的全部任务取消
         let _ = repo::task_clear_registered(db).await;
@@ -889,10 +921,22 @@ impl PluginEngine {
     }
 
     /// 是否有已启用且可执行的插件挂载了指定钩子。热路径先问这一句，无插件时直接跳过
-    /// `run_filter` / `run_action` 的调度开销（读锁 + Arc 克隆 + 遍历）。
+    /// `run_filter` / `run_action` 的调度开销。
+    ///
+    /// 快路径（位图完整覆盖，钩子种类 ≤64）：原子读位图 + 查映射表，不克隆整集。
+    /// 溢出（>64 种钩子）：回退旧 HashSet 查询（语义不变，只是多一次哈希）。
+    /// 并发语义与旧实现一致：读到的是某一时刻的快照集（reload 原子替换 Arc），
+    /// 位图随集在同一 Arc 内构造、构造完成前不对读方可见，无撕裂读。
     pub fn has_hook(&self, hook: &str) -> bool {
-        let set = self.state.read().unwrap_or_else(|e| e.into_inner()).clone();
-        set.hooks.contains(hook)
+        let set = self.state.read().unwrap_or_else(|e| e.into_inner());
+        if set.hook_bits_complete {
+            match set.hook_index.get(hook) {
+                Some(&bit) => set.hook_bits.load(Ordering::Relaxed) & (1u64 << bit) != 0,
+                None => false,
+            }
+        } else {
+            set.hooks.contains(hook)
+        }
     }
 
     pub fn is_enabled(&self, id: &str) -> bool {
@@ -1283,6 +1327,34 @@ impl PluginEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// has_hook 位图：≤64 完整覆盖时位图查询与 HashSet 一致；>64 溢出回退 HashSet。
+    #[test]
+    fn hook_bitmap_matches_set_and_overflow_falls_back() {
+        let hooks: HashSet<String> = ["filter.title", "action.post.published", "filter.content"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let set = PluginSet::new(Vec::new(), hooks);
+        assert!(set.hook_bits_complete);
+        for h in ["filter.title", "action.post.published", "filter.content"] {
+            let bit = set.hook_index[h];
+            assert_ne!(set.hook_bits.load(Ordering::Relaxed) & (1u64 << bit), 0, "{h} 应置位");
+        }
+        assert!(!set.hook_index.contains_key("filter.nope"));
+        // 溢出：65 种钩子 → 不完整，has_hook 回退路径必须仍正确（含第 65 个）；
+        // 走 Engine 公开面验证一遍（空引擎 false；换集后 true）。
+        let many: HashSet<String> = (0..65).map(|i| format!("hook.{i}")).collect();
+        let set2 = PluginSet::new(Vec::new(), many);
+        assert!(!set2.hook_bits_complete);
+        assert!(set2.hooks.contains("hook.64"));
+        let eng = PluginEngine::new(PathBuf::from("."), PathBuf::from("."));
+        assert!(!eng.has_hook("hook.0"));
+        *eng.state.write().unwrap() = Arc::new(set2);
+        assert!(eng.has_hook("hook.64"));
+        assert!(eng.has_hook("hook.0"));
+        assert!(!eng.has_hook("hook.absent"));
+    }
 
     #[test]
     fn code_copy_wraps_pre_blocks() {

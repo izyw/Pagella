@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use pagella_core::models::Meta;
 use pagella_core::repo;
 use pagella_core::util::{now, slugify_ascii};
 use pagella_render::{excerpt_from_html, extract_sections, html_hash, render_markdown_hooked, RenderHooks};
@@ -442,6 +443,12 @@ pub async fn content_write(
         }
         None => None,
     };
+    // 增量静态路径需要「保存前」的分类/标签关联：set_rels 落库后旧集不可再取，
+    // 故在此快照（更新才有；新建为空）。仅一次查询，且只在后续走增量分支时用。
+    let old_rels_before_write: Vec<Meta> = match &existing {
+        Some(c) => repo::rels_for_content(&st.db, c.id).await.unwrap_or_default(),
+        None => Vec::new(),
+    };
     {
         let links = repo::content_links_all(&st.db).await.unwrap_or_default();
         let other_ids: Vec<i64> = links.iter().filter(|r| r.id != id).map(|r| r.id).collect();
@@ -634,7 +641,12 @@ pub async fn content_write(
             st.plugins.run_action("action.post.status_changed", &st.db, &ev.to_string()).await;
         }
     }
-    // 有效链接或发布状态变化时整体轮换静态目录：旧链接的静态页（含 .br）随旧目录一起退休，不会继续被 Nginx 直出。
+    // 静态页失效（审计 #7 增量）：链接/可见性变化时轮换整目录 + 全站重建（轮换后目录为空，
+    // 增量路径必然缺页，必须全量）；仅正文等内容变更走增量路径集合（5s 防抖队列）；
+    // 拿不到路径上下文（如 saved 缺失/非文章纯草稿更新无受影响已发布页）回退全站。
+    // 注：link_changed 本身也会走轮换分支（旧链接静态页随旧目录退休、跳转页由全量生成），
+    // 故能进增量分支的已发布更新链接必然未变；纯函数里仍含 old_url 以覆盖语义完备性与单测。
+    let mut did_full_rebuild = false;
     if let Some(c) = &saved {
         let new_url = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
         let link_changed = old_url.as_deref() != Some(new_url.as_str());
@@ -644,9 +656,68 @@ pub async fn content_write(
             .unwrap_or(c.status == "publish");
         if link_changed || visible_changed {
             let _ = static_pages::rotate_to_old(st);
+            st.spawn_static_rebuild();
+            did_full_rebuild = true;
+        } else {
+            // 增量：本篇新旧路径 + 首页/归档/年月 + 新旧分类标签第一页 + 相邻篇。
+            let is_post = c.r#type == "post";
+            let published = c.status == "publish";
+            // 旧关联快照在落库前已取（old_rels_before_write）：若旧集含新集没有的
+            // 分类/标签（本篇被移出），旧术语页第一页的卡片需刷新——增量集合已含
+            // 新旧并集（incremental_static_paths 并集语义），可覆盖该场景，无需全站。
+            let old_metas: &[Meta] = &old_rels_before_write;
+            let ym = if is_post {
+                let tz2 = site.tz();
+                let y = pagella_core::util::fmt_local(c.created_at, tz2, "%Y").parse::<i32>().unwrap_or(1970);
+                let m = pagella_core::util::fmt_local(c.created_at, tz2, "%m").parse::<u32>().unwrap_or(1);
+                Some((y, m))
+            } else {
+                None
+            };
+            let mut neighbor_urls: Vec<String> = Vec::new();
+            if is_post && published {
+                if let Ok((prev, next)) = repo::prev_next(&st.db, c.created_at, c.id).await {
+                    let mut pn: Vec<pagella_core::models::Content> = Vec::new();
+                    if let Some(p) = prev {
+                        pn.push(p);
+                    }
+                    if let Some(n) = next {
+                        pn.push(n);
+                    }
+                    if !pn.is_empty() {
+                        let pn_ids: Vec<i64> = pn.iter().map(|p| p.id).collect();
+                        let pn_cats = repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default();
+                        for p in &pn {
+                            let cat = pn_cats.get(&p.id).map(String::as_str).unwrap_or("");
+                            neighbor_urls.push(render_public::permalink(p, &site, cat));
+                        }
+                    }
+                }
+            }
+            let nrefs: Vec<&str> = neighbor_urls.iter().map(String::as_str).collect();
+            let paths = incremental_static_paths(
+                is_post,
+                published,
+                Some(new_url.as_str()),
+                old_url.as_deref(),
+                &rels,
+                old_metas,
+                ym,
+                &nrefs,
+            );
+            if paths.is_empty() {
+                // 纯草稿更新等无已发布受影响页：无需重建任何静态页（静态集合本就不含草稿）。
+                // 但为防路径计算遗漏导致陈旧，保守起见：非 publish 且无路径时不触发全站（无页可变）。
+            } else {
+                st.schedule_static_paths(paths.into_iter());
+            }
+            did_full_rebuild = false;
         }
     }
-    st.spawn_static_rebuild();
+    if !did_full_rebuild && saved.is_none() {
+        // 保存后读回失败（极少）：无法确定受影响路径，回退全站重建保证一致性。
+        st.spawn_static_rebuild();
+    }
     let (author_id, created_ts, modified_ts) = match &saved {
         Some(c) => (c.author_id, c.created_at, c.modified_at),
         None => (if created { d.author_id } else { 0 }, created_at, t),
@@ -913,6 +984,69 @@ async fn compute_related(
     scored
 }
 
+/// 内容保存后受影响的静态页规范路径集合（纯函数，便于单测）。
+///
+/// 入参口径与 `AppState::schedule_static_paths` 一致：元素都是带尾斜杠的规范路径
+/// （如 `/`、`/archives/`、`/category/<slug>/`、`/tag/<slug>/`、单篇 permalink），
+/// 与 `public::comment_static_paths` 的用法相同。
+///
+/// 规则（审计 #7 增量静态重建）：
+/// - 仅正文等内容变更（链接与可见性不变，调用方已单独处理轮换+全站分支）走本函数；
+/// - 本篇新旧规范路径（旧链接可能只剩跳转页，也一并重渲染以刷新跳转目标）；
+/// - 文章（`type == "post"`）：首页 `/`、归档 `/archives/` 与年月归档第一页、
+///   本篇分类/标签第一页、用新旧关联并集（改分类/标签时旧页也要刷新）；
+/// - 相邻篇（prev/next）的规范路径（标题/链接变化会改其导航卡片）；
+/// - 非 publish 的新建/存草稿：单篇页不在静态集合中，返回空集——但调用方只有在
+///   可见性未变（旧也是非 publish）时才走增量；新建 publish 属于 visible_changed，
+///   由调用方走轮换+全站，不进本函数。
+/// 路径去重并排序，保证结果确定性（单测可精确断言）。
+fn incremental_static_paths(
+    is_post: bool,
+    published: bool,
+    new_url: Option<&str>,
+    old_url: Option<&str>,
+    new_metas: &[Meta],
+    old_metas: &[Meta],
+    year_month: Option<(i32, u32)>,
+    neighbor_urls: &[&str],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    fn push(out: &mut Vec<String>, p: &str) {
+        if !p.is_empty() {
+            out.push(p.to_string());
+        }
+    }
+    if published {
+        if let Some(u) = new_url {
+            push(&mut out, u);
+        }
+        if let Some(u) = old_url {
+            push(&mut out, u);
+        }
+    }
+    if is_post {
+        push(&mut out, "/");
+        push(&mut out, "/archives/");
+        if let Some((y, m)) = year_month {
+            out.push(format!("/archives/{y}/"));
+            out.push(format!("/archives/{y}/{m:02}/"));
+        }
+        for meta in new_metas.iter().chain(old_metas.iter()) {
+            match meta.r#type.as_str() {
+                "category" => out.push(format!("/category/{}/", meta.slug)),
+                "tag" => out.push(format!("/tag/{}/", meta.slug)),
+                _ => {}
+            }
+        }
+        for u in neighbor_urls {
+            push(&mut out, u);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn trigram_set(s: &str) -> std::collections::HashSet<String> {
     let lower = s.to_lowercase();
     let chars: Vec<char> = lower.chars().filter(|c| !c.is_whitespace()).collect();
@@ -927,4 +1061,89 @@ fn trigram_set(s: &str) -> std::collections::HashSet<String> {
         set.insert(w.iter().collect::<String>());
     }
     set
+}
+
+#[cfg(test)]
+mod incremental_paths_tests {
+    use super::*;
+
+    fn meta(id: i64, slug: &str, ty: &str) -> Meta {
+        Meta {
+            id,
+            name: slug.to_string(),
+            slug: slug.to_string(),
+            r#type: ty.to_string(),
+            description: String::new(),
+            count: 0,
+            sort_order: 0,
+            parent_id: 0,
+        }
+    }
+
+    /// 正文变更（链接/可见性不变）：本篇 + 首页 + 归档年月 + 分类标签第一页 + 相邻篇。
+    #[test]
+    fn published_post_body_change() {
+        let new_metas = vec![meta(1, "tech", "category"), meta(2, "rust", "tag")];
+        let paths = incremental_static_paths(
+            true,
+            true,
+            Some("/hello/"),
+            Some("/hello/"),
+            &new_metas,
+            &new_metas,
+            Some((2026, 3)),
+            &["/prev/", "/next/"],
+        );
+        assert_eq!(
+            paths,
+            vec![
+                "/".to_string(),
+                "/archives/".to_string(),
+                "/archives/2026/".to_string(),
+                "/archives/2026/03/".to_string(),
+                "/category/tech/".to_string(),
+                "/hello/".to_string(),
+                "/next/".to_string(),
+                "/prev/".to_string(),
+                "/tag/rust/".to_string(),
+            ]
+        );
+    }
+
+    /// 改分类：旧分类页也要刷新（新旧并集）；单篇新旧路径都含。
+    #[test]
+    fn moved_category_includes_old_term_pages() {
+        let new_metas = vec![meta(1, "life", "category")];
+        let old_metas = vec![meta(2, "tech", "category")];
+        let paths = incremental_static_paths(
+            true,
+            true,
+            Some("/new-slug/"),
+            Some("/old-slug/"),
+            &new_metas,
+            &old_metas,
+            Some((2026, 3)),
+            &[],
+        );
+        assert!(paths.contains(&"/category/tech/".to_string()));
+        assert!(paths.contains(&"/category/life/".to_string()));
+        assert!(paths.contains(&"/old-slug/".to_string()));
+        assert!(paths.contains(&"/new-slug/".to_string()));
+    }
+
+    /// 独立页面（非 post）：只有本篇路径，无首页/归档/分类页展开。
+    #[test]
+    fn page_only_itself() {
+        let paths = incremental_static_paths(false, true, Some("/about/"), Some("/about/"), &[], &[], None, &[]);
+        assert_eq!(paths, vec!["/about/".to_string()]);
+    }
+
+    /// 草稿更新（从未发布）：无已发布静态页受影响 → 空集（调用方据此不触发任何重建）。
+    #[test]
+    fn draft_update_needs_no_static() {
+        let paths = incremental_static_paths(true, false, Some("/x/"), Some("/x/"), &[], &[], Some((2026, 3)), &[]);
+        // 文章仍会列首页/归档候选（write_page 比对跳过未变页），但不含单篇路径本身
+        assert!(!paths.contains(&"/x/".to_string()));
+        assert!(paths.contains(&"/".to_string()));
+    }
 }

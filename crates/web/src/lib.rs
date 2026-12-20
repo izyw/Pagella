@@ -839,17 +839,17 @@ impl AppState {
 
     /// 重新读取 options；仅当主题或其覆盖项变化时才重建主题运行时。
     pub async fn refresh_site(&self) -> Result<SiteOptions> {
-        let old = self.site_opts();
         let s = SiteOptions::load(&self.db).await?;
-        // epoch 变化后旧缓存键（含 epoch）已不可达：直接清空两层缓存，避免旧条目继续占内存直到容量淘汰
-        if s.epoch() != old.epoch() {
-            self.cache.clear();
-        }
-        let old_slug = old.theme();
-        let new_slug = s.theme();
-        let need_theme = old_slug != new_slug
-            || collect_theme_overrides(&old, &old_slug) != collect_theme_overrides(&s, &new_slug);
+        // 审计 #7：epoch 变化不再全清页面缓存。页面/搜索缓存键均含 epoch
+        //（render_public 缓存键构造：`p:<epoch>:...` / `s:<epoch>:...`），
+        // 旧键自然不可达；内存靠 moka 容量淘汰回收（weighted_size 上界），
+        // KeyRegistry 精确失效（cache.rs invalidate_group）处理评论等定向失效。
+        // 全清会让每次保存（bump_epoch→refresh_site）把整站热点缓存清空、引发集体回源。
         let new_epoch = s.epoch();
+        let old_snapshot = self.site_opts();
+        let need_theme = old_snapshot.theme() != s.theme()
+            || collect_theme_overrides(&old_snapshot, &old_snapshot.theme())
+                != collect_theme_overrides(&s, &s.theme());
         *self.site.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(s.clone());
         // 先写快照再发布 epoch/代数（Release）：读到新版本的线程必然看到新快照。
         self.site_epoch_fast.store(new_epoch, Ordering::Release);
