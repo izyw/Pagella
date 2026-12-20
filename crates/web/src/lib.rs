@@ -5,6 +5,7 @@
 
 pub mod admin;
 pub mod api;
+pub mod api_ext;
 pub mod builtin;
 pub mod cache;
 pub mod content_write;
@@ -1538,13 +1539,34 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
 }
 
 async fn root_dispatch(State(st): State<Arc<AppState>>, req: Request) -> Response {
-    let path = req.uri().path();
+    let path = req.uri().path().to_string();
     let is_admin = path == "/admin" || path.starts_with("/admin/");
     let is_api = path == "/api" || path.starts_with("/api/");
     if is_admin {
         admin::dispatch(st, req).await
+    } else if path == "/api/v1/public" || path.starts_with("/api/v1/public/") {
+        // 公开只读接口：免登录，由 api_ext 自行按 IP 限流。
+        api_ext::public_dispatch(st, req).await
     } else if is_api {
-        api::dispatch(st, req).await
+        // 扩展接口（用户完整管理、令牌自助）只接管自己负责的路径，其余交给原主模块，
+        // 保证 posts/comments/media/metas/options/types/ext/me 行为与限流/鉴权完全不变。
+        // 路径判定须在 consume Request 之前完成，否则 move 后无法回落。
+        let segs: Vec<String> = path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(crate::http_util::percent_decode)
+            .collect();
+        let rest: Vec<&str> = segs.iter().skip(1).map(String::as_str).collect();
+        let handled = matches!(
+            rest.as_slice(),
+            ["v1", "tokens"] | ["v1", "tokens", _] | ["v1", "users"] | ["v1", "users", _] | ["v1", "users", _, "password"]
+        );
+        if handled {
+            api_ext::dispatch(st, req).await
+        } else {
+            api::dispatch(st, req).await
+        }
     } else {
         public::dispatch(st, req).await
     }
