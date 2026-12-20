@@ -10,7 +10,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use pagella_core::config::Config;
 use pagella_core::repo;
-use pagella_core::util::{fmt_local, now, password_hash, password_is_weak, random_hex, sha256_hex, slugify_ascii, tz_parse};
+use pagella_core::util::{
+    acquire_migrate_lock, atomic_write_with_mode, fmt_local, now, password_hash, password_is_weak, random_hex,
+    sha256_hex, slugify_ascii, tz_parse,
+};
 use pagella_core::version::{version_line, APP_VERSION};
 use pagella_core::Db;
 
@@ -437,12 +440,10 @@ fn write_config(cfg: &Config, path: &Path) -> Result<()> {
         "# Pagella 配置文件（由 `pagella install` 生成，权限 0640）\n# 字段说明见 config.example.toml；环境变量 PAGELLA__SECTION__KEY 可覆盖。\n{}",
         cfg.to_toml()?
     );
-    std::fs::write(path, text).with_context(|| format!("写配置失败：{}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o640));
-    }
+    // 审计 #4：原子写 + 0640 在 rename 前定死。旧逻辑「fs::write 直写后事后 chmod 且吞错」：
+    // 写一半进程挂掉 config 已截断、且窗口期内权限是默认宽松值，事后 chmod 失败也不报错。
+    atomic_write_with_mode(path, text.as_bytes(), 0o640)
+        .with_context(|| format!("写配置失败（原子写 0640）：{}", path.display()))?;
     Ok(())
 }
 
@@ -513,7 +514,8 @@ async fn cmd_install(args: InstallArgs, cfg_path: &Path) -> Result<()> {
     write_config(&cfg, cfg_path)?;
     println!("✓ 已写入配置：{}", cfg_path.display());
 
-    // 5) 建库 + 迁移
+    // 5) 建库 + 迁移：审计 #4 迁移锁（install 是新建/升级库的入口，与 migrate 共用 var/.migrate.lock）
+    let _migrate_lock = acquire_migrate_lock(&cfg.data_dir())?;
     let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
     let schema = db.migrate().await?;
     repo::opt_ensure_defaults(&db).await?;
@@ -576,24 +578,49 @@ async fn cmd_install(args: InstallArgs, cfg_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// 迁移前留底（审计 #4）：在 `migrate()` 执行前用 `Db::backup_to`（VACUUM INTO，
+/// 数据一致、无 WAL 丢失）生成 `var/backups/pre-migrate-<cur_schema>-<ts>.db`，
+/// 校验存在且 size>0 后才放行迁移。复核修复 3 现状：其 migrate 前副本仍是
+/// `fs::copy` 裸拷主库文件——WAL 模式下未 checkpoint 的页只在 -wal 里，裸拷会丢数据，
+/// 且固定名 `db.bak` 覆盖旧留底；本次一并换掉。
+/// 返回备份路径；无待迁移（cur==0 空库/已最新）时返回 None（调用方自行决定）。
+async fn backup_before_migrate(db: &Db, cfg: &Config) -> Result<Option<PathBuf>> {
+    let cur = db.schema_version().await?;
+    if cur == 0 {
+        // 空库：尚无用户数据，migrate 建表无需留底（与修复 3 后 cmd_migrate 的 cur>0 门槛一致）。
+        return Ok(None);
+    }
+    let stamp = fmt_local(now(), tz_parse("UTC").unwrap(), "%Y%m%d-%H%M%S");
+    let dir = cfg.data_dir().join("backups");
+    std::fs::create_dir_all(&dir).with_context(|| format!("创建留底目录失败：{}", dir.display()))?;
+    let mut path = dir.join(format!("pre-migrate-{cur}-{stamp}.db"));
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("pre-migrate-{cur}-{stamp}-{n}.db"));
+        n += 1;
+    }
+    db.backup_to(&path)
+        .await
+        .with_context(|| format!("迁移前留底失败（{}），中止迁移", path.display()))?;
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        bail!("迁移前留底文件为空（{}），中止迁移", path.display());
+    }
+    Ok(Some(path))
+}
+
 async fn cmd_migrate(cfg: &Config) -> Result<()> {
     let db_path = PathBuf::from(&cfg.database.path);
+    // 审计 #4：迁移文件锁（var/.migrate.lock）。serve（bootstrap 自动迁移）与 migrate
+    // 共用同一把锁时才能真正互斥——serve 侧需在 bootstrap 前拿锁，本次由 修复5 代理在
+    // crates/web/src/lib.rs 的 bootstrap 调用点接入（本任务不改 lib.rs）；cli 的 migrate
+    // 与 install 分支在此拿锁。拿不到锁直接 bail，不做等待重试。
+    let _migrate_lock = acquire_migrate_lock(&cfg.data_dir())?;
     let existed = db_path.exists();
     let cur_schema = if existed {
         let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
-        let cur = db.schema_version().await?;
-        if cur > 0 {
-            let bak = db_path.with_extension("db.bak");
-            // 迁移前副本：清理旧副本、拷贝都必须成功，失败中止迁移——副本不可靠时不迁，
-            // 并打印真实原因（而不是无条件声称已保留）。
-            match std::fs::remove_file(&bak) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => bail!("删除旧迁移前副本 {} 失败：{e}", bak.display()),
-            }
-            std::fs::copy(&db_path, &bak)
-                .with_context(|| format!("保留迁移前副本失败（{} → {}）", db_path.display(), bak.display()))?;
-            println!("• 已保留迁移前副本：{}", bak.display());
+        if let Some(bak) = backup_before_migrate(&db, cfg).await? {
+            println!("• 已保留迁移前留底：{}", bak.display());
         }
         let s = db.migrate().await?;
         s
@@ -619,6 +646,16 @@ async fn cmd_serve(cfg: Config, bind: Option<String>, watch: bool) -> Result<()>
     let workers = cfg.server.workers;
     let data_dir = cfg.data_dir();
     let static_dir = cfg.cache.static_dir.clone();
+    // 审计 #4 迁移锁（serve 入口）：bootstrap 内部会 `db.migrate()` 自动迁移，
+    // 必须与 `pagella migrate` 用同一把 var/.migrate.lock 互斥——否则 serve 与 migrate
+    // 同时跑会双迁同一库。锁持有至 serve 进程退出（覆盖整个 bootstrap+serve 生命周期），
+    // 期间 `migrate`/`install`/第二个 serve 都会被拒（这是预期的：先停服再迁移）。
+    // TODO(审计#4/修复5)：serve 侧「迁移前留底」的接入点在 crates/web/src/lib.rs 的
+    // `AppState::bootstrap` 内 `db.migrate().await?`（约 :592）之前，需调用留底流程：
+    // 本文件的 `backup_before_migrate` 目前是 cli 私有函数，修复5 代理在 lib.rs 接入时
+    // 请把它提升为 core 公共 API（如 `pagella_core::util::backup_before_migrate`）或在
+    // lib.rs 复制逻辑，并在调用前同样持本锁。本次任务按分工不改 lib.rs，只在 cli 层持锁。
+    let _migrate_lock = acquire_migrate_lock(&data_dir)?;
     let state = pagella_web::AppState::bootstrap(cfg).await?;
 
     // 冷启动预热静态页（Tier 0 默认开；目录为空时在后台补建）

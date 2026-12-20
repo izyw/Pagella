@@ -3,7 +3,12 @@
 # 加载规则：文件不存在 → 报错并提示执行 `pagella install`；未知字段 → 警告不报错；
 #           secret_key 缺失 → 拒绝启动。
 # 覆盖规则：文件值优先于内置默认值，环境变量 PAGELLA__SECTION__KEY 优先于文件
-#           （例：PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com）。
+# （例：PAGELLA__SERVER__PUBLIC_URL=https://blog.example.com）。
+#
+# 运维说明（审计 #4，无新增配置键）：`pagella migrate` / `install`（及 serve 启动期间）
+# 用数据目录下的 `.migrate.lock` 互斥，迁移前 VACUUM INTO 留底到 `backups/pre-migrate-<schema>-<时间>.db`；
+# 配置与主题/媒体/静态页写入均为原子写（临时文件 fsync 后 rename），进程中断不会留半截文件。
+# 进程被强杀时 .migrate.lock 可能残留，确认无迁移进程后删除该文件即可恢复。
 
 [server]
 # 监听地址。默认只监听回环，由同容器内的 Nginx 反代访问。

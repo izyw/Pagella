@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use pagella_core::repo;
-use pagella_core::util::{fmt_local, now, sha256_hex};
+use pagella_core::util::{atomic_write, fmt_local, now, random_hex, sha256_hex};
 
 use crate::AppState;
 
@@ -181,7 +181,8 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
                 let Ok(buf) = encode(&resized, variant_fmt) else { continue };
                 let rel = format!("{dir_rel}/{sha16}-{tw}.{variant_ext}");
                 let abs = st.media_dir.join(&rel);
-                if let Err(e) = fs::write(&abs, &buf) {
+                // 变体原子写（审计 #4）：半截变体文件不会被误引；失败仍跳过该档位（与其余档位独立）。
+                if let Err(e) = atomic_write(&abs, &buf) {
                     tracing::warn!("写入变体失败 {}: {e}", abs.display());
                     continue;
                 }
@@ -197,7 +198,8 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
 
     let rel = format!("{dir_rel}/{sha16}.{ext}");
     let abs = st.media_dir.join(&rel);
-    fs::write(&abs, &out_bytes).with_context(|| format!("写入媒体文件失败: {}", abs.display()))?;
+    // 原图原子写（审计 #4）：写一半不留半截文件；失败中止入库。
+    atomic_write(&abs, &out_bytes).with_context(|| format!("写入媒体文件失败: {}", abs.display()))?;
     Ok(Processed {
         path: rel,
         mime: mime.to_string(),
@@ -419,10 +421,9 @@ pub fn render_derived(
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = cache_path.with_extension(format!("{}.tmp", now()));
-    if fs::write(&tmp, &buf).is_ok() {
-        let _ = fs::rename(&tmp, cache_path);
-    }
+    // 派生图缓存原子写（审计 #4）：tmp 随机后缀防同秒撞名，失败只丢缓存不影响本次返回。
+    let tmp = cache_path.with_extension(format!("{}.tmp-{}", now(), random_hex(3)));
+    let _ = atomic_write(&tmp, &buf);
     Ok(buf)
 }
 

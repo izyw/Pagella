@@ -1,4 +1,4 @@
-//! 工具：时间/时区（§17）、口令（§18.1）、TOTP（§18.2）、Cookie 签名、zip 安全解压（§18.9）、路径安全。
+//! 工具：时间/时区（§17）、口令（§18.1）、TOTP（§18.2）、Cookie 签名、原子文件写（§18.10）、zip 安全解压（§18.9）、路径安全。
 
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -7,7 +7,7 @@ use chrono::{NaiveDate, SecondsFormat, TimeZone};
 use chrono_tz::Tz;
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -370,4 +370,287 @@ pub fn extract_zip_safe(bytes: &[u8], dest: &Path) -> Result<()> {
         std::fs::write(&out, &buf)?;
     }
     Ok(())
+}
+
+// ---------- 原子文件写 + fsync（审计 #4 / §18.10） ----------
+//
+// 杜绝「直写截断」：进程在写到一半被 kill / 断电时，原文件要么完整保留旧版，
+// 要么完整换成新版，不会出现半截文件。流程：同目录唯一 tmp → write_all →
+// 文件 sync_all → （可选 chmod）→ rename → 父目录 sync_all。
+
+/// 进程内单调序号：与 pid + 纳秒 + 随机后缀拼 tmp 名，保证并发/多进程下不撞名。
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn tmp_path_for(path: &Path) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("f");
+    path.with_file_name(format!(
+        ".{stem}.tmp-{}-{nanos}-{seq}-{}",
+        std::process::id(),
+        random_hex(4)
+    ))
+}
+
+/// 父目录 fsync：让 rename 本身落盘（只断电丢 rename 的窗口）。目录打开在某些
+/// 平台（如 Windows）不被支持，其失败按平台差异忽略；普通文件 sync 失败则报错。
+fn sync_parent_dir(path: &Path) {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    match std::fs::OpenOptions::new().read(true).open(parent) {
+        Ok(dir) => {
+            let _ = dir.sync_all();
+        }
+        Err(_) => {}
+    }
+}
+
+fn atomic_write_impl(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
+        }
+    }
+    #[cfg(unix)]
+    let mode = mode;
+    #[cfg(not(unix))]
+    let _ = mode;
+
+    // O_EXCL 创建 tmp：与并发写者绝不共写同一 tmp（撞名时换新名重试）。
+    let mut attempts = 0;
+    let (tmp, mut file) = loop {
+        attempts += 1;
+        let candidate = tmp_path_for(path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(m);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("创建临时文件失败：{}", candidate.display()));
+            }
+        }
+    };
+    let write_res: Result<()> = (|| {
+        file.write_all(bytes)
+            .with_context(|| format!("写入临时文件失败：{}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("同步临时文件失败：{}", tmp.display()))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // 权限在 rename 前定死（配置写 0640）：新文件自第一刻起就不是默认宽松权限；
+    // 先写后 chmod 的窗口期不存在。chmod 失败必须报错并清 tmp，不留半成品。
+    #[cfg(unix)]
+    if let Some(m) = mode {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m)) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("设置临时文件权限失败：{}", tmp.display()));
+        }
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("原子替换失败：{} → {}", tmp.display(), path.display()));
+    }
+    sync_parent_dir(path);
+    Ok(())
+}
+
+/// 原子写：内容先落同目录唯一 tmp 并 fsync，rename 后再 fsync 父目录。
+/// 任一步失败都清掉 tmp 并报错，原文件保持原样（不存在时不产生残缺文件）。
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write_impl(path, bytes, None)
+}
+
+/// 带权限的原子写（unix）：tmp 以 `mode` 创建、rename 前再 chmod 定死，
+/// 供含密钥配置等敏感文件使用——文件在被任何人看见之前权限就已正确。
+pub fn atomic_write_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    atomic_write_impl(path, bytes, Some(mode))
+}
+
+// ---------- 迁移文件锁（审计 #4） ----------
+//
+// 为什么不用 flock(2)：core 当前没有 libc 依赖（libc 只在 Cargo.lock 里作传递依赖），
+// 直接 FFI 声明 extern "C" flock 并不难，但跨平台/符号风险高于收益；改用
+// 「O_EXCL 占位文件 + 持有者 pid + Drop 删除」的纯 std 实现，Unix/Windows 通用。
+// 代价与风险须明示：
+// - 进程被 kill -9 / 断电时占位文件来不及删，锁会「粘」住——下一次迁移会被误拒；
+//   此时按报错提示人工删除 var/.migrate.lock 即可（锁文件内写了 pid/时间便于定位）。
+// - 过期回收不在本工具职责内：不自动删陈旧锁，避免把真实在跑的迁移误放行。
+// - 锁语义是「同一台机器、同一文件系统上的协作式互斥」，足够挡住误启两个 serve /
+//   serve 与 migrate 同时跑；它不是对恶意进程的授权边界。
+
+/// 迁移锁句柄：持有期间锁文件存在，Drop 时删除（进程正常退出路径）。
+pub struct MigrateLock {
+    path: PathBuf,
+}
+
+impl MigrateLock {
+    /// 锁文件路径（供调用方报错/诊断展示）。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for MigrateLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// 拿迁移锁：`<data_dir>/.migrate.lock` 以 O_EXCL 创建并写入 pid/时间。
+/// 已被占用时报错（消息里带持有者信息），调用方应中止迁移。
+pub fn acquire_migrate_lock(data_dir: &Path) -> Result<MigrateLock> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("创建数据目录失败：{}", data_dir.display()))?;
+    let path = data_dir.join(".migrate.lock");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    match opts.open(&path) {
+        Ok(mut f) => {
+            let _ = writeln!(f, "pid={} ts={}", std::process::id(), now());
+            let _ = f.sync_all();
+            Ok(MigrateLock { path })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let holder = std::fs::read_to_string(&path)
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let holder_hint = if holder.is_empty() {
+                String::new()
+            } else {
+                format!("（持有者：{holder}）")
+            };
+            bail!(
+                "已有迁移在跑，拒绝并发迁移：{holder_hint}；锁文件 {}。若确认无迁移进程，请删除该文件后重试",
+                path.display()
+            )
+        }
+        Err(e) => Err(e).with_context(|| format!("创建迁移锁失败：{}", path.display())),
+    }
+}
+
+// ---------- 单元测试 ----------
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pagella-util-test-{tag}-{}-{}",
+            std::process::id(),
+            random_hex(4)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn leftovers(dir: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.contains(".tmp-") {
+                    out.push(name);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn atomic_write_content_roundtrip_and_overwrite() {
+        let dir = test_dir("roundtrip");
+        let path = dir.join("hello.txt");
+        atomic_write(&path, b"first").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        atomic_write(&path, b"second-longer-content").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second-longer-content");
+        assert!(leftovers(&dir).is_empty(), "残留 tmp：{:?}", leftovers(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_creates_parent_dirs() {
+        let dir = test_dir("parents");
+        let path = dir.join("a/b/c/deep.txt");
+        atomic_write(&path, b"deep").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"deep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_with_mode_sets_permissions() {
+        let dir = test_dir("mode");
+        let path = dir.join("secret.toml");
+        atomic_write_with_mode(&path, b"secret", 0o640).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let got_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(got_mode, 0o640, "权限应为 0640，实际 {got_mode:o}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+        // 覆盖写仍保持 0640（临时文件以目标权限创建）
+        atomic_write_with_mode(&path, b"secret2", 0o640).unwrap();
+        let got_mode2 = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(got_mode2, 0o640);
+        assert!(leftovers(&dir).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_error_when_parent_is_file() {
+        // 父路径被普通文件占据时必须报错，而不是静默成功/留半截文件。
+        let dir = test_dir("errparent");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("child.txt");
+        assert!(atomic_write(&path, b"data").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acquire_migrate_lock_second_acquire_fails_and_drop_releases() {
+        let dir = test_dir("migrate-lock");
+        let lock = acquire_migrate_lock(&dir).expect("首次获取迁移锁应成功");
+        assert!(lock.path().exists());
+        // 同进程二次获取也应失败（O_EXCL 语义与进程无关）——对应「两个进程同时迁移」。
+        let err = acquire_migrate_lock(&dir)
+            .err()
+            .expect("锁被占用时二次获取必须失败");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("已有迁移在跑"), "错误信息应提示已有迁移在跑：{msg}");
+        assert!(msg.contains(&format!("pid={}", std::process::id())), "应带持有者 pid：{msg}");
+        drop(lock);
+        assert!(!lock_path_exists(&dir), "Drop 后锁文件应删除");
+        // 释放后可再次获取
+        let lock2 = acquire_migrate_lock(&dir).expect("释放后应可再次获取");
+        drop(lock2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn lock_path_exists(dir: &Path) -> bool {
+        dir.join(".migrate.lock").exists()
+    }
 }

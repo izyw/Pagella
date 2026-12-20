@@ -3,7 +3,7 @@
 //! - `theme.toml` 清单解析与校验（api==1）
 //! - minijinja 模板环境（autoescape 强制、白名单过滤器与函数）
 //! - 子主题一层继承（先找子主题目录，再逐文件回退父主题）
-//! - 在线编辑：白名单后缀、≤256KB、保存前备份到 `backups/theme/<slug>/<ts>/<relpath>`
+//! - 在线编辑：白名单后缀、≤256KB、保存前备份到目标同目录 `.bak-<ts>-<rand>`（审计 #4：备份失败中止保存），再原子写
 //! - zip 导入：复用 core 的 `extract_zip_safe`
 
 use std::cell::RefCell;
@@ -17,7 +17,8 @@ use minijinja::value::Value;
 use minijinja::{AutoEscape, Environment, Output, State};
 use serde::{Deserialize, Serialize};
 use pagella_core::util::{
-    extract_zip_safe, fmt_local, now, random_hex, safe_join, sha256_hex, slugify_anchor, slugify_ascii,
+    atomic_write, extract_zip_safe, fmt_local, now, random_hex, safe_join, sha256_hex, slugify_anchor,
+    slugify_ascii,
 };
 use pagella_core::version::THEME_API;
 use pagella_render::{excerpt_from_html, render_markdown, strip_html};
@@ -1182,19 +1183,10 @@ impl ThemeEngine {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        // 备份旧文件到 backups/theme/<slug>/<ts>/<relpath>
-        if let Some(old) = old_path {
-            let bdir = self
-                .backup_dir
-                .join(slug)
-                .join(format!("{}-{}", now(), random_hex(3)));
-            let bpath = safe_join(&bdir, rel).ok_or_else(|| anyhow!("非法相对路径: {rel}"))?;
-            if let Some(parent) = bpath.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let _ = fs::copy(&old, &bpath);
-        }
-        fs::write(&target, content.as_bytes())?;
+        // 审计 #4：先备份（目标路径 `.bak-<ts>-<rand>`，与目标同目录免跨设备拷贝），
+        // 备份失败必须中止保存并保留原文件——旧代码 `let _ = fs::copy(..)` 吞错后
+        // 继续直写截断，备份没成、原文件已毁。备份成功后走 atomic_write。
+        backup_then_save(&target, old_path.as_deref(), content.as_bytes())?;
         Ok(target)
     }
 
@@ -1340,6 +1332,27 @@ fn template_formatter(
     }
 }
 
+/// 审计 #4：主题文件「先备份、再原子写」判定（从 `save_file` 抽出便于单测）。
+/// - `old` 存在时先拷到目标同目录 `.bak-<ts>-<rand>`；拷贝或校验失败立刻 bail，
+///   此时目标文件尚未动（保持原文）。
+/// - 备份成功后用 core `atomic_write` 写新内容（写一半不毁原文件）。
+/// 备份放目标同目录而非 `backup_dir/<slug>/<ts>/`：同目录拷贝免跨设备，且权限/可写性
+/// 与目标一致——若目标目录不可写，备份先失败、保存中止，语义清晰。
+fn backup_then_save(target: &Path, old: Option<&Path>, content: &[u8]) -> Result<()> {
+    if let Some(old) = old {
+        let stem = target.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let bak = target.with_file_name(format!("{stem}.bak-{}-{}", now(), random_hex(4)));
+        let copied = fs::copy(old, &bak)
+            .with_context(|| format!("备份旧主题文件失败（{} → {}），已中止保存", old.display(), bak.display()))?;
+        let src_len = fs::metadata(old).map(|m| m.len()).unwrap_or(0);
+        if copied != src_len {
+            let _ = fs::remove_file(&bak);
+            bail!("备份主题文件不完整（{} → {}：{copied}/{src_len} 字节），已中止保存", old.display(), bak.display());
+        }
+    }
+    atomic_write(target, content).with_context(|| format!("原子写主题文件失败：{}", target.display()))
+}
+
 fn is_editable_path(rel: &str) -> bool {
     let ext = Path::new(rel)
         .extension()
@@ -1462,11 +1475,12 @@ mod tests {
         eng.reload("default", &HashMap::new()).unwrap();
         let out2 = eng.runtime().render("index.html", &minijinja::context! { posts => Vec::<i32>::new() }).unwrap();
         assert!(out2.contains("patched"));
-        // 备份存在
+        // 审计 #4：备份落在目标同目录 `.bak-<ts>-<rand>`（旧 backups/theme/<slug>/<ts>/ 已废弃）
         let mut found = false;
-        if let Ok(rd) = fs::read_dir(backups.join("default")) {
+        if let Ok(rd) = fs::read_dir(themes.join("default")) {
             for e in rd.flatten() {
-                if e.path().join("index.html").is_file() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.contains(".bak-") {
                     found = true;
                 }
             }
@@ -1527,7 +1541,41 @@ mod tests {
             "out={out}"
         );
         // safe 字符串原样输出
-        assert!(out.contains("|<b>ok</b>"), "safe 字符串应原样输出: {out}");
+        assert!(out.contains("|<b>ok</b>"), "safe 字符串原样输出: {out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_file_backup_failure_preserves_original() {
+        // 审计 #4：备份失败时保存必须中止且原文件保持不变，不走「吞错后继续直写」。
+        // 模拟方式：以目录作备份源（fs::copy 目录必失败），直接调抽出的判定函数；
+        // save_file 层 old_path 恒为存在文件，目录源无法经正常目录链构造，故验证判定层。
+        let root = tmp_dir("bakfail");
+        let target = root.join("index.html");
+        fs::write(&target, b"original-content").unwrap();
+        let bogus_old = root.join("not-a-file");
+        fs::create_dir_all(&bogus_old).unwrap();
+        let err = backup_then_save(&target, Some(&bogus_old), b"should-not-be-written");
+        assert!(err.is_err(), "备份失败时必须中止保存：{err:?}");
+        let msg = format!("{:#}", err.err().unwrap());
+        assert!(msg.contains("备份旧主题文件失败"), "错误应明确指出备份失败：{msg}");
+        assert_eq!(fs::read(&target).unwrap(), b"original-content", "原文件必须保持不变");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_then_save_writes_backup_beside_target_and_new_content() {
+        // 正常路径：同目录 .bak 留底 + 目标 atomically 换成新内容。
+        let root = tmp_dir("bakok");
+        let target = root.join("style.css");
+        fs::write(&target, b"old-css").unwrap();
+        backup_then_save(&target, Some(&target), b"new-css").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-css");
+        let rd: Vec<_> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        let baks: Vec<_> = rd.iter().filter(|n| n.contains(".bak-")).collect();
+        assert_eq!(baks.len(), 1, "应生成一份同目录备份：{rd:?}");
+        let bak_content = fs::read(root.join(baks[0])).unwrap();
+        assert_eq!(bak_content, b"old-css");
         let _ = fs::remove_dir_all(&root);
     }
 }

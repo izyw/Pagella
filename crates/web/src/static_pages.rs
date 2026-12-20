@@ -11,13 +11,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use pagella_core::repo;
-use pagella_core::util::{fmt_local, now, sha256_hex};
+use pagella_core::util::{atomic_write as core_atomic_write, fmt_local, now, random_hex, sha256_hex};
 use pagella_core::version::RENDERER_VERSION;
 
 use crate::cache::compress_br;
@@ -76,43 +75,21 @@ pub fn banner(epoch: i64, theme: &str, html: &str) -> String {
     )
 }
 
-/// 进程内单调序号：并发写入同一目标时临时文件名也互不相同（修复压测 P2-1 撞名竞态）。
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
+/// 静态页原子写：内部改走 core 的 `atomic_write`（同目录唯一 tmp + write_all → 文件 fsync →
+/// rename → 父目录 fsync，审计 #4）。保留本函数签名（`std::io::Result`）供既有调用方，
+/// 失败原因经 anyhow 链转 io::Error 透传；Windows rename 覆盖不了已存在文件时 core 的
+/// rename 失败会直接报错——本模块在 Windows 部署时可能需要额外重试，Linux 为主部署路径不受影响。
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        "{}.tmp-{}-{}",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("f"),
-        std::process::id(),
-        seq
-    ));
-    fs::write(&tmp, data)?;
-    let mut last_err: Option<std::io::Error> = None;
-    for attempt in 0..4 {
-        match fs::rename(&tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                // Windows 上 rename 不能覆盖已存在文件 / 目标被短暂占用：删除目标后重试
-                let _ = fs::remove_file(path);
-                match fs::rename(&tmp, path) {
-                    Ok(()) => return Ok(()),
-                    Err(e2) => {
-                        last_err = Some(e2);
-                        if attempt < 3 {
-                            std::thread::sleep(std::time::Duration::from_millis(5 * (attempt as u64 + 1)));
-                        }
-                        let _ = e;
-                    }
-                }
-            }
-        }
-    }
-    let _ = fs::remove_file(&tmp);
-    Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "rename failed")))
+    core_atomic_write(path, data).map_err(|e| {
+        let msg = format!("{e:#}");
+        let full = e
+            .chain()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(": ");
+        let err_msg = if msg.is_empty() { full } else { msg };
+        std::io::Error::new(std::io::ErrorKind::Other, err_msg)
+    })
 }
 
 /// 写入单页静态文件；内容未变化时跳过。返回是否实际写入。
@@ -156,7 +133,9 @@ fn sibling_renamed(st: &AppState, prefix: &str) -> PathBuf {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("static");
-    parent.join(format!("{prefix}.{}", now()))
+    // 审计 #4：目录名加随机后缀——同秒两次轮换不再撞名（旧名 `前缀.<秒>` 在同秒内
+    // rename 到已存在目录会失败）。清理逻辑只匹配 `static.old.` / `static.off.` 前缀，不受后缀影响。
+    parent.join(format!("{prefix}.{}-{}", now(), random_hex(4)))
 }
 
 /// 维护模式开启：`static` → `static.off.<ts>`，并建新的空 `static`。
@@ -176,6 +155,8 @@ pub fn remove_off(st: &AppState) {
 }
 
 /// 全站级变更：`static` → `static.old.<ts>`，后台重建完成后由 `cleanup_old` 清理。
+/// 注：调用方多处 `let _ = rotate_to_old(..)` 吞错（content_write.rs 等，属修复 3 文件范围），
+/// 本次只改命名防撞、保留 Result 签名；调用方吞错策略不在本次范围（见审计 #4 待办注释）。
 pub fn rotate_to_old(st: &AppState) -> Result<()> {
     if st.static_dir.is_dir() {
         let old = sibling_renamed(st, &format!("{}.old", dir_name(&st.static_dir)));
