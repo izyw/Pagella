@@ -130,7 +130,7 @@ description = "勾选要显示的顶部导航项，按住左侧「⋮⋮」拖�
 [[settings]]
 key = "sidebar_blocks"
 type = "order"
-label = "侧边栏：区块与顺序（勾选 + 拖拽）"
+label = "侧边栏：区块与顺序（勾选 + 拖拽，兼容旧设置）"
 default = "author,recent,cats,toc,related"
 options = [
   { value = "author", label = "作者卡" },
@@ -138,6 +138,29 @@ options = [
   { value = "cats", label = "分类" },
   { value = "toc", label = "目录（文章页）" },
   { value = "related", label = "相关文章（文章页）" },
+]
+
+[[settings]]
+key = "home_sidebar_blocks"
+type = "order"
+label = "首页侧边栏：区块与顺序"
+default = "author,recent,cats"
+options = [
+  { value = "author", label = "作者卡" },
+  { value = "recent", label = "最近文章" },
+  { value = "cats", label = "分类" },
+]
+
+[[settings]]
+key = "post_sidebar_blocks"
+type = "order"
+label = "文章页侧边栏：区块与顺序"
+default = "author,toc,related,cats"
+options = [
+  { value = "author", label = "作者卡" },
+  { value = "toc", label = "目录" },
+  { value = "related", label = "相关文章" },
+  { value = "cats", label = "分类" },
 ]
 description = "首页侧栏用 作者卡 / 最近文章 / 分类；文章页侧栏用 作者卡 / 目录 / 相关文章 / 分类——两类页面都按这里的顺序显示。"
 

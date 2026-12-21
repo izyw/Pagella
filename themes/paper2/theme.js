@@ -201,9 +201,15 @@
     var setTocActive = function (id) {
       if (id === activeId) return;
       activeId = id;
-      for (var k = 0; k < tocLinks.length; k++) tocLinks[k].classList.remove('is-active');
+      for (var k = 0; k < tocLinks.length; k++) {
+        tocLinks[k].classList.remove('is-active');
+        if (tocLinks[k].getAttribute('aria-current')) tocLinks[k].removeAttribute('aria-current');
+      }
       var targets = linkById[id] || [];
-      for (var k2 = 0; k2 < targets.length; k2++) targets[k2].classList.add('is-active');
+      for (var k2 = 0; k2 < targets.length; k2++) {
+        targets[k2].classList.add('is-active');
+        targets[k2].setAttribute('aria-current', 'location');
+      }
     };
     var computeTocActive = function () {
       var line = 96; // 吸顶页头 56px + 余量

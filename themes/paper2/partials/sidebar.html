@@ -1,8 +1,12 @@
-{% set sb_ids = (settings('sidebar_blocks') or 'author,recent,cats,toc,related')|split(',') %}
-<div class="side-blocks">
+{% set sb_raw = settings('home_sidebar_blocks') %}
+{% if not sb_raw %}{% set sb_raw = settings('sidebar_blocks') %}{% endif %}
+{% set sb_ids = (sb_raw or 'author,recent,cats')|split(',') %}
+{% set has_author = 'author' in sb_ids %}
+{# 首页两段式：作者卡静态随滚消失，其余进吸顶段（与文章页结构不同，勿混用一套顺序） #}
+{% if has_author %}<div class="sb-author">{% include "partials/author_card.html" %}</div>{% endif %}
+<div class="side-sticky">
 {% for raw in sb_ids %}{% set bid = raw|trim %}
-  {% if bid == 'author' %}{% include "partials/author_card.html" %}
-  {% elif bid == 'recent' %}
+  {% if bid == 'recent' %}
   <section class="side-sec" aria-label="最近文章">
     <h3 class="side-title">最近文章</h3>
     {% for p in widgets.recent_posts[:4] %}

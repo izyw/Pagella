@@ -77,11 +77,13 @@
 {% endblock %}
 
 {% block aside %}
-{% set sb_ids = (settings('sidebar_blocks') or 'author,recent,cats,toc,related')|split(',') %}
-<div class="side-blocks">
+{% set sb_raw_post = settings('post_sidebar_blocks') %}
+{% if not sb_raw_post %}{% set sb_raw_post = settings('sidebar_blocks') %}{% endif %}
+{% set sb_ids = (sb_raw_post or 'author,toc,related,cats')|split(',') %}
+{% if 'author' in sb_ids %}<div class="sb-author">{% include "partials/author_card.html" %}</div>{% endif %}
+<div class="side-sticky">
 {% for raw in sb_ids %}{% set bid = raw|trim %}
-  {% if bid == 'author' %}{% include "partials/author_card.html" %}
-  {% elif bid == 'toc' %}{% if post.toc and post.toc|length > 0 %}
+  {% if bid == 'toc' %}{% if post.toc and post.toc|length > 0 %}
   <section class="side-sec" aria-label="目录">
     <div class="toc-title">目录</div>
     <div class="toc-box">
@@ -110,7 +112,9 @@
 {% endblock %}
 
 {% block scripts %}
-{% set sb_ids = (settings('sidebar_blocks') or 'author,recent,cats,toc,related')|split(',') %}
+{% set sb_raw_scripts = settings('post_sidebar_blocks') %}
+{% if not sb_raw_scripts %}{% set sb_raw_scripts = settings('sidebar_blocks') %}{% endif %}
+{% set sb_ids = (sb_raw_scripts or 'author,toc,related,cats')|split(',') %}
 {% if 'toc' in sb_ids and post.toc and post.toc|length > 0 %}
 <div class="toc-fab-wrap"><button class="toc-fab" type="button" aria-label="打开目录" aria-haspopup="dialog" data-toc-open><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h.01"></path><path d="M3 12h.01"></path><path d="M3 18h.01"></path><path d="M8 6h13"></path><path d="M8 12h13"></path><path d="M8 18h13"></path></svg></button></div>
 <div class="toc-drawer" aria-hidden="true">
