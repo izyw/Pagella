@@ -47,6 +47,27 @@ impl Actx {
         parse_pairs(&String::from_utf8_lossy(&self.body))
     }
 
+    /// 表单多值解析：同名字段（如批量操作的多选复选框 `name="ids"`）保留全部值。
+    pub fn form_multi(&self) -> HashMap<String, Vec<String>> {
+        let ct = self
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if ct.starts_with("multipart/form-data") {
+            let mut out: HashMap<String, Vec<String>> = HashMap::new();
+            if let Ok(parts) = parse_multipart(&self.headers, &self.body) {
+                for p in parts {
+                    if p.filename.is_none() {
+                        out.entry(p.name).or_default().push(String::from_utf8_lossy(&p.data).into_owned());
+                    }
+                }
+            }
+            return out;
+        }
+        parse_pairs_multi(&String::from_utf8_lossy(&self.body))
+    }
+
     pub fn f(&self, form: &HashMap<String, String>, k: &str) -> String {
         form.get(k).cloned().unwrap_or_default()
     }
@@ -90,6 +111,8 @@ impl Actx {
             "enabled" => "已启用",
             "revision_restored" => "已回滚到所选修订版本（回滚前的版本已存入修订历史）",
             "revision_deleted" => "修订版本已删除",
+            "batch_done" => "批量操作已完成",
+            "batch_empty" => "未选择任何内容",
             "token_revoked" => "令牌已撤销，使用它的请求会立即被拒绝",
             "token_expired" => "令牌已过期",
             "installed" => "已下载并安装（插件默认未启用；主题请到主题页激活）",

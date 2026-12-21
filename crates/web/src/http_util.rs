@@ -126,6 +126,26 @@ pub fn parse_pairs(s: &str) -> HashMap<String, String> {
     out
 }
 
+/// 同 `parse_pairs`，但保留重复键的全部值（批量操作的多选复选框 `name="ids"` 等）。
+pub fn parse_pairs_multi(s: &str) -> HashMap<String, Vec<String>> {
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    for pair in s.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        let key = percent_decode_plus(k);
+        let val = percent_decode_plus(v);
+        if !key.is_empty() {
+            out.entry(key).or_default().push(val);
+        }
+    }
+    out
+}
+
 /// 搜索查询串专用解析：只取 `q` 与 `page`，不建 HashMap、不分配 page 字符串（搜索热路径每请求一次）。
 pub fn parse_search_query(s: &str) -> (String, u32) {
     let mut q = String::new();
@@ -651,5 +671,17 @@ mod tests {
     fn csrf_cookie_format() {
         let c = set_cookie(SID_COOKIE, "abc", Some(60), true);
         assert!(c.contains("Path=/") && c.contains("Secure") && c.contains("HttpOnly") && c.contains("SameSite=Lax") && !c.contains("Domain"));
+    }
+
+    #[test]
+    fn parse_pairs_multi_keeps_all_values() {
+        let m = parse_pairs_multi("csrf_token=t&ids=3&ids=1&ids=2&action=delete");
+        assert_eq!(
+            m.get("ids").map(Vec::as_slice),
+            Some(&[String::from("3"), String::from("1"), String::from("2")][..])
+        );
+        assert_eq!(m.get("action").map(Vec::as_slice), Some(&[String::from("delete")][..]));
+        // 单值解析器保持「后者覆盖」原语义
+        assert_eq!(parse_pairs("ids=3&ids=1").get("ids").map(String::as_str), Some("1"));
     }
 }

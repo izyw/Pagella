@@ -605,4 +605,58 @@
       });
     })(lists[li]);
   }
+  /* ---------- N. 批量操作：全选 / 未选拦截 ---------- */
+
+  (function () {
+    var all = $$("input[data-batch-all]");
+    if (!all.length) return;
+    var boxesOf = function (formId) {
+      return $$('input[type="checkbox"][name="ids"][form="' + formId + '"]');
+    };
+    var syncAll = function (formId) {
+      var boxes = boxesOf(formId);
+      var n = 0;
+      boxes.forEach(function (b) {
+        if (b.checked) n++;
+      });
+      all.forEach(function (a) {
+        if (a.getAttribute("data-batch-all") !== formId) return;
+        a.checked = boxes.length > 0 && n === boxes.length;
+        a.indeterminate = n > 0 && n < boxes.length;
+      });
+    };
+    document.addEventListener("change", function (e) {
+      var t = e.target;
+      if (!(t instanceof HTMLInputElement) || t.type !== "checkbox") return;
+      var fid = t.getAttribute("data-batch-all");
+      if (fid) {
+        var on = t.checked;
+        boxesOf(fid).forEach(function (b) {
+          b.checked = on;
+        });
+        syncAll(fid);
+      } else if (t.name === "ids") {
+        var f = t.form || document.getElementById(t.getAttribute("form") || "");
+        if (f && f.id) syncAll(f.id);
+      }
+    });
+    document.addEventListener(
+      "submit",
+      function (e) {
+        var f = e.target;
+        if (!(f instanceof HTMLFormElement) || !f.hasAttribute("data-batch")) return;
+        var boxes = boxesOf(f.id);
+        var n = 0;
+        boxes.forEach(function (b) {
+          if (b.checked) n++;
+        });
+        if (!n) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          window.alert("请先勾选至少一项。");
+        }
+      },
+      true
+    );
+  })();
 })();

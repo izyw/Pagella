@@ -158,6 +158,9 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
             _ => not_found(&a),
         },
         ("POST", ["posts", "save"]) => content::post_save(&mut a).await,
+        ("POST", ["posts", "batch"]) => content::post_batch(&mut a, "post").await,
+        ("POST", ["pages", "batch"]) => content::post_batch(&mut a, "page").await,
+        ("POST", ["contents", kind, "batch"]) => content::post_batch(&mut a, kind).await,
         ("POST", ["posts", id, "delete"]) => match id.parse::<i64>() {
             Ok(n) => content::post_delete(&mut a, n).await,
             Err(_) => not_found(&a),
@@ -200,6 +203,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         },
         // ---- 评论 ----
         ("GET", ["comments"]) => content::comments_page(&a).await,
+        ("POST", ["comments", "batch"]) => content::comment_batch(&mut a).await,
         ("POST", ["comments", id, "status"]) => match id.parse::<i64>() {
             Ok(n) => content::comment_status(&mut a, n).await,
             Err(_) => not_found(&a),

@@ -975,6 +975,74 @@ OUT=$("$BIN" --config "$TMP/config.toml" cache rebuild --stats 2>&1)
 need "cache rebuild --stats 输出页数" "$OUT" "静态文件"
 
 echo
+echo "[3/3++++] 后台批量操作（文章 / 评论）"
+C=$(api GET /admin/posts -b "$JAR")
+need "文章列表含批量表单" "$(body)" 'id="batch-form"'
+need "文章列表含多选 ids 复选框" "$(body)" 'name="ids"'
+need "文章列表含全选控件" "$(body)" 'data-batch-all="batch-form"'
+C=$(api GET /admin/comments -b "$JAR")
+need "评论列表含批量表单" "$(body)" 'action="/admin/comments/batch"'
+need "评论列表含多选 ids 复选框" "$(body)" 'name="ids"'
+
+# 新建两篇草稿文章后批量发布 / 改草稿 / 置顶 / 删除
+C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" --data-urlencode "title=批量操作甲" --data-urlencode "slug=batch-a" --data-urlencode "text=批量测试正文甲" --data-urlencode "status=draft" --data-urlencode "allow_comment=1")
+BID1=$(hdr location | sed 's#.*/posts/##; s#?.*##')
+C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" --data-urlencode "title=批量操作乙" --data-urlencode "slug=batch-b" --data-urlencode "text=批量测试正文乙" --data-urlencode "status=draft" --data-urlencode "allow_comment=1")
+BID2=$(hdr location | sed 's#.*/posts/##; s#?.*##')
+if [ -n "$BID1" ] && [ -n "$BID2" ]; then ok "创建两篇批量测试文章（$BID1,$BID2）"; else bad "批量测试文章创建失败（$BID1,$BID2）"; fi
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=publish" --data-urlencode "ids=$BID1" --data-urlencode "ids=$BID2")
+need "POST /admin/posts/batch（publish）→ 303" "$C" "303"
+need "批量发布跳转列表 batch_done" "$(hdr location)" "/admin/posts?m=batch_done"
+C=$(api GET /admin/posts -b "$JAR")
+need "批量发布后列表出现「批量操作甲」" "$(body)" "批量操作甲"
+need "批量发布后列表出现「批量操作乙」" "$(body)" "批量操作乙"
+C=$(api GET /batch-a/)
+need "批量发布后前台 /batch-a/ → 200" "$C" "200"
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=draft" --data-urlencode "ids=$BID1" --data-urlencode "ids=$BID2")
+need "POST /admin/posts/batch（draft）→ 303" "$C" "303"
+C=$(api GET /batch-a/)
+need "批量改草稿后前台 /batch-a/ → 404" "$C" "404"
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=sticky" --data-urlencode "ids=$BID1")
+need "POST /admin/posts/batch（sticky）→ 303" "$C" "303"
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=unsticky" --data-urlencode "ids=$BID1")
+need "POST /admin/posts/batch（unsticky）→ 303" "$C" "303"
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=delete")
+need "批量空选跳转 batch_empty" "$(hdr location)" "m=batch_empty"
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=not-an-action" --data-urlencode "ids=$BID1")
+need "批量非法动作 → 200 错误页" "$C" "200"
+C=$(api POST /admin/pages/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=waiting" --data-urlencode "ids=1")
+need "页面批量 waiting 被拒（200 提示）" "$C" "200"
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=delete" --data-urlencode "ids=$BID1" --data-urlencode "ids=$BID2")
+need "POST /admin/posts/batch（delete）→ 303" "$C" "303"
+C=$(api GET /admin/posts -b "$JAR")
+if printf '%s' "$(body)" | grep -q '批量操作甲'; then bad "批量删除后列表仍出现被删文章"; else ok "批量删除后列表不再出现被删文章"; fi
+
+# 评论批量：发两条评论 → 批量待审 → 批量通过 → 批量删除
+C=$(api GET /plugin-test/)
+CT2=$(grep -o 'name="csrf_token" value="[^"]*"' "$TMP/body" | head -1 | sed 's/.*value="//;s/"$//')
+TS2=$(( $(date +%s) - 10 ))
+comment_post2() {
+  api POST "/comment/$PID" --data-urlencode "csrf_token=$CT2" --data-urlencode "parent=0" --data-urlencode "_ts=$TS2" --data-urlencode "_hp=" \
+    --data-urlencode "author=$1" --data-urlencode "mail=$2" --data-urlencode "url=" --data-urlencode "text=$3"
+}
+C=$(comment_post2 "批量评论甲" "b1@example.com" "批量评论一")
+CID1=$(hdr location | sed -n 's/.*#comment-\([0-9]*\).*/\1/p')
+C=$(comment_post2 "批量评论乙" "b2@example.com" "批量评论二")
+CID2=$(hdr location | sed -n 's/.*#comment-\([0-9]*\).*/\1/p')
+if [ -n "$CID1" ] && [ -n "$CID2" ]; then ok "创建两条批量测试评论（$CID1,$CID2）"; else bad "批量测试评论创建失败（$CID1,$CID2）"; fi
+C=$(api POST /admin/comments/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=waiting" --data-urlencode "ids=$CID1" --data-urlencode "ids=$CID2")
+need "POST /admin/comments/batch（waiting）→ 303" "$C" "303"
+need "评论批量跳转 batch_done" "$(hdr location)" "/admin/comments?m=batch_done"
+C=$(api GET "/admin/comments?status=waiting" -b "$JAR")
+need "评论批量待审后列表含「批量评论甲」" "$(body)" "批量评论甲"
+C=$(api POST /admin/comments/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=approved" --data-urlencode "ids=$CID1" --data-urlencode "ids=$CID2")
+need "POST /admin/comments/batch（approved）→ 303" "$C" "303"
+C=$(api POST /admin/comments/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=delete" --data-urlencode "ids=$CID1" --data-urlencode "ids=$CID2")
+need "POST /admin/comments/batch（delete）→ 303" "$C" "303"
+C=$(api GET "/admin/comments?status=approved" -b "$JAR")
+if printf '%s' "$(body)" | grep -q '批量评论甲'; then bad "评论批量删除后列表仍出现"; else ok "评论批量删除后列表不再出现"; fi
+
+echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1
 

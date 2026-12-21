@@ -32,7 +32,7 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
             String::new()
         };
         trs.push_str(&format!(
-            "<tr><td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
+            "<tr><td class=\"col-check\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择《{title}》\"></td><td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
             base = base,
             id = c.id,
             title = esc(&c.title),
@@ -46,7 +46,7 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         ));
     }
     if trs.is_empty() {
-        trs.push_str("<tr><td colspan=\"6\" class=\"muted\">暂无内容</td></tr>");
+        trs.push_str("<tr><td colspan=\"7\" class=\"muted\">暂无内容</td></tr>");
     }
     // 外部删除表单
     let mut del_forms = String::new();
@@ -107,10 +107,22 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         q = esc(q.as_deref().unwrap_or("")),
     );
     let title = kind_label(kind);
+    let batch_opts = if kind == "page" {
+        "<option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option>"
+    } else {
+        "<option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option><option value=\"waiting\">待审</option><option value=\"scheduled\">定时</option>"
+    };
+    let batch_form = format!(
+        "<form id=\"batch-form\" method=\"post\" action=\"{base}/batch\" class=\"inline-form batch-form\" data-batch>{csrf}<label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\">{batch_opts}<option value=\"sticky\">置顶</option><option value=\"unsticky\">取消置顶</option><option value=\"delete\">删除</option></select><button class=\"btn btn--sm\" type=\"submit\" data-confirm=\"确认对选中的内容执行该批量操作？\">批量操作</button><span class=\"muted small\">勾选列表左侧复选框后批量处理</span></form>",
+        base = base,
+        csrf = a.form_hidden(),
+        batch_opts = batch_opts,
+    );
     let body = format!(
-        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}</div><div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}</div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\" class=\"col-check\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></th><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
         tabs = tabs,
         search = search,
+        batch_form = batch_form,
         title = esc(&title),
         total = total,
         page = page,
@@ -635,4 +647,130 @@ pub(crate) async fn post_delete(a: &mut Actx, id: i64) -> Response {
     a.st.spawn_static_rebuild();
     let _ = section;
     a.redirect(&format!("{}?m=deleted", kind_base(&c.r#type)))
+}
+
+/// 批量操作（文章/页面/自定义类型）：`action` 取 publish/draft/hidden/waiting/scheduled/sticky/unsticky/delete，
+/// `ids` 为列表复选框的重复表单字段。逐条校验类型与作者归属，跳过无权/不存在项并汇总审计。
+pub(crate) async fn post_batch(a: &mut Actx, kind: &str) -> Response {
+    let section = kind_section(kind);
+    if !a.can(section) {
+        return a.forbidden("当前角色无权管理内容");
+    }
+    let form = a.form();
+    let multi = a.form_multi();
+    let base = kind_base(kind);
+    let action = a.f(&form, "action");
+    let mut ids: Vec<i64> = multi
+        .get("ids")
+        .map(|v| v.iter().filter_map(|s| s.trim().parse::<i64>().ok()).filter(|id| *id > 0).collect())
+        .unwrap_or_default();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return a.redirect(&format!("{base}?m=batch_empty"));
+    }
+    const MAX_BATCH: usize = 200;
+    if ids.len() > MAX_BATCH {
+        return a.message_page(
+            "批量操作",
+            &format!("一次最多批量操作 {MAX_BATCH} 项，请缩小选择范围后重试。"),
+        );
+    }
+    if !["publish", "draft", "hidden", "waiting", "scheduled", "sticky", "unsticky", "delete"]
+        .contains(&action.as_str())
+    {
+        return a.message_page("批量操作", "不支持的批量操作类型。");
+    }
+    if kind == "page" && matches!(action.as_str(), "waiting" | "scheduled") {
+        return a.message_page("批量操作", "页面不支持待审或定时状态。");
+    }
+    let role = a.role().to_string();
+    let uid = a.uid();
+    let mut done = 0usize;
+    let mut skipped = 0usize;
+    let mut need_rotate = false;
+    let mut need_rebuild = false;
+    for id in &ids {
+        let Some(c) = repo::content_by_id(&a.st.db, *id).await.ok().flatten() else {
+            skipped += 1;
+            continue;
+        };
+        if c.r#type != kind || (role == "author" && c.author_id != uid) {
+            skipped += 1;
+            continue;
+        }
+        match action.as_str() {
+            "delete" => {
+                if repo::content_delete(&a.st.db, *id).await.is_ok() {
+                    if c.status == "publish" {
+                        need_rotate = true;
+                    }
+                    need_rebuild = true;
+                    done += 1;
+                    if a.st.plugins.has_hook("action.post.deleted") {
+                        let ev = json!({"post_id": id, "id": id, "slug": c.slug, "title": c.title});
+                        a.st.plugins
+                            .run_action("action.post.deleted", &a.st.db, &ev.to_string())
+                            .await;
+                    }
+                } else {
+                    skipped += 1;
+                }
+            }
+            "sticky" | "unsticky" => {
+                let sticky = action == "sticky";
+                if (c.sticky != 0) != sticky {
+                    if repo::content_set_sticky(&a.st.db, *id, sticky).await.is_ok() {
+                        need_rebuild = true;
+                    } else {
+                        skipped += 1;
+                        continue;
+                    }
+                }
+                done += 1;
+            }
+            st_new => {
+                if c.status != st_new {
+                    if let Err(e) = repo::content_set_status(&a.st.db, *id, st_new).await {
+                        tracing::warn!("批量修改内容 {id} 状态失败: {e:#}");
+                        skipped += 1;
+                        continue;
+                    }
+                    if (c.status == "publish") != (st_new == "publish") {
+                        need_rotate = true;
+                        need_rebuild = true;
+                    }
+                    if a.st.plugins.has_hook("action.post.status_changed") {
+                        let ev = json!({
+                            "post_id": id, "type": kind, "from": c.status, "to": st_new,
+                            "actor_id": uid, "actor_role": role,
+                        });
+                        a.st.plugins
+                            .run_action("action.post.status_changed", &a.st.db, &ev.to_string())
+                            .await;
+                    }
+                }
+                done += 1;
+            }
+        }
+    }
+    if done > 0 {
+        if action == "delete" {
+            let _ = repo::meta_recount_all(&a.st.db).await;
+        }
+        let _ = a.st.bump_epoch().await;
+        if need_rotate {
+            let _ = crate::static_pages::rotate_to_old(&a.st);
+        }
+        if need_rebuild {
+            a.st.spawn_static_rebuild();
+        }
+        a.audit(
+            "content.batch",
+            &format!("{kind}:{action}"),
+            &format!("done={done} skipped={skipped} ids={ids:?}"),
+        )
+        .await;
+    }
+    a.redirect(&format!("{base}?m=batch_done"))
 }

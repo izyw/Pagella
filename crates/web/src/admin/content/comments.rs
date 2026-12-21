@@ -68,6 +68,7 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
         items.push_str(&format!(
             concat!(
                 "<article class=\"cm-item is-{st_cls}\">",
+                "<label class=\"cm-check\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择评论 #{id}\"></label>",
                 "<div class=\"cm-who\"><strong class=\"cm-author\">{author}</strong>",
                 "<span class=\"line mono\">{mail}</span>{url_line}",
                 "<div class=\"cm-tagrow\"><span class=\"tag st-{st}\">{st_label}</span><span class=\"mono\">#{id}</span><span class=\"mono\">{time}</span><span class=\"mono\">{ip}</span></div>",
@@ -110,10 +111,15 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
         .collect::<String>();
     let total_pages = ((total + limit - 1) / limit).max(1);
     let pager = pager_html("/admin/comments", page, total_pages, status.as_deref().map(|s| vec![("status", s)]).unwrap_or_default());
+    let batch_form = format!(
+        "<form id=\"batch-form\" method=\"post\" action=\"/admin/comments/batch\" class=\"inline-form batch-form\" data-batch>{csrf}<label class=\"small\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><select name=\"action\" aria-label=\"批量操作\"><option value=\"approved\">通过</option><option value=\"waiting\">待审</option><option value=\"spam\">垃圾</option><option value=\"delete\">删除</option></select><button class=\"btn btn--sm\" type=\"submit\" data-confirm=\"确认对选中的评论执行该批量操作？\">批量操作</button></form>",
+        csrf = a.form_hidden()
+    );
     let body = format!(
-        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><span class=\"result-meta muted small\">共 {total} 条</span></div><div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><span class=\"result-meta muted small\">共 {total} 条</span></div>{batch_form}<div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
         tabs = tabs,
         total = total,
+        batch_form = batch_form,
         items = items,
         pager = pager,
         del_forms = del_forms
@@ -264,4 +270,100 @@ pub(crate) async fn comment_reply(a: &mut Actx, id: i64) -> Response {
     }
     crate::public::invalidate_after_comment_change(&a.st, parent.cid).await;
     a.redirect("/admin/comments?m=saved")
+}
+
+/// 批量操作评论：`action` 取 approved/waiting/spam/delete，`ids` 为多选复选框的重复表单字段。
+/// 状态变更复用单条逻辑的副作用（重算评论数、缓存失效、插件事件），并按内容去重收尾。
+pub(crate) async fn comment_batch(a: &mut Actx) -> Response {
+    if !a.can("comments") {
+        return a.forbidden("当前角色无权管理评论");
+    }
+    let form = a.form();
+    let multi = a.form_multi();
+    let action = a.f(&form, "action");
+    let mut ids: Vec<i64> = multi
+        .get("ids")
+        .map(|v| v.iter().filter_map(|s| s.trim().parse::<i64>().ok()).filter(|id| *id > 0).collect())
+        .unwrap_or_default();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return a.redirect("/admin/comments?m=batch_empty");
+    }
+    const MAX_BATCH: usize = 200;
+    if ids.len() > MAX_BATCH {
+        return a.message_page(
+            "批量操作",
+            &format!("一次最多批量操作 {MAX_BATCH} 项，请缩小选择范围后重试。"),
+        );
+    }
+    let is_delete = action == "delete";
+    if !is_delete && !["approved", "waiting", "spam"].contains(&action.as_str()) {
+        return a.message_page("批量操作", "不支持的批量操作类型。");
+    }
+    let mut done = 0usize;
+    let mut skipped = 0usize;
+    let mut cids: Vec<i64> = Vec::new();
+    for id in &ids {
+        let Some(c) = repo::comment_by_id(&a.st.db, *id).await.ok().flatten() else {
+            skipped += 1;
+            continue;
+        };
+        if !cids.contains(&c.cid) {
+            cids.push(c.cid);
+        }
+        if is_delete {
+            if repo::comment_delete(&a.st.db, *id).await.is_ok() {
+                done += 1;
+                if a.st.plugins.has_hook("action.comment.deleted") {
+                    let ev = json!({"comment_id": id, "post_id": c.cid, "parent_id": c.parent_id});
+                    a.st.plugins
+                        .run_action("action.comment.deleted", &a.st.db, &ev.to_string())
+                        .await;
+                }
+            } else {
+                skipped += 1;
+            }
+            continue;
+        }
+        let st_new = action.as_str();
+        if c.status == st_new {
+            done += 1;
+            continue;
+        }
+        if let Err(e) = repo::comment_set_status(&a.st.db, *id, st_new).await {
+            tracing::warn!("批量修改评论 {id} 状态失败: {e:#}");
+            skipped += 1;
+            continue;
+        }
+        done += 1;
+        if a.st.plugins.has_hook("action.comment.status_changed") {
+            let ev = json!({"comment_id": id, "post_id": c.cid, "from": c.status, "to": st_new});
+            a.st.plugins
+                .run_action("action.comment.status_changed", &a.st.db, &ev.to_string())
+                .await;
+        }
+        if st_new == "approved" {
+            let ev = json!({
+                "id": id, "post_id": c.cid, "author": c.author, "mail": c.mail,
+                "text": c.text, "created_at": c.created_at,
+            });
+            a.st.plugins
+                .run_action("action.comment.approved", &a.st.db, &ev.to_string())
+                .await;
+        }
+    }
+    for cid in &cids {
+        let _ = repo::recompute_comments_num(&a.st.db, *cid).await;
+        crate::public::invalidate_after_comment_change(&a.st, *cid).await;
+    }
+    if done > 0 {
+        a.audit(
+            "comment.batch",
+            &format!("batch:{action}"),
+            &format!("done={done} skipped={skipped} ids={ids:?}"),
+        )
+        .await;
+    }
+    a.redirect("/admin/comments?m=batch_done")
 }
