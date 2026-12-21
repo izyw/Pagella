@@ -478,7 +478,7 @@ async fn theme_query_posts(st: &Arc<AppState>, a: &Value) -> Result<(Vec<Value>,
             .unwrap_or_default(),
         order: order.to_string(),
         limit: a.get("limit").or_else(|| a.get("per_page")).and_then(|x| x.as_i64()).unwrap_or(10).clamp(1, 50),
-        offset: offset.unwrap_or(0).max(0).min(10_000),
+        offset: offset.unwrap_or(0).clamp(0, 10_000),
     };
     let (rows, total) = repo::query_public(&st.db, &pq).await.map_err(|e| e.to_string())?;
     let ids: Vec<i64> = rows.iter().map(|c| c.id).collect();

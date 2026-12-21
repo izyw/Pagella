@@ -19,6 +19,8 @@ ASSUME_YES=0
 DOMAIN=""
 EMAIL=""
 SITE_NAME=""
+SITE_DESC=""
+SITE_DESC_SET=0
 ADMIN_USER="admin"
 ADMIN_PASS=""
 ADMIN_PASS_GENERATED=0
@@ -69,6 +71,7 @@ Pagella ${VERSION} 一键部署脚本
   --domain <fqdn>        站点域名（必给，除非 --http-only 且用 IP）
   --email <mail>         ACME 证书邮箱（申请证书时必给）
   --site-name <name>     站点名（默认「我的博客」）
+  --site-description <text> 站点描述（分享卡片与 RSS 用，可不填）
   --admin-user <name>    管理员用户名（默认 admin）
   --admin-pass <pass>    管理员密码（缺省自动生成 24 位；<12 位或弱密码拒绝）
   --timezone <iana>      站点时区（默认 Asia/Shanghai）
@@ -107,6 +110,7 @@ while [ "$#" -gt 0 ]; do
         --domain) DOMAIN="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
         --email) EMAIL="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
         --site-name) SITE_NAME="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
+        --site-description) SITE_DESC="${2:-}"; SITE_DESC_SET=1; shift; EXPLICIT_FLAGS=1 ;;
         --admin-user) ADMIN_USER="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
         --admin-pass) ADMIN_PASS="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
         --timezone) TZ_NAME="${2:-}"; shift; EXPLICIT_FLAGS=1 ;;
@@ -223,6 +227,7 @@ if [ "$ENV_DECISION" = "reuse" ]; then
     DOMAIN="$(_ev DOMAIN)"
     EMAIL="$(_ev ACME_EMAIL)"
     SITE_NAME="$(_ev PAGELLA_INIT_SITE_NAME)"
+    SITE_DESC="$(_ev PAGELLA_INIT_SITE_DESCRIPTION)"
     ADMIN_USER="$(_ev PAGELLA_INIT_ADMIN_USER)"; ADMIN_USER="${ADMIN_USER:-admin}"
     TZ_NAME="$(_ev PAGELLA_INIT_TIMEZONE)"; TZ_NAME="${TZ_NAME:-Asia/Shanghai}"
     # 证书/HTTPS 状态以已有 .env 的 NGINX_CONF 为准：https 模板 → 需要 HTTPS；否则保持仅 HTTP
@@ -289,6 +294,7 @@ if [ "$ASSUME_YES" -eq 0 ] && [ "$ENV_DECISION" != "reuse" ]; then
         fi
     fi
     [ -z "$SITE_NAME" ] && SITE_NAME="$(ask '站点名称' '我的博客')"
+    if [ "$SITE_DESC_SET" -eq 0 ]; then SITE_DESC="$(ask '站点描述（分享卡片与 RSS 用，可留空直接回车）' '')"; fi
     [ -z "$ADMIN_USER" ] && ADMIN_USER="$(ask '管理员用户名' 'admin')"
     if [ -z "$ADMIN_PASS" ]; then
         if [ -f "$ENV_FILE" ] && grep -q '^PAGELLA_INIT_ADMIN_PASS=' "$ENV_FILE"; then
@@ -614,6 +620,7 @@ HTTPS_PORT=${HTTPS_PORT}
 NGINX_CONF=${NGINX_CONF_DEFAULT}
 PAGELLA_INIT=1
 PAGELLA_INIT_SITE_NAME=${SITE_NAME}
+PAGELLA_INIT_SITE_DESCRIPTION=${SITE_DESC}
 PAGELLA_INIT_TIMEZONE=${TZ_NAME}
 PAGELLA_INIT_ADMIN_USER=${ADMIN_USER}
 PAGELLA_INIT_ADMIN_MAIL=${ADMIN_MAIL_FINAL}
@@ -854,7 +861,7 @@ if [ -d /etc/cron.d ]; then
 # Pagella 每日数据库备份（deploy/docker/setup.sh 生成）
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-30 2 * * * root cd ${APP_DIR} && docker compose exec -T app pagella backup >/dev/null 2>&1
+30 2 * * * root cd ${APP_DIR} && docker compose exec -T app pagella backup --keep 14 >/dev/null 2>&1
 EOF
     chmod 644 /etc/cron.d/pagella-backup
     log "已写入 /etc/cron.d/pagella-backup（每日 02:30 备份）"

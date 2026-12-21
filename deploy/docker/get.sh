@@ -60,6 +60,7 @@ ACME 证书邮箱、站点名称、管理员用户名与密码、时区（直接
   --email <mail>         ACME 证书邮箱
   --yes                  非交互，未指定项取默认值
   --site-name <name>     站点名
+  --site-description <text> 站点描述（分享卡片与 RSS 用，可不填）
   --admin-user <name>    管理员用户名（默认 admin）
   --admin-pass <pass>    管理员密码（缺省自动生成并打印一次）
   --no-cert / --http-only 不申请证书，只部署 HTTP（之后再重跑可补证书）

@@ -206,7 +206,7 @@ pagella theme activate my-skin   # 激活；重启服务或执行 pagella cache 
 
 ## 6. 参考
 
-- 完整示例主题：`examples/theme-mini/`（独立最小样板：约 13 个文件、无 `parent`；演示别名、条件标签、`widgets`、可选 `tags.html`、`theme_version` 注入点）。
+- 完整示例主题：`examples/theme-mini/`（独立最小样板：约 13 个文件、无 `parent`；演示字段别名、条件标签、`widgets` 与可选 `tags.html`）。
 - 内置主题：`resources/themes/default/`（纸墨，展示样式与脚本接入方式）。
 - 插件注入点与钩子见 `docs/plugin-dev.md`。
 

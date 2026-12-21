@@ -120,7 +120,7 @@ impl PluginManifest {
             }
         }
         if let Some(t) = m.timeout_ms {
-            if t < 100 || t > 5000 {
+            if !(100..=5000).contains(&t) {
                 bail!("插件 {} 的 timeout_ms={t} 超出范围（100–5000）", m.id);
             }
         }

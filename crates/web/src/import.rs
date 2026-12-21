@@ -638,7 +638,7 @@ pub fn parse_wxr_str(text: &str, tz: Tz) -> Result<ImportBundle> {
                 "spam" => "spam",
                 _ => "waiting",
             };
-            let c_created = wxr_date(&cm, "wp:comment_date_gmt", "wp:comment_date", tz).unwrap_or(created);
+            let c_created = wxr_date(cm, "wp:comment_date_gmt", "wp:comment_date", tz).unwrap_or(created);
             let author = cm.child_text("wp:comment_author").trim().to_string();
             let ip = cm.child_text("wp:comment_author_IP");
             out.comments.push(ImportComment {
@@ -830,7 +830,7 @@ fn parse_front_matter(fm: Option<&str>) -> HashMap<String, String> {
             if let Some(k) = &cur_key {
                 let v = unquote(rest.trim());
                 if !v.is_empty() {
-                    let e = map.entry(k.clone()).or_insert_with(String::new);
+                    let e = map.entry(k.clone()).or_default();
                     if !e.is_empty() {
                         e.push_str(", ");
                     }
@@ -1230,10 +1230,9 @@ fn decode_one(ent: &str) -> Option<String> {
         _ => {
             let code = if let Some(h) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
                 u32::from_str_radix(h, 16).ok()?
-            } else if let Some(d) = ent.strip_prefix('#') {
-                d.parse::<u32>().ok()?
             } else {
-                return None;
+                let d = ent.strip_prefix('#')?;
+                d.parse::<u32>().ok()?
             };
             char::from_u32(code).map(|c| c.to_string())
         }
@@ -1425,10 +1424,8 @@ fn md_node(node: &XNode, out: &mut String, pre: bool) {
                 }
                 let mut lang = find_lang(attrs).unwrap_or_default();
                 if lang.is_empty() {
-                    if let Some(code) = children.iter().find(|c| c.name() == "code") {
-                        if let XNode::Elem { attrs: ca, .. } = code {
-                            lang = find_lang(ca).unwrap_or_default();
-                        }
+                    if let Some(XNode::Elem { attrs: ca, .. }) = children.iter().find(|c| c.name() == "code") {
+                        lang = find_lang(ca).unwrap_or_default();
                     }
                 }
                 let fence = if raw.contains("```") { "````" } else { "```" };

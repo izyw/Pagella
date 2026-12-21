@@ -34,7 +34,7 @@ fn no_content() -> Response {
 
 fn ms(v: Option<f64>) -> Option<i64> {
     match v {
-        Some(x) if x.is_finite() && x >= 0.0 && x <= RUM_MS_CAP => Some(x.round() as i64),
+        Some(x) if x.is_finite() && (0.0..=RUM_MS_CAP).contains(&x) => Some(x.round() as i64),
         _ => None,
     }
 }

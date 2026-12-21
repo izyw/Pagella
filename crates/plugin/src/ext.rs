@@ -177,7 +177,7 @@ async fn dispatch(h: &HostCtx, op: &str, a: &Value) -> Result<Value, String> {
                 exclude_ids: id_list(a, "exclude_ids"),
                 order,
                 limit: a.get("limit").and_then(|x| x.as_i64()).unwrap_or(10).clamp(1, 50),
-                offset: a.get("offset").and_then(|x| x.as_i64()).unwrap_or(0).max(0).min(10_000),
+                offset: a.get("offset").and_then(|x| x.as_i64()).unwrap_or(0).clamp(0, 10_000),
             };
             let (rows, total) = repo::query_public(&h.db, &pq).await.map_err(|e| e.to_string())?;
             let ids: Vec<i64> = rows.iter().map(|c| c.id).collect();
@@ -362,7 +362,7 @@ async fn dispatch(h: &HostCtx, op: &str, a: &Value) -> Result<Value, String> {
             let delay = a
                 .get("delay_sec")
                 .and_then(|x| x.as_i64())
-                .unwrap_or_else(|| if interval > 0 { interval } else { 60 })
+                .unwrap_or(if interval > 0 { interval } else { 60 })
                 .clamp(1, 2_592_000);
             let payload = match a.get("payload") {
                 Some(Value::String(p)) => p.clone(),

@@ -247,7 +247,7 @@ pub async fn request(method: &str, url: &str, body: Option<&str>) -> Result<Stri
             method,
             u,
             &[],
-            body.as_deref().map(str::as_bytes),
+            body.map(str::as_bytes),
             (HTTP_TIMEOUT.as_secs()).max(1),
             resolves.as_deref(),
         )

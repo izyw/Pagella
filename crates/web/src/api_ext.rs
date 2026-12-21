@@ -613,7 +613,7 @@ async fn tokens_create(c: &Ctx) -> Response {
         return api_err(StatusCode::BAD_REQUEST, "invalid_field", "name 不能为空，且不超过 64 个字符");
     }
     let days = get_i64(&v, "days").unwrap_or(0);
-    if days < 0 || days > 36500 {
+    if !(0..=36500).contains(&days) {
         return api_err(StatusCode::BAD_REQUEST, "invalid_field", "days 需在 0–36500 之间（0 表示永不过期）");
     }
     let Some(pw) = get_str(&v, "password") else {

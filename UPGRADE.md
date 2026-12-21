@@ -30,7 +30,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
-## 0.9.16 → 0.9.17：主题开发生态完善（子主题资源继承 / 设置合并 / `theme new` 与 `slug` 校验，无数据库迁移）
+## 0.9.17 → 0.9.18：工程化与主题生态收尾（数据库迁移 schema 10 → 11：新增 search_stats 表）
+
+本节对应 0.9.18（schema **10 → 11**）。启动时自动迁移：新增 `search_stats` 表（搜索热词统计）与索引；迁移前照常自动留底 `var/backups/pre-migrate-10-*.db`。升级后请**重建一次静态页**（`pagella cache rebuild`）。
+
+- **数据库（schema 11）**：新增 `search_stats(query PRIMARY KEY, hits, last_at)` 及索引；搜索页在服务端渲染时累计词频（空词 / 超过 64 字符忽略；缓存命中与静态页不重复计）；后台**仪表盘新增「搜索热词 Top 10」**区块。如需回滚到 0.9.17，请先恢复迁移前留底的 `pre-migrate-10-*.db`（旧版程序拒绝打开 schema 11 的库）。
+- **设置 API 语义变更**：`PUT/PATCH/POST /api/v1/themes/{slug}/settings` 改为 **PATCH 语义**——只更新请求体里出现的键，未出现的键保持原值（旧版会把缺省键清空/置 0）。如果你的脚本依赖旧版「整表覆盖」，请在请求体里显式提交所有要设的键（或传 `null` 清空）；响应新增 `updated` 与 `ignored`。后台表单保存不受影响。
+- **新功能**：`pagella backup --keep N`（备份轮转；一键脚本定时任务改 `backup --keep 14`，后台「立即备份」保留最近 14 份）；`pagella install --site-description` 与一键脚本询问站点描述（Docker 用 `PAGELLA_INIT_SITE_DESCRIPTION`）；后台「设置」新增「副标题（tagline）」字段（`site_tagline`），站点描述为空时两内置主题的 meta/og 描述与 RSS 频道描述回退到它；`[cache] page_max_age_secs` 可配页面 `Cache-Control` max-age（默认 60，`0` = `no-cache`）；后台静态资源改为压缩产物。
+- **工程化**：新增 GitHub Actions CI（clippy `-D warnings` + 单测 + release 构建 + e2e）与 Release 工作流；`scripts/release.sh` 增强（版本号一处同步 README / 文档、非 x86_64 自动 Docker 交叉、`--notes` / `--gh-release`）；全部 clippy 警告清零；新增 `README.en.md`、`CONTRIBUTING.md`、`SECURITY.md`、`docs/ARCHITECTURE.md`；`docs/plugin-dev.md` 补「安全模型与权限边界」。
+- 验收：`curl -fsS http://127.0.0.1:8787/healthz` 里 `schema` 为 `11`、`version` 为 `0.9.18`；`pagella theme check paper2` / `theme check default` 通过；首页 / 搜索 / 标签 / 归档 200。
+
+## 0.9.16 → 0.9.17：主题开发生态完善（子主题资源继承 / 设置合并 / theme new 与 slug 校验，无数据库迁移）
 
 本节对应 0.9.17（schema 仍为 **10**）。**无数据库迁移**；替换二进制或拉取新镜像并重启后，请**重建一次静态页**（`pagella cache rebuild`）。
 

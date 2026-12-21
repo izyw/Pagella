@@ -38,6 +38,8 @@ ASSUME_YES=0
 DOMAIN=""
 EMAIL=""
 SITE_NAME=""
+SITE_DESC=""
+SITE_DESC_SET=0
 ADMIN_USER=""
 ADMIN_PASS=""
 ADMIN_PASS_GENERATED=0
@@ -68,6 +70,7 @@ Pagella ${VERSION} 裸机一键安装脚本（不使用 Docker）
   --domain <fqdn>        站点域名（已解析到本机；仅 HTTP 时也可填服务器 IP）
   --email <mail>         ACME 证书邮箱（同时作为管理员邮箱；--http-only 时可留空）
   --site-name <name>     站点名称（默认「我的博客」）
+  --site-description <text> 站点描述（分享卡片与 RSS 用，可不填）
   --admin-user <name>    管理员用户名（默认 admin）
   --admin-pass <pass>    管理员密码（至少 12 位；未给则自动生成 24 位并只打印一次）
   --timezone <iana>      站点时区（默认 Asia/Shanghai）
@@ -90,6 +93,7 @@ while [ "$#" -gt 0 ]; do
         --domain) DOMAIN="${2:-}"; shift ;;
         --email) EMAIL="${2:-}"; shift ;;
         --site-name) SITE_NAME="${2:-}"; shift ;;
+        --site-description) SITE_DESC="${2:-}"; SITE_DESC_SET=1; shift ;;
         --admin-user) ADMIN_USER="${2:-}"; shift ;;
         --admin-pass) ADMIN_PASS="${2:-}"; shift ;;
         --timezone) TZ_NAME="${2:-}"; shift ;;
@@ -316,6 +320,7 @@ else
             fi
         fi
         [ -z "$SITE_NAME" ] && SITE_NAME="$(ask '站点名称' '我的博客')"
+        if [ "$SITE_DESC_SET" -eq 0 ]; then SITE_DESC="$(ask '站点描述（分享卡片与 RSS 用，可留空直接回车）' '')"; fi
         [ -z "$ADMIN_USER" ] && ADMIN_USER="$(ask '管理员用户名' 'admin')"
         if [ -z "$ADMIN_PASS" ]; then
             printf '管理员密码（至少 12 位，回车自动生成 24 位）: ' >&2
@@ -490,6 +495,7 @@ if [ "$EXISTING" -eq 0 ]; then
     log "初始化配置、数据库与管理员（${ADMIN_USER}）..."
     runuser -u "$SERVICE_USER" -- "$BIN" --config "$CONFIG_PATH" install --non-interactive \
         --site-name "$SITE_NAME" --site-url "$PUBLIC_URL" \
+        --site-description "$SITE_DESC" \
         --admin-user "$ADMIN_USER" --admin-mail "$ADMIN_MAIL" \
         --admin-pass "$ADMIN_PASS" --timezone "$TZ_NAME"
 else
@@ -667,7 +673,7 @@ cat > /etc/cron.d/pagella-backup <<EOF
 # Pagella 每日数据库备份（install.sh 生成；输出写入 /var/log/pagella-backup.log）
 SHELL=/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-30 2 * * * root runuser -u ${SERVICE_USER} -- ${BIN} --config ${CONFIG_PATH} backup >/var/log/pagella-backup.log 2>&1
+30 2 * * * root runuser -u ${SERVICE_USER} -- ${BIN} --config ${CONFIG_PATH} backup --keep 14 >/var/log/pagella-backup.log 2>&1
 EOF
 chmod 0644 /etc/cron.d/pagella-backup
 log "已添加每日备份计划任务：/etc/cron.d/pagella-backup（每日 02:30 → /opt/pagella/var/backups/）"

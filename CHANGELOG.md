@@ -2,6 +2,23 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.18] - 2026-12-21
+
+**工程化与主题生态收尾（数据库迁移 schema 10 → 11：新增 search_stats 表）**
+
+- **CI 门禁（新增 `.github/workflows/`）**：`ci.yml` 在 push main / PR 上跑 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、构建 release 二进制并跑 `scripts/e2e.sh`；`release.yml` 在推送 `v*` tag（或手动 workflow_dispatch）时构建 x86_64 二进制、打包源码/二进制包、生成 Release notes 并创建/更新 GitHub Release，若配置了 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets 则额外构建推送 Docker 镜像。
+- **`scripts/release.sh` 增强**：版本号一处同步（Cargo.toml + Cargo.lock + README.md + deploy/docker/dockerhub-pagella.md）；非 x86_64 开发机自动用 Docker 容器（rust:1-bookworm + cross sysroot）交叉编译；打包后自动生成 `dist/RELEASE_NOTES-v<版本>.md`（新增 `--notes <版本>` 独立模式）；新增 `--gh-release` 选项创建/更新 GitHub Release；`UPGRADE.md` 缺新版本段时提示；`release.sh` 不再经 `pack.sh` 隐式构建 Docker 镜像（改用 `--docker` 显式触发）。
+- **clippy 全量清零**：清掉 25 个文件的 ~120 条 clippy 警告（自动修复 + 手工处理 `too_many_arguments` / 私有接口 / 文档缩进 / 冗余调用等，另删除两个未使用的死函数 `render::post_process` 与 `render::ext::char_at`）；`cargo clippy --workspace --all-targets -- -D warnings` 现在零警告。
+- **备份轮转**：`pagella backup --keep N` 只保留最近 N 份 `blog-*.db` 备份（按修改时间；`pre-migrate-*` / `pre-restore-*` 手工留底不动）；后台「立即备份」同样保留最近 14 份；两个一键安装脚本的每日定时任务改为 `backup --keep 14`。新增 `core::util::prune_backups` 与单测。
+- **站点描述与副标题**：`pagella install` / 一键安装脚本（native 与 Docker `.env` 的 `PAGELLA_INIT_SITE_DESCRIPTION`）新增站点描述可选项与交互提问；新增独立的「副标题（tagline）」设置（后台 → 设置 → 「副标题（tagline）」，option `site_tagline`）——模板上下文 `site.tagline` 优先取它、未设置时沿用站点描述（兼容旧行为）；两内置主题的 `og:description` / `meta description` 与 RSS 频道 `<description>` 在站点描述为空时回退到 `site.tagline`。
+- **设置 API 改为 PATCH 语义**：`PUT/PATCH/POST /api/v1/themes/{slug}/settings` 只更新请求体里出现的键，未出现的键保持原值（旧行为会清空缺省键）；`null` 清空（bool 置 `"0"`）、支持 `s_<key>` 前缀、未知键忽略并在响应 `ignored` 返回；响应含 `updated`；`docs/api-dev.md` 已更新。
+- **主题资产热路径缓存**：`ThemeEngine` 按 slug 缓存父主题名（`parent_of`），`/assets/themes/<slug>/…` 改走 `ThemeEngine::asset_path()`（不再每请求读 theme.toml）。
+- **开源工程文件**：新增英文 `README.en.md`（中文 README 顶部互链）、`CONTRIBUTING.md`、`SECURITY.md`（漏洞私下报告流程与范围）。
+- **页面缓存可配**：页面 HTML 的 `Cache-Control` 的 `max-age` 可通过 `[cache] page_max_age_secs` 配置（默认 60，`0` = `no-cache`；环境变量 `PAGELLA__CACHE__PAGE_MAX_AGE_SECS` 亦可），用于缩短新发布 / 新评论在 CDN 边缘（如 Cloudflare）的可见性延迟；`config.example.toml` 已加说明。
+- **后台资源精简**：后台 `admin.css` / `admin.js` 改为内嵌压缩产物（`admin.min.css` / `admin.min.js`；源文件保留，页面 URL 不变）。
+- **文档补全**：`docs/plugin-dev.md` 新增「安全模型与权限边界」（进程插件无沙箱、宿主施加的边界与运维建议）；新增 `docs/ARCHITECTURE.md` 架构总览；修正 `docs/theme-dev.md` 里过时的 `theme_version` 提法。
+- **搜索热词统计**：新增迁移 `0011_search_stats.sql`（`search_stats` 表；**数据库 schema 10 → 11**，启动自动迁移）——搜索页在服务端渲染时累计搜索词（空词 / 超过 64 字符不记；缓存命中与静态页不重复计），后台**仪表盘新增「搜索热词 Top 10」**区块（`repo::search_stats_record` / `repo::search_stats_top`）。主题的「热搜词」设置仍可手填覆盖显示。
+
 ## [0.9.17] - 2026-12-21
 
 **主题开发生态完善：子主题资源沿父主题目录链查找、`[[settings]]` 沿目录链合并、`theme new` 修复、`slug` 必须与主题目录名一致（无数据库迁移：schema 仍为 10）**

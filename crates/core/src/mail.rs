@@ -61,7 +61,7 @@ pub fn build_message(from: &str, to: &str, subject: &str, body: &str) -> Result<
         let end = (i + 76).min(bytes.len());
         wrapped.push_str(std::str::from_utf8(&bytes[i..end]).unwrap_or(""));
         wrapped.push_str("\r\n");
-        i = end + 0;
+        i = end;
         if end == bytes.len() {
             break;
         }

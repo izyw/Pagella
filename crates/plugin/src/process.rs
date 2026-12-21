@@ -471,7 +471,7 @@ pub(crate) async fn check_outbound_url_with_allow(
         ));
     }
     // 例外开关：名单显式包含该主机名（含 IP 字面量精确匹配）时，允许解析到私网段。
-    let explicitly_allowed = allow.iter().any(|a| host == *a);
+    let explicitly_allowed = allow.contains(&host);
     let ip_literal = host.parse::<IpAddr>().ok();
     // IP 字面量：直接按段判断（名单含该字面量则精确放行）。
     if let Some(ip) = ip_literal {

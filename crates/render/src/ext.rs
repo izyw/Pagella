@@ -150,10 +150,6 @@ fn find_closing(md: &str, from: usize, name: &str, marker: char) -> Option<(usiz
     None
 }
 
-fn char_at(s: &str, i: usize) -> Option<char> {
-    s.get(i..).and_then(|r| r.chars().next())
-}
-
 /// 展开正文中的短代码（跳过围栏代码块与行内代码）。`depth` 为嵌套深度。
 pub(crate) fn expand_shortcodes(
     md: &str,
@@ -459,7 +455,7 @@ fn builtin_shortcode(
             } else {
                 format!("<figcaption>{}</figcaption>", escape_html(&caption))
             };
-            let body = if cap.is_empty() { format!("{img}") } else { format!("{img}{cap}") };
+            let body = if cap.is_empty() { img.to_string() } else { format!("{img}{cap}") };
             let body = if let Some(link) = kw_str(kw, &["link", "href"]) {
                 format!("<a href=\"{}\">{body}</a>", escape_attr(&link))
             } else {
@@ -588,7 +584,7 @@ pub(crate) fn md_to_raw(md: &str, hooks: &RenderHooks, out: &mut HookOutcome) ->
                 if !done {
                     if resolved != dest_url.as_ref() {
                         out_events.push(Event::Start(Tag::Image {
-                            link_type: link_type.clone(),
+                            link_type: *link_type,
                             dest_url: resolved.clone().into(),
                             title: title.clone(),
                             id: id.clone(),
@@ -644,7 +640,7 @@ pub(crate) fn md_to_raw(md: &str, hooks: &RenderHooks, out: &mut HookOutcome) ->
                 if !done {
                     if resolved != dest_url.as_ref() {
                         out_events.push(Event::Start(Tag::Link {
-                            link_type: link_type.clone(),
+                            link_type: *link_type,
                             dest_url: resolved.clone().into(),
                             title: title.clone(),
                             id: id.clone(),
@@ -716,8 +712,8 @@ pub fn extract_sections(html: &str) -> Vec<(String, i64, String, String)> {
     let mut i = 0usize;
     let bytes = html.as_bytes();
     while i < html.len() {
-        if html[i..].starts_with("<h2") || html[i..].starts_with("<h3") {
-            if i + 3 < html.len()
+        if (html[i..].starts_with("<h2") || html[i..].starts_with("<h3"))
+            && i + 3 < html.len()
                 && (bytes[i + 2] == b'2' || bytes[i + 2] == b'3')
                 && (bytes[i + 3] == b'>' || bytes[i + 3] == b' ')
             {
@@ -744,7 +740,6 @@ pub fn extract_sections(html: &str) -> Vec<(String, i64, String, String)> {
                     }
                 }
             }
-        }
         let ch = html[i..].chars().next().unwrap_or(' ');
         if cur.is_some() {
             cur_body.push(ch);

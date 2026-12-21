@@ -362,9 +362,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
         _ => String::new(),
     };
     let delete_btn = if id_val > 0 {
-        format!(
-            "<button class=\"btn btn--danger btn--sm\" type=\"submit\" form=\"del-form\" data-confirm=\"确认删除这篇内容？\">删除</button>"
-        )
+        "<button class=\"btn btn--danger btn--sm\" type=\"submit\" form=\"del-form\" data-confirm=\"确认删除这篇内容？\">删除</button>".to_string()
     } else {
         String::new()
     };
@@ -565,7 +563,7 @@ pub(super) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
 }
 
 fn split_names(s: &str) -> Vec<String> {
-    s.split(|c| c == ',' || c == '，' || c == ';' || c == '；')
+    s.split([',', '，', ';', '；'])
         .map(|x| x.trim().to_string())
         .filter(|x| !x.is_empty())
         .take(50)
@@ -2113,11 +2111,12 @@ pub(super) async fn plugins_page(a: &Actx) -> Response {
                 esc(&p.reason)
             )
         };
+        let runtime_badge = format!("<span class=\"tag\">{runtime_tag}</span>");
         let badges = format!(
             "{}{}{}{}",
             if p.enabled && p.runnable { "<span class=\"tag ok\">已启用</span>" } else if p.enabled { "<span class=\"tag warn\">已启用但不可执行</span>" } else { "<span class=\"tag\">未启用</span>" },
             if p.builtin { "<span class=\"tag\">内置</span>" } else { "<span class=\"tag\">用户安装</span>" },
-            format!("<span class=\"tag\">{runtime_tag}</span>"),
+            runtime_badge,
             reason_tag
         );
         let hooks = if p.hooks.is_empty() {
@@ -2575,6 +2574,7 @@ pub(super) async fn options_page(a: &Actx) -> Response {
             "<label class=\"field\"><span class=\"fl\">站点名称</span><input name=\"site_name\" value=\"{sn}\" required></label>",
             "<label class=\"field\"><span class=\"fl\">站点 URL</span><input name=\"site_url\" value=\"{su}\" placeholder=\"https://example.com\"><span class=\"hint\">用于 Feed / Sitemap / 绝对链接</span></label>",
             "<label class=\"field span2\"><span class=\"fl\">站点描述</span><input name=\"site_description\" value=\"{sd}\"></label>",
+            "<label class=\"field span2\"><span class=\"fl\">副标题（tagline）</span><input name=\"site_tagline\" value=\"{st}\" placeholder=\"分享卡片与 RSS 在站点描述为空时的回退；留空则沿用站点描述\"></label>",
             "<label class=\"field span2\"><span class=\"fl\">关键词</span><input name=\"site_keywords\" value=\"{sk}\"><span class=\"hint\">逗号分隔</span></label>",
             "<label class=\"field\"><span class=\"fl\">站点时区（IANA）</span><input name=\"site_timezone\" value=\"{tz}\" required></label>",
             "<label class=\"field\"><span class=\"fl\">语言 locale</span><input name=\"locale\" value=\"{loc}\"><span class=\"hint\">固定值：zh-CN / en</span></label>",
@@ -2603,6 +2603,7 @@ pub(super) async fn options_page(a: &Actx) -> Response {
         sn = esc(&s.get_or("site_name", "Pagella")),
         su = esc(&s.get_or("site_url", &a.st.cfg.server.public_url)),
         sd = esc(&s.get_or("site_description", "")),
+        st = esc(&s.get_or("site_tagline", "")),
         sk = esc(&s.get_or("site_keywords", "")),
         tz = esc(&s.tz_name()),
         loc = esc(&s.get_or("locale", "zh-CN")),
@@ -2652,6 +2653,7 @@ pub(super) async fn options_save(a: &mut Actx) -> Response {
         ("site_name".into(), a.f(&form, "site_name").trim().to_string()),
         ("site_url".into(), url),
         ("site_description".into(), a.f(&form, "site_description").trim().to_string()),
+        ("site_tagline".into(), a.f(&form, "site_tagline").trim().to_string()),
         ("site_keywords".into(), a.f(&form, "site_keywords").trim().to_string()),
         ("site_timezone".into(), tz),
         ("locale".into(), if a.f(&form, "locale").trim().is_empty() { "zh-CN".into() } else { a.f(&form, "locale").trim().to_string() }),
@@ -2714,7 +2716,7 @@ pub(crate) fn list_backups(st: &AppState) -> Vec<(String, u64, i64)> {
             }
         }
     }
-    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.sort_by_key(|x| std::cmp::Reverse(x.2));
     v
 }
 
@@ -2761,7 +2763,7 @@ pub(super) async fn tools_page(a: &Actx) -> Response {
         let mut names: Vec<String> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&parent) {
             for e in rd.flatten() {
-                if let Some(n) = e.file_name().into_string().ok() {
+                if let Ok(n) = e.file_name().into_string() {
                     if n.starts_with("static") {
                         names.push(n);
                     }
@@ -2812,7 +2814,8 @@ pub(super) async fn tools_backup(a: &mut Actx) -> Response {
     let path = a.st.backups_dir.join(format!("blog-{}.db", now()));
     match a.st.db.backup_to(&path).await {
         Ok(()) => {
-            a.audit("backup.create", &path.file_name().and_then(|s| s.to_str()).unwrap_or(""), "VACUUM INTO").await;
+            a.audit("backup.create", path.file_name().and_then(|s| s.to_str()).unwrap_or(""), "VACUUM INTO").await;
+            let _ = pagella_core::util::prune_backups(&a.st.backups_dir, 14);
             a.redirect("/admin/tools?m=backup")
         }
         Err(e) => a.message_page("备份失败", &format!("{e:#}")),
@@ -2986,10 +2989,7 @@ pub(super) async fn tools_restore(a: &mut Actx) -> Response {
     // 恢复后备份里的选项可能覆盖了会话表，但当前会话已在 sessions 里被清空——为当前管理员补发新会话
     if let Some(user) = a.user().cloned() {
         let ua = a.headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-        match issue_session(&a.st, user.id, &a.ip, &ua, "restore").await {
-            Ok((_h, cookie)) => a.set_cookies.push(cookie),
-            Err(_) => {}
-        }
+        if let Ok((_h, cookie)) = issue_session(&a.st, user.id, &a.ip, &ua, "restore").await { a.set_cookies.push(cookie) }
         let _ = repo::audit(&a.st.db, user.id, "backup.restore", &name, &a.ip, "恢复备份并清空会话").await;
     }
     let _ = crate::static_pages::rotate_to_old(&a.st);

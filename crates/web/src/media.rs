@@ -279,12 +279,14 @@ pub fn derived_dir(st: &AppState) -> std::path::PathBuf {
 /// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived|path|w|h|mode|anchor|fm|q")` 前 16 位
 /// （审计 #6：旧裸 `sha256(secret|...)` 有长度扩展面；改 HMAC 后签名不可延拓伪造）。
 /// 注意：改键控后旧签名 URL 全部失效，派生图按新签名重新生成（缓存文件名即签名，无残留）。
+#[allow(clippy::too_many_arguments)]
 pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
     let raw = format!("derived|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}");
     hmac_sha256_hex(secret.as_bytes(), raw.as_bytes())[..16].to_string()
 }
 
 /// 生成签名派生 URL（B1）。
+#[allow(clippy::too_many_arguments)]
 pub fn derived_url(st: &AppState, src: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
     let trimmed = src.trim_start_matches('/');
     let rel = trimmed.strip_prefix("media/").unwrap_or(trimmed);
@@ -348,6 +350,7 @@ pub const DERIVED_MAX_DIM: u32 = 4096;
 pub const DERIVED_FILL_MAX_PIXELS: u64 = 16_000_000;
 
 /// 生成/读取派生图：源在 media_dir，缓存落在 data/derived/<sig>.<ext>。
+#[allow(clippy::too_many_arguments)]
 pub fn render_derived(
     st: &AppState,
     rel: &str,
@@ -483,7 +486,7 @@ mod tests {
     }
 
     /// 最小 PNG：合法魔数 + IHDR（宽/高/位深 8/颜色类型 2/压缩 0/过滤 0/隔行 0）+ CRC
-    /// + 一个合法 zlib 空块 IDAT（对 1x1 RGB 足够，对超限声明仅作解码器头部就绪）+ IEND。
+    /// 加一个一个合法 zlib 空块 IDAT（对 1x1 RGB 足够，对超限声明仅作解码器头部就绪）+ IEND。
     /// `image` 的 PNG decoder 构造需读到 IDAT 后才返回，故纯 IHDR 会 EOF；这里补最小 IDAT。
     /// 数据本身仍不足以解码超限像素，`into_dimensions()` 只读头部即可拿到尺寸。
     fn png_header_only(w: u32, h: u32) -> Vec<u8> {

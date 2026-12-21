@@ -113,7 +113,7 @@ need "首页注册 Service Worker（/sw.js）" "$(body)" 'navigator.serviceWorke
 C=$(api GET /sw.js); need "GET /sw.js → 200" "$C" "200"
 need "/sw.js content-type javascript" "$(hdr content-type)" "text/javascript"
 need "/sw.js Cache-Control no-cache" "$(hdr cache-control)" "no-cache"
-need "/sw.js 内容含缓存仓名 pagella-shell-v1" "$(body)" "pagella-shell-v1"
+need "/sw.js 内容含缓存仓名 pagella-shell-v2" "$(body)" "pagella-shell-v2"
 SW_ETAG=$(hdr etag)
 C=$(api GET /sw.js -H "If-None-Match: $SW_ETAG"); need "/sw.js 条件请求 → 304" "$C" "304"
 

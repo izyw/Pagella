@@ -14,8 +14,11 @@ use pagella_core::util::sha256_hex;
 
 include!(concat!(env!("OUT_DIR"), "/builtin_usr.rs"));
 
-const ADMIN_CSS: &[u8] = include_bytes!("../assets/admin.css");
-const ADMIN_JS: &[u8] = include_bytes!("../assets/admin.js");
+// 用压缩产物（源文件 admin.css / admin.js 保留在 assets/；改完源文件后重新生成 .min：
+//   npx clean-css-cli@5.6.3 -O1 -o admin.min.css admin.css
+//   npx esbuild@0.25.11 admin.js --minify --legal-comments=none --outfile=admin.min.js）
+const ADMIN_CSS: &[u8] = include_bytes!("../assets/admin.min.css");
+const ADMIN_JS: &[u8] = include_bytes!("../assets/admin.min.js");
 
 /// 后台静态资源（`/assets/admin/<name>`）。
 pub fn admin_asset(name: &str) -> Option<&'static [u8]> {

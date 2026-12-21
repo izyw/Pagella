@@ -1,5 +1,7 @@
 # Pagella
 
+简体中文 | [English](README.en.md)
+
 Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写文章、发文章，别人打开就是一个完整的博客站点。
 
 所有东西都在一个安装目录 `/opt/pagella` 里：`bin/pagella` 是程序本体（一个 Rust 写的文件，前台、后台、命令行都在里面，默认主题、后台资源和内置插件也一并嵌在二进制里，首次启动释放到 `resources/`）；`var/blog.db` 是 SQLite 数据库（文章、评论、用户、选项）；`var/` 里还放静态页、媒体和备份；`resources/` 里是主题与插件（内置版和用户上传的都在同一处）；`config/config.toml` 是配置。主题和插件都能自己写。用 Docker 部署时只有一个镜像 `izyw/pagella`：里面同时带着博客程序和 Nginx 反代（HTTPS、Brotli 压缩、静态页直出），一条命令就能起完整站点。
@@ -8,7 +10,7 @@ Pagella 是一个开源的博客引擎，装在自己的服务器上，就能写
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
 | 镜像 | `izyw/pagella:0.9.17`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一；另有 `latest` 指向同版） |
-| 版本 | `0.9.17`（数据库 schema 10 · 主题接口 1 · 插件接口 1） |
+| 版本 | `0.9.17`（数据库 schema 11 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -179,7 +181,7 @@ docker compose up -d app
 | `pagella migrate` | 执行数据库迁移，可重复跑，迁移前自动备份 |
 | `pagella serve [--bind ADDR]` | 启动 HTTP 服务 |
 | `pagella health` | 请求 `/healthz` 探活 |
-| `pagella backup` | 用 `VACUUM INTO` 生成一致性备份 |
+| `pagella backup [--keep N]` | 用 `VACUUM INTO` 生成一致性备份；`--keep N` 只保留最近 N 份 `blog-*.db` 备份（`pre-migrate-*` / `pre-restore-*` 手工留底不动）；一键脚本的每日定时任务带 `--keep 14` |
 | `pagella cache rebuild \| flush` | 重建全部静态页并预热 / 只清空进程内缓存 |
 | `pagella user add \| passwd \| list` | 维护管理员账号 |
 | `pagella theme list \| check \| activate` | 检查、列出和切换主题 |
@@ -223,6 +225,7 @@ docker compose up -d app
 ```bash
 cargo build --release --bin pagella   # 编译出来的程序在 target/release/pagella
 cargo test --workspace                # 跑单元测试
+cargo clippy --workspace --all-targets -- -D warnings   # 静态检查（CI 同款）
 bash scripts/e2e.sh                   # 端到端冒烟：起一个真实进程，用 curl 一项项验证
 ```
 

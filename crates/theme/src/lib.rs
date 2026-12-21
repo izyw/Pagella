@@ -387,6 +387,8 @@ pub struct ThemeEngine {
     backup_dir: PathBuf,
     site_url_base: String,
     site_tz: String,
+    /// slug → 父主题名（`parent`）缓存：清单只在启动 / 重启时读，资产解析等热路径不再每请求读 theme.toml。
+    parents: RwLock<std::collections::HashMap<String, Option<String>>>,
     state: RwLock<Arc<ThemeRuntime>>,
     /// 宿主桥（AppState 构建后注入；未注入时数据函数返回明确错误）。
     backend: Arc<RwLock<Option<ThemeBackend>>>,
@@ -403,6 +405,7 @@ impl ThemeEngine {
         overrides: &HashMap<String, String>,
     ) -> Result<Self> {
         let engine = ThemeEngine {
+            parents: RwLock::new(std::collections::HashMap::new()),
             themes_dir,
             backup_dir,
             site_url_base: site_url_base.trim_end_matches('/').to_string(),
@@ -469,6 +472,25 @@ impl ThemeEngine {
         Ok(())
     }
 
+    /// 读（并缓存）slug 的父主题名。主题清单只在启动 / 重启时变化，资产热路径靠缓存避免每请求读盘。
+    fn parent_of(&self, slug: &str) -> Option<String> {
+        if let Ok(g) = self.parents.read() {
+            if let Some(v) = g.get(slug) {
+                return v.clone();
+            }
+        }
+        let parent = fs::read_to_string(self.themes_dir.join(slug).join("theme.toml"))
+            .ok()
+            .and_then(|t| ThemeManifest::parse(&t).ok())
+            .and_then(|m| m.parent)
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        if let Ok(mut g) = self.parents.write() {
+            g.insert(slug.to_string(), parent.clone());
+        }
+        parent
+    }
+
     /// slug 的目录链（就近优先）：自身目录 → 父主题目录（仅一层）。
     pub fn dirs_for(&self, slug: &str) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
@@ -476,18 +498,33 @@ impl ThemeEngine {
         if own.is_dir() {
             dirs.push(own);
         }
-        // 父主题：从清单所在目录读取
-        if let Some(m) = self.manifest_in_dirs(&dirs) {
-            if let Some(parent) = m.parent {
-                if parent != slug && is_valid_slug(&parent) {
-                    let pd = self.themes_dir.join(&parent);
-                    if pd.is_dir() {
-                        dirs.push(pd);
-                    }
+        if let Some(parent) = self.parent_of(slug) {
+            if parent != slug && is_valid_slug(&parent) {
+                let pd = self.themes_dir.join(&parent);
+                if pd.is_dir() {
+                    dirs.push(pd);
                 }
             }
         }
         dirs
+    }
+
+    /// 主题资源 `/assets/themes/<slug>/<rel>` 的实际文件（热路径用）：先在自身目录找，
+    /// 再沿缓存的父主题目录链找；`rel` 须为相对路径且不含空段 / `.` / `..`，越界返回 None。
+    pub fn asset_path(&self, slug: &str, rel: &str) -> Option<PathBuf> {
+        if !is_valid_slug(slug) || rel.is_empty() || rel.starts_with('/') {
+            return None;
+        }
+        if rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return None;
+        }
+        for d in self.dirs_for(slug) {
+            let p = d.join(rel);
+            if fs::metadata(&p).map(|m| m.is_file()).unwrap_or(false) {
+                return Some(p);
+            }
+        }
+        None
     }
 
     fn manifest_in_dirs(&self, dirs: &[PathBuf]) -> Option<ThemeManifest> {
@@ -789,7 +826,7 @@ impl ThemeEngine {
                     format!("sha256-{}", base64::engine::general_purpose::STANDARD.encode(raw))
                 };
                 let full_url = if version.is_empty() { url } else { format!("{url}?v={version}") };
-                Value::from_serialize(&serde_json::json!({"url": full_url, "hash": hash, "integrity": integrity}))
+                Value::from_serialize(serde_json::json!({"url": full_url, "hash": hash, "integrity": integrity}))
             });
         }
         {
@@ -860,35 +897,35 @@ impl ThemeEngine {
         };
         {
             let call = make_backend_call.clone();
-            let conv = backend_value_args.clone();
+            let conv = backend_value_args;
             env.add_function("query_posts", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
                 call("query_posts", conv(&args))
             });
         }
         {
             let call = make_backend_call.clone();
-            let conv = backend_value_args.clone();
+            let conv = backend_value_args;
             env.add_function("get_post", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
                 call("get_post", conv(&args))
             });
         }
         {
             let call = make_backend_call.clone();
-            let conv = backend_value_args.clone();
+            let conv = backend_value_args;
             env.add_function("query_terms", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
                 call("query_terms", conv(&args))
             });
         }
         {
             let call = make_backend_call.clone();
-            let conv = backend_value_args.clone();
+            let conv = backend_value_args;
             env.add_function("get_terms", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
                 call("query_terms", conv(&args))
             });
         }
         {
             let call = make_backend_call.clone();
-            let conv = backend_value_args.clone();
+            let conv = backend_value_args;
             env.add_function("get_user", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
                 call("get_user", conv(&args))
             });
@@ -1156,7 +1193,7 @@ impl ThemeEngine {
                     let tmpl = state.env().get_template(&tpl_name).map_err(|e| {
                         minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, format!("partial_cached: {e}"))
                     })?;
-                    let html = tmpl.render(&Value::from_serialize(&ctx)).unwrap_or_default();
+                    let html = tmpl.render(Value::from_serialize(&ctx)).unwrap_or_default();
                     if let Ok(mut m) = pc.lock() {
                         // 简单上限：超出即清空（主题重载时整个 runtime 重建，缓存随之丢弃）
                         if m.len() >= 512 {
@@ -1322,7 +1359,8 @@ impl ThemeEngine {
                     bail!("主题 {slug} 的 parent 非法: {parent}");
                 }
                 let mut pdirs: Vec<PathBuf> = Vec::new();
-                for base in [&self.themes_dir] {
+                {
+                    let base = &self.themes_dir;
                     let pd = base.join(parent);
                     if pd.is_dir() {
                         pdirs.push(pd);
@@ -1351,6 +1389,7 @@ impl ThemeEngine {
             fs::rename(&root, &dest).with_context(|| format!("移动到 {} 失败", dest.display()))?;
             // 校验可编译
             let engine = ThemeEngine {
+                parents: RwLock::new(std::collections::HashMap::new()),
                 themes_dir: self.themes_dir.clone(),
                 backup_dir: self.backup_dir.clone(),
                 site_url_base: self.site_url_base.clone(),
@@ -1408,9 +1447,9 @@ fn template_formatter(
 }
 
 /// 审计 #4：主题文件「先备份、再原子写」判定（从 `save_file` 抽出便于单测）。
-/// - `old` 存在时先拷到目标同目录 `.bak-<ts>-<rand>`；拷贝或校验失败立刻 bail，
+/// `old` 存在时先拷到目标同目录 `.bak-<ts>-<rand>`；拷贝或校验失败立刻 bail，
 ///   此时目标文件尚未动（保持原文）。
-/// - 备份成功后用 core `atomic_write` 写新内容（写一半不毁原文件）。
+/// 备份成功后用 core `atomic_write` 写新内容（写一半不毁原文件）。
 /// 备份放目标同目录而非 `backup_dir/<slug>/<ts>/`：同目录拷贝免跨设备，且权限/可写性
 /// 与目标一致——若目标目录不可写，备份先失败、保存中止，语义清晰。
 fn backup_then_save(target: &Path, old: Option<&Path>, content: &[u8]) -> Result<()> {
@@ -1641,6 +1680,34 @@ mod tests {
         // 运行时（模板里的 settings()/has_setting()）同样能看到合并后的键：a 来自父、b 被子的 false 覆盖、c 是子新增
         let out = eng.runtime().render("index.html", &minijinja::context! {}).unwrap();
         assert!(out.contains("pa|0|cc|Y"), "out={out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_asset_path_uses_cached_parent_chain() {
+        let root = tmp_dir("assetpath");
+        let themes = root.join("themes");
+        let backups = root.join("backups");
+        write_min_theme(&themes.join("default"), "default");
+        let parent = themes.join("parent");
+        write_min_theme(&parent, "parent");
+        fs::write(parent.join("style.css"), "body{}").unwrap();
+        let child = themes.join("child");
+        write_min_theme(&child, "child");
+        fs::write(
+            child.join("theme.toml"),
+            "slug = \"child\"\nname = \"C\"\nversion = \"1.0.0\"\napi = 1\nparent = \"parent\"\n",
+        )
+        .unwrap();
+        let eng = ThemeEngine::load(themes, backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        assert_eq!(eng.asset_path("child", "style.css").unwrap(), parent.join("style.css"));
+        // 子主题同名文件覆盖父主题
+        fs::write(child.join("style.css"), "c{}").unwrap();
+        assert_eq!(eng.asset_path("child", "style.css").unwrap(), child.join("style.css"));
+        // 越界/非法/不存在 → None
+        assert!(eng.asset_path("child", "../default/theme.toml").is_none());
+        assert!(eng.asset_path("Bad_Slug", "x").is_none());
+        assert!(eng.asset_path("child", "nope.css").is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

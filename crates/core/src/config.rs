@@ -6,6 +6,7 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct Config {
     pub server: ServerConfig,
     pub database: DatabaseConfig,
@@ -23,6 +24,7 @@ pub struct Config {
 /// 进程插件环境与宿主 HTTP 能力约束。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct PluginConfig {
     /// 额外放行给插件子进程的环境变量名（默认只传 PATH/HOME/TMPDIR/LANG/TZ 等最小集合）。
     pub env_allow: Vec<String>,
@@ -69,6 +71,9 @@ pub struct CacheConfig {
     /// Tier 0：发布时静态页落盘（§13.6，v11 起默认开）。
     pub static_pages: bool,
     pub static_dir: String,
+    /// 页面 HTML 的 `Cache-Control: public, max-age=<N>`（秒；0 = `no-cache`；默认 60）。
+    /// 越小新发布/新评论在 CDN 边缘（如 Cloudflare）的可见性延迟越短，回源越多。
+    pub page_max_age_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,22 +146,6 @@ pub struct LogConfig {
     pub access: bool,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            database: DatabaseConfig::default(),
-            cache: CacheConfig::default(),
-            media: MediaConfig::default(),
-            security: SecurityConfig::default(),
-            mail: MailConfig::default(),
-            market: MarketConfig::default(),
-            update: UpdateConfig::default(),
-            log: LogConfig::default(),
-            plugin: PluginConfig::default(),
-        }
-    }
-}
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
@@ -184,6 +173,7 @@ impl Default for CacheConfig {
             render_max_concurrency: 0,
             static_pages: true,
             static_dir: "/opt/pagella/var/static".into(),
+            page_max_age_secs: 60,
         }
     }
 }
@@ -240,11 +230,6 @@ impl Default for UpdateConfig {
             feed_url: "https://api.github.com/repos/izyw/pagella/releases/latest".into(),
             enabled: false,
         }
-    }
-}
-impl Default for PluginConfig {
-    fn default() -> Self {
-        Self { env_allow: Vec::new(), http_allow: Vec::new() }
     }
 }
 impl Default for LogConfig {
@@ -416,6 +401,7 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     ("market", &["index_url", "public_key"]),
     ("update", &["feed_url", "enabled"]),
+    ("cache", &["page_max_age_secs"]),
     ("log", &["level", "json", "access"]),
     ("plugin", &["env_allow", "http_allow"]),
 ];
@@ -456,7 +442,7 @@ pub fn mask_secret(v: &str) -> String {
     } else if v.chars().count() <= 6 {
         "******".to_string()
     } else {
-        format!("{}…（{} 字符）", &v.chars().take(2).collect::<String>(), v.chars().count())
+        format!("{}…（{} 字符）", v.chars().take(2).collect::<String>(), v.chars().count())
     }
 }
 

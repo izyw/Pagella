@@ -85,11 +85,10 @@ impl FieldDef {
                     return Err(format!("字段「{}」必须是布尔值（1/0）", self.label_or_key()));
                 }
             }
-            "select" => {
-                if !self.options.is_empty() && !self.options.iter().any(|o| o == v) {
+            "select"
+                if !self.options.is_empty() && !self.options.iter().any(|o| o == v) => {
                     return Err(format!("字段「{}」取值必须在可选项内", self.label_or_key()));
                 }
-            }
             _ => {}
         }
         Ok(())

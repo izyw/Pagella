@@ -425,6 +425,13 @@ echo json_encode($out, JSON_UNESCAPED_UNICODE), "\n";
 
 移植建议：WP/Typecho 插件里的 PHP 代码不必逐行翻译，把「钩子点 + 输入输出」抽出来即可——每个钩子就是一个 `hook → 请求 → 响应` 函数，用 Python/Node/PHP 十几行即可接上。完整协议见 `crates/plugin/src/process.rs` 顶部注释。
 
+## 安全模型与权限边界（务必先读）
+
+- **进程插件没有沙箱**：外部进程插件（`runtime = "process"`）以 Pagella 服务进程的用户身份运行，能读取该用户可读的任何文件、访问网络并消耗 CPU / 内存——它与宿主是同一信任级别。只安装你信任的插件；后台插件管理需要相应权限，不要开放给不相关的账号。
+- **宿主施加的边界**：子进程环境变量最小化（白名单见下节）；`timeout_ms` 单次调用超时；stdout 单行超 2 MB 视为失败；回调外呼可配 `[plugin] http_allow` 域名白名单；`capabilities` 声明会在后台展示，宿主只向插件暴露它声明的能力（`kv`、`admin_page` 等）。
+- **运维建议**：用独立的低权限系统用户运行 Pagella（一键安装脚本默认创建 `pagella` 用户）；只启用需要的插件；来源不可信的插件（尤其是 `stream = true` 的常驻进程）上生产前，先在隔离环境审查其代码与网络访问。
+- **尚未提供**：WASM 沙箱与细粒度的文件 / 网络隔离仍在路线图上（见 README「限制」）；在此之前，请把进程插件视同直接运行在你的服务器上的程序。
+
 ## 运行环境隔离与域名白名单（0.9 起）
 
 - **环境变量最小化**：插件子进程启动时不再继承宿主环境，仅透传 `PATH / HOME / TMPDIR / LANG / TZ / LC_ALL / USER`（Windows 额外 `SYSTEMROOT / SystemRoot / PATHEXT / TEMP / TMP / USERPROFILE / COMPUTERNAME`）与 `PAGELLA_PLUGIN_ID / PAGELLA_PLUGIN_DIR / PAGELLA_PLUGIN_STREAM`；同时强制设置 `PYTHONUTF8=1`、`PYTHONIOENCODING=utf-8`。插件若需要额外环境变量（如 API Key），在 `config.toml` 配置：

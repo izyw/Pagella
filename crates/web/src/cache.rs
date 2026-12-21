@@ -786,7 +786,7 @@ mod tests {
     fn keybuf_inline_and_overflow() {
         use std::fmt::Write;
         let mut k = KeyBuf::new();
-        write!(k, "p:{}:{}:{}", 12, 1, "default").unwrap();
+        write!(k, "p:{}:{}:default", 12, 1).unwrap();
         assert_eq!(k.as_str(), "p:12:1:default");
         let mut big = KeyBuf::new();
         let long = "x".repeat(300);

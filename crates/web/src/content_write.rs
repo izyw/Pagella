@@ -745,7 +745,7 @@ pub async fn content_write(
                 // 纯草稿更新等无已发布受影响页：无需重建任何静态页（静态集合本就不含草稿）。
                 // 但为防路径计算遗漏导致陈旧，保守起见：非 publish 且无路径时不触发全站（无页可变）。
             } else {
-                st.schedule_static_paths(paths.into_iter());
+                st.schedule_static_paths(paths);
             }
             did_full_rebuild = false;
         }
@@ -979,9 +979,9 @@ async fn compute_related(
     cats: &[pagella_core::models::Meta],
     tags: &[String],
 ) -> Vec<(i64, f64)> {
-    let my_tag_slugs: Vec<String> = tags.iter().filter_map(|t| {
+    let my_tag_slugs: Vec<String> = tags.iter().map(|t| {
         // 标签 meta 刚创建，按名称查 slug 成本高：用名称小写近似
-        Some(t.trim().to_lowercase())
+        t.trim().to_lowercase()
     }).filter(|t| !t.is_empty()).collect();
     let my_cat_ids: Vec<i64> = cats.iter().map(|m| m.id).collect();
     let cur = match repo::content_by_id(&st.db, cid).await.ok().flatten() {
@@ -1035,7 +1035,8 @@ async fn compute_related(
 /// - 非 publish 的新建/存草稿：单篇页不在静态集合中，返回空集——但调用方只有在
 ///   可见性未变（旧也是非 publish）时才走增量；新建 publish 属于 visible_changed，
 ///   由调用方走轮换+全站，不进本函数。
-/// 路径去重并排序，保证结果确定性（单测可精确断言）。
+///   路径去重并排序，保证结果确定性（单测可精确断言）。
+#[allow(clippy::too_many_arguments)]
 fn incremental_static_paths(
     is_post: bool,
     published: bool,

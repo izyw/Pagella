@@ -1469,6 +1469,7 @@ pub async fn last_comment_time_by_ip(db: &Db, ip_prefix: &str) -> Result<Option<
 
 // ================= 媒体 =================
 
+#[allow(clippy::too_many_arguments)]
 pub async fn media_insert(
     db: &Db,
     path: &str,
@@ -2010,6 +2011,34 @@ pub async fn fields_for_contents(db: &Db, ids: &[i64]) -> Result<HashMap<i64, Ve
 }
 
 /// 整体替换一篇内容的自定义字段（调用方先经 `normalize_fields`）。
+/// 记录一次站内搜索词（去首尾空白；空串或超过 64 字符忽略）。
+pub async fn search_stats_record(db: &Db, query: &str) -> Result<()> {
+    let q = query.trim();
+    if q.is_empty() || q.chars().count() > 64 {
+        return Ok(());
+    }
+    let _g = db.write().await;
+    sqlx::query(
+        "INSERT INTO search_stats(query, hits, last_at) VALUES(?, 1, ?) \
+         ON CONFLICT(query) DO UPDATE SET hits = hits + 1, last_at = excluded.last_at",
+    )
+    .bind(q)
+    .bind(crate::util::now())
+    .execute(&db.pool)
+    .await?;
+    Ok(())
+}
+
+/// 搜索热词 Top N（按命中次数降序、最近使用时间降序）：返回 `(词, 次数, 最近时间)`。
+pub async fn search_stats_top(db: &Db, limit: i64) -> Result<Vec<(String, i64, i64)>> {
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT query, hits, last_at FROM search_stats ORDER BY hits DESC, last_at DESC LIMIT ?")
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&db.pool)
+        .await?;
+    Ok(rows.into_iter().map(|r| (r.get::<String, _>(0), r.get::<i64, _>(1), r.get::<i64, _>(2))).collect())
+}
+
 pub async fn fields_set(db: &Db, cid: i64, fields: &[(String, String)]) -> Result<()> {
     let _g = db.write().await;
     let mut conn = db.pool.acquire().await?;
@@ -2422,7 +2451,7 @@ fn public_order(order: &str) -> &'static str {
 pub async fn query_public(db: &Db, pq: &PublicQuery) -> Result<(Vec<Content>, i64)> {
     let (w, binds) = public_where(pq);
     let limit = pq.limit.clamp(1, 50);
-    let offset = pq.offset.max(0).min(10_000);
+    let offset = pq.offset.clamp(0, 10_000);
     let count_sql = format!("SELECT COUNT(*) AS c FROM contents c WHERE {w}");
     let mut cq = sqlx::query(&count_sql);
     for b in &binds {
@@ -3002,7 +3031,7 @@ mod tests {
         assert_eq!(got[0].value, "b");
         let map = fields_for_contents(&db, &[id, 999]).await.expect("批量读字段");
         assert_eq!(map.get(&id).map(|v| v.len()), Some(2));
-        assert!(map.get(&999).is_none());
+        assert!(!map.contains_key(&999));
         // 整体替换：少一个字段
         fields_set(&db, id, &[("only".to_string(), "v".to_string())]).await.expect("替换字段");
         let got = fields_for_content(&db, id).await.expect("读字段");

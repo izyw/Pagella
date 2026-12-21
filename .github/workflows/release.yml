@@ -1,0 +1,84 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish (e.g. v0.9.18)"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Unit tests
+        run: cargo test --workspace
+
+      - name: Build release binary (x86_64-unknown-linux-gnu)
+        run: cargo build --release --locked --bin pagella
+
+      - name: E2E smoke
+        run: bash scripts/e2e.sh
+
+      - name: Pack binaries and source archives
+        run: |
+          export PAGELLA_BIN="$PWD/target/release/pagella"
+          bash scripts/pack.sh --no-docker --source
+          bash scripts/pack.sh --no-docker
+
+      - name: Generate release notes
+        run: |
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          bash scripts/release.sh --notes "$VER"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          NOTES="dist/RELEASE_NOTES-v${VER}.md"
+          FILES=(
+            "dist/pagella-${VER}-linux-x86_64.tar.xz"
+            "dist/pagella-${VER}-linux-x86_64.tar.gz"
+            "dist/pagella-${VER}-src.tar.xz"
+            "dist/pagella-${VER}-src.tar.gz"
+            "dist/SHA256SUMS"
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+            if [ -f "$NOTES" ]; then gh release edit "$TAG" --notes-file "$NOTES"; fi
+          else
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" --title "$TAG" --notes-file "$NOTES" "${FILES[@]}"
+            else
+              gh release create "$TAG" --title "$TAG" --generate-notes "${FILES[@]}"
+            fi
+          fi
+
+      - name: Push Docker image (optional, needs DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets)
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        env:
+          PAGELLA_DOCKER_BUILDKIT: "1"
+        run: |
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          PAGELLA_DOCKER_OWNER="$DOCKERHUB_USERNAME" bash scripts/docker-build.sh

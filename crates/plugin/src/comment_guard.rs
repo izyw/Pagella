@@ -96,7 +96,7 @@ pub fn compact(s: &str) -> String {
 /// 拆分 textarea / 文本设置：支持换行、英文逗号、中文逗号、顿号、分号；忽略 # 开头的注释行。
 pub fn parse_list(raw: &str) -> Vec<String> {
     let mut items = Vec::new();
-    for part in raw.split(|c: char| matches!(c, '\n' | '\r' | ',' | '，' | '、' | ';' | '；')) {
+    for part in raw.split(['\n', '\r', ',', '，', '、', ';', '；']) {
         let s = part.trim();
         if s.is_empty() || s.starts_with('#') {
             continue;

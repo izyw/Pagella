@@ -475,7 +475,7 @@ fn get_str_list(v: &Value, k: &str) -> Result<Option<Vec<String>>, String> {
             Ok(Some(out))
         }
         Some(Value::String(s)) => Ok(Some(
-            s.split(|ch| ch == ',' || ch == '，' || ch == ';' || ch == '；')
+            s.split([',', '，', ';', '；'])
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty())
                 .take(50)
@@ -1928,7 +1928,7 @@ async fn rum_summary(c: &Ctx) -> Response {
         let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
         Some(sorted[idx.min(sorted.len() - 1)])
     }
-    fn metric(v: &mut Vec<i64>) -> serde_json::Value {
+    fn metric(v: &mut [i64]) -> serde_json::Value {
         v.sort_unstable();
         json!({
             "count": v.len(),

@@ -5,6 +5,7 @@
 //! 缓存上限 1000）→ 图片后处理（lazy/decoding、首图 fetchpriority=high）
 //! → ammonia 白名单。渲染只在写路径发生。
 
+#![allow(clippy::type_complexity)]
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
@@ -75,6 +76,7 @@ struct Palette {
     number: Option<Color>,
     function: Option<Color>,
     typ: Option<Color>,
+    #[allow(dead_code)]
     variable: Option<Color>,
 }
 
@@ -116,8 +118,6 @@ fn classify(fg: Color, p: &Palette) -> &'static str {
         "tok-n"
     } else if p.function == Some(fg) {
         "tok-f"
-    } else if p.variable == Some(fg) {
-        "tok-p"
     } else {
         "tok-p"
     }
@@ -449,97 +449,6 @@ pub(crate) fn rewrite_imgs(html: &str, img_index: &mut usize) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-fn post_process(raw: &str) -> (String, Vec<TocItem>) {
-    let mut out = String::with_capacity(raw.len() + 256);
-    let mut toc: Vec<TocItem> = Vec::new();
-    let mut heading_counts: HashMap<String, usize> = HashMap::new();
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    let mut img_counts = 0usize;
-    while i < raw.len() {
-        // 1) 代码块：<pre><code ...>...</code></pre>
-        if raw[i..].starts_with("<pre><code") {
-            // 开标签是 `<pre><code ...>`，需找到 `<code` 之后的 `>`，不能停在 `<pre>` 的 `>`
-            let code_at = i + "<pre><code".len();
-            let code_scan = code_at.min(raw.len());
-            if let Some(gt) = raw[code_scan..].find('>') {
-                let open_end = code_scan + gt + 1;
-                let open_tag = &raw[i..open_end];
-                if let Some(close_rel) = raw[open_end..].find("</code></pre>") {
-                    let lang = extract_lang(open_tag);
-                    let inner = &raw[open_end..open_end + close_rel];
-                    let code = unescape_html(inner);
-                    let code = code.strip_suffix('\n').unwrap_or(&code);
-                    let html = match highlight_cached(code, &lang) {
-                        Some(spans) => format!(
-                            "<pre class=\"code\"><code class=\"language-{}\">{}</code></pre>",
-                            escape_attr(&lang),
-                            spans
-                        ),
-                        None => format!("<pre class=\"code\"><code>{}</code></pre>", escape_html(code)),
-                    };
-                    out.push_str(&html);
-                    i = open_end + close_rel + "</code></pre>".len();
-                    continue;
-                }
-            }
-        }
-        // 2) 标题：<hN>...</hN> → 注入锚点 + 收集 TOC
-        if bytes[i] == b'<' && i + 3 < bytes.len() && bytes[i + 1] == b'h' {
-            let lvl_byte = bytes[i + 2];
-            if (b'1'..=b'6').contains(&lvl_byte) && bytes[i + 3] == b'>' {
-                let lvl = lvl_byte - b'0';
-                let start = i + 4;
-                let close = format!("</h{lvl}>");
-                if let Some(rel) = raw[start..].find(&close) {
-                    let inner = &raw[start..start + rel];
-                    let mut sub_imgs = 0usize;
-                    let inner2 = rewrite_imgs(inner, &mut sub_imgs);
-                    img_counts += sub_imgs;
-                    let text = collapse_ws(&strip_tags(&inner2));
-                    let base = slugify_anchor(&text);
-                    let base = if base.is_empty() {
-                        format!("section-{}", toc.len() + 1)
-                    } else {
-                        base
-                    };
-                    let cnt = heading_counts.entry(base.clone()).or_insert(0);
-                    *cnt += 1;
-                    let id = if *cnt == 1 {
-                        base.clone()
-                    } else {
-                        format!("{base}-{}", *cnt)
-                    };
-                    out.push_str(&format!("<h{lvl} id=\"{}\">", escape_attr(&id)));
-                    out.push_str(&inner2);
-                    out.push_str(&close);
-                    if lvl == 2 || lvl == 3 {
-                        toc.push(TocItem {
-                            level: lvl,
-                            id,
-                            text,
-                        });
-                    }
-                    i = start + rel + close.len();
-                    continue;
-                }
-            }
-        }
-        // 3) 图片
-        if raw[i..].starts_with("<img ") {
-            if let Some(rel) = raw[i..].find('>') {
-                out.push_str(&img_with_attrs(&raw[i..i + rel + 1], &mut img_counts));
-                i += rel + 1;
-                continue;
-            }
-        }
-        let Some(ch) = raw[i..].chars().next() else { break };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, toc)
 }
 
 fn allowed_tags() -> HashSet<&'static str> {

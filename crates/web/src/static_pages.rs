@@ -109,7 +109,7 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
             .collect::<Vec<_>>()
             .join(": ");
         let err_msg = if msg.is_empty() { full } else { msg };
-        std::io::Error::new(std::io::ErrorKind::Other, err_msg)
+        std::io::Error::other(err_msg)
     })
 }
 
@@ -358,7 +358,7 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
     for (y, m) in &months {
         routes.push(Route::Month { year: *y, month: *m, page: 1 });
     }
-    routes.sort_by(|a, b| a.canonical_path().cmp(&b.canonical_path()));
+    routes.sort_by_key(|a| a.canonical_path());
     routes.dedup_by(|a, b| a.canonical_path() == b.canonical_path());
 
     let csrf_static = make_csrf_stateless_day(&st.cfg.security.secret_key, now());

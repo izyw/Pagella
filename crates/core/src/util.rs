@@ -249,7 +249,7 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
         if ch == ' ' || ch == '=' || ch == '-' {
             continue;
         }
-        let c = ch.to_ascii_uppercase() as char;
+        let c = ch.to_ascii_uppercase();
         let idx = B32_ALPHABET.iter().position(|&b| b as char == c)?;
         buffer = (buffer << 5) | idx as u32;
         bits += 5;
@@ -504,11 +504,8 @@ fn sync_parent_dir(path: &Path) {
     let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return;
     };
-    match std::fs::OpenOptions::new().read(true).open(parent) {
-        Ok(dir) => {
-            let _ = dir.sync_all();
-        }
-        Err(_) => {}
+    if let Ok(dir) = std::fs::OpenOptions::new().read(true).open(parent) {
+        let _ = dir.sync_all();
     }
 }
 
@@ -519,8 +516,6 @@ fn atomic_write_impl(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()>
                 .with_context(|| format!("创建父目录失败：{}", parent.display()))?;
         }
     }
-    #[cfg(unix)]
-    let mode = mode;
     #[cfg(not(unix))]
     let _ = mode;
 
@@ -819,5 +814,73 @@ mod totp_hardening_tests {
         let code = totp_code(&secret, step as u64).unwrap();
         assert!(totp_verify(&secret_b32, &code, ts));
         assert!(!totp_verify(&secret_b32, "000000", ts) || code == "000000");
+    }
+}
+
+
+/// 轮转数据库备份：只处理 `backups/` 下的 `blog-*.db`（`pagella backup` 与后台「立即备份」的产物），
+/// 按修改时间从新到旧保留最近 `keep` 份，其余删除并返回被删文件名（从旧到新）。
+/// `keep == 0` 表示不清理；`pre-migrate-*`、`pre-restore-*` 等手工留底文件不动。
+pub fn prune_backups(dir: &Path, keep: usize) -> Vec<String> {
+    if keep == 0 {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<(std::time::SystemTime, String, std::path::PathBuf)> = Vec::new();
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !(name.starts_with("blog-") && name.ends_with(".db")) {
+            continue;
+        }
+        let p = ent.path();
+        let Ok(md) = std::fs::metadata(&p) else { continue };
+        if !md.is_file() {
+            continue;
+        }
+        files.push((md.modified().unwrap_or(std::time::UNIX_EPOCH), name, p));
+    }
+    if files.len() <= keep {
+        return Vec::new();
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let remove_n = files.len() - keep;
+    let mut removed = Vec::new();
+    for (_, name, p) in files.into_iter().take(remove_n) {
+        if std::fs::remove_file(&p).is_ok() {
+            removed.push(name);
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod prune_backups_tests {
+    use super::prune_backups;
+
+    #[test]
+    fn keeps_newest_and_ignores_manual_files() {
+        let dir = std::env::temp_dir().join(format!("pagella-prune-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // pre-migrate / pre-restore 手工留底：永不清理
+        std::fs::write(dir.join("pre-migrate-9-20260101-000000.db"), b"m").unwrap();
+        std::fs::write(dir.join("pre-restore-20260101-000000.db"), b"r").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"n").unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.join(format!("blog-0.9.17-2026010{i}-000000.db")), b"b").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let removed = prune_backups(&dir, 2);
+        assert_eq!(removed.len(), 3, "5 份保留 2 份应删 3 份：{removed:?}");
+        assert!(dir.join("blog-0.9.17-20260103-000000.db").exists());
+        assert!(dir.join("blog-0.9.17-20260104-000000.db").exists());
+        assert!(!dir.join("blog-0.9.17-20260100-000000.db").exists());
+        assert!(dir.join("pre-migrate-9-20260101-000000.db").exists(), "手工留底不能删");
+        assert!(dir.join("pre-restore-20260101-000000.db").exists());
+        assert!(dir.join("notes.txt").exists());
+        // keep=0 不清理
+        assert!(prune_backups(&dir, 0).is_empty());
+        assert!(dir.join("blog-0.9.17-20260103-000000.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

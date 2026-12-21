@@ -19,7 +19,23 @@ use crate::AppState;
 
 // 公开 HTML 页（含 Tier 0 静态页，Nginx 模板需与此保持一致）：
 // 60 秒内直接复用本地缓存（回访零请求）；过期后 600 秒内先用旧副本秒开、后台带 ETag 条件请求刷新。
-pub const CC_PAGE: &str = "public, max-age=60, stale-while-revalidate=600";
+const CC_PAGE_DEFAULT: &str = "public, max-age=60, stale-while-revalidate=600";
+static CC_PAGE_OVERRIDE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// 设置页面 HTML 的 Cache-Control（启动时按 `[cache] page_max_age_secs` 调用；0 → `no-cache`）。
+pub fn set_page_cache_control(max_age_secs: u64) {
+    let v = if max_age_secs == 0 {
+        "no-cache".to_string()
+    } else {
+        format!("public, max-age={max_age_secs}, stale-while-revalidate=600")
+    };
+    let _ = CC_PAGE_OVERRIDE.set(v);
+}
+
+/// 页面 HTML 的 Cache-Control（默认 60 秒 + SWR 600；可用 `[cache] page_max_age_secs` 覆盖）。
+pub fn page_cc() -> &'static str {
+    CC_PAGE_OVERRIDE.get().map(String::as_str).unwrap_or(CC_PAGE_DEFAULT)
+}
 pub const CC_FEED: &str = "public, max-age=300";
 /// 搜索词最大长度（字符）：超过直接 400 快速失败，不进渲染队列、不做 FTS/LIKE 查询。
 pub const SEARCH_Q_MAX_CHARS: usize = 64;
@@ -768,6 +784,10 @@ async fn render_route_inner(
     rc: Option<&RenderCtx>,
     allow_cache: bool,
 ) -> Result<(Arc<CachedResponse>, &'static str)> {
+    // 搜索词统计：只在搜索页实际走到渲染时累计（缓存命中 / 静态页不重复计），用于后台「搜索热词」。
+    if let Route::Search { q, .. } = route {
+        let _ = repo::search_stats_record(&st.db, q).await;
+    }
     if allow_cache && st.cfg.cache.html_cache {
         // 0.8.1：缓存键直接写入栈上 KeyBuf（常见键不分配堆内存）；先 `peek` 查一次，
         // 命中立即返回，不再克隆 Route / RenderCtx / AppState 或构造单飞闭包。
@@ -1077,7 +1097,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
+            let c = CachedResponse::html(200, html, page_cc(), Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
         }
         Route::BySlug { slug } => {
@@ -1175,7 +1195,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
+            let c = CachedResponse::html(200, html, page_cc(), Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
         }
         Route::Author { slug, page: _ } => {
@@ -1222,7 +1242,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
+            let c = CachedResponse::html(200, html, page_cc(), Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
         }
         Route::TypeArchive { kind, page: _ } => {
@@ -1263,7 +1283,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 }),
             );
             let html = rt.render("index.html", &ctx)?;
-            let c = CachedResponse::html(200, html, CC_PAGE, Some(&csp), rc.br && st.cfg.cache.static_br);
+            let c = CachedResponse::html(200, html, page_cc(), Some(&csp), rc.br && st.cfg.cache.static_br);
             Ok(c)
         }
         Route::Single { kind, slug } => {
@@ -1722,9 +1742,10 @@ async fn render_tags(
         }),
     );
     let html = rt.render("tags.html", &ctx)?;
-    Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
+    Ok(CachedResponse::html(200, html, page_cc(), Some(csp), rc.br && st.cfg.cache.static_br))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_listing(
     st: &Arc<AppState>,
     route: &Route,
@@ -1803,7 +1824,7 @@ async fn render_listing(
         }),
     );
     let html = rt.render("index.html", &ctx)?;
-    let c = CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br);
+    let c = CachedResponse::html(200, html, page_cc(), Some(csp), rc.br && st.cfg.cache.static_br);
     Ok(c)
 }
 
@@ -2013,6 +2034,7 @@ fn ordered_published_contents(ids: &[i64], by_id: &HashMap<i64, Content>) -> Vec
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_content(
     st: &Arc<AppState>,
     c: &Content,
@@ -2242,7 +2264,7 @@ async fn render_content(
                 .await;
         }
     }
-    Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
+    Ok(CachedResponse::html(200, html, page_cc(), Some(csp), rc.br && st.cfg.cache.static_br))
 }
 
 /// 环境变量 `PAGELLA_TRACE_RENDER=1` 时在日志输出每次渲染的分段耗时（排查用，默认关闭、无其他副作用）。
@@ -2490,7 +2512,7 @@ const RSS_FALLBACK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <title>{{ site.name }}</title>
 <link>{{ site_url }}/</link>
 <atom:link href="{{ site_url }}/feed/" rel="self" type="application/rss+xml"/>
-<description>{{ site.description }}</description>
+<description>{{ site.description or site.tagline }}</description>
 <language>{{ site.locale }}</language>
 <lastBuildDate>{{ last_build_rfc2822 }}</lastBuildDate>
 {% for p in posts %}<item>

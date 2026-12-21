@@ -253,9 +253,20 @@ impl Db {
                 .execute(&self.pool)
                 .await?;
         }
+        if cur < 11 {
+            let _g = self.write().await;
+            const M11: &str = include_str!("../../../migrations/0011_search_stats.sql");
+            let mut tx = self.pool.begin().await?;
+            sqlx::raw_sql(M11).execute(&mut *tx).await.context("执行 0011_search_stats.sql 失败")?;
+            tx.commit().await?;
+            sqlx::query("INSERT INTO options(name, value) VALUES('db_schema', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value")
+                .bind("11")
+                .execute(&self.pool)
+                .await?;
+        }
         // 虚表可查（§7.2 启动断言）
         sqlx::query("SELECT rowid FROM post_fts LIMIT 1").fetch_optional(&self.pool).await.context("FTS5 虚表不可用")?;
-        Ok(self.schema_version().await?)
+        self.schema_version().await
     }
 
     /// `VACUUM INTO` 备份（§8.3）；返回备份文件路径。

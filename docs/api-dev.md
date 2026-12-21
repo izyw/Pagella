@@ -179,7 +179,7 @@ curl -X POST -H "Authorization: Bearer ***" -H "Content-Type: application/json" 
 | GET | `/api/v1/themes/{slug}/files?f=layout.html` | 可编辑文件列表 + 当前文件内容 |
 | PUT/PATCH/POST | `/api/v1/themes/{slug}/files/{path}` | 保存文件：`{"path":"…","content":"…"}`（`path` 可含 `/`，须整段 URL 编码）。单文件单独删除到主题层删除：主题文件不能单独删除，用 `DELETE /themes/{slug}` 删整主题 |
 | GET | `/api/v1/themes/{slug}/settings` | 同主题详情中的 `settings` |
-| PUT/PATCH/POST | `/api/v1/themes/{slug}/settings` | 保存主题设置：`{"<设置key>":"<值>"}`，布尔也可直接传 `true/false`、数字传数字 |
+| PUT/PATCH/POST | `/api/v1/themes/{slug}/settings` | 保存主题设置（**PATCH 语义：只更新请求体里出现的键，未出现的键保持原值**）：`{"<设置key>":"<值>"}`，布尔也可直接传 `true/false`、数字传数字，`null` 清空（bool 置 `"0"`）；key 也可写成 `s_<key>`；未知键被忽略。响应 `{"slug","saved":true,"updated":<生效键数>,"ignored":[<未知键>]}`。合并后的设置项集合见主题详情（子主题继承父主题的设置） |
 
 主题文件在已启用主题中保存时自动重载模板并增量重建（与后台一致）。
 

@@ -691,35 +691,61 @@ async fn theme_settings_save(c: &Ctx, slug: &str) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
+    let Some(obj) = body.as_object() else {
+        return api_err(StatusCode::BAD_REQUEST, "invalid_body", "请求体必须是 JSON 对象：{\"<设置key>\": <值>}");
+    };
+    // PATCH 语义：只更新请求体里出现的键，未出现的键保持原值。
+    // 值可为字符串、布尔（存 "1"/"0"）、数字或 null（清空为 ""，bool 清为 "0"）；
+    // key 也可带 `s_` 前缀（与后台表单字段名一致）。未知 key 忽略并在响应 ignored 中回报。
     let merged = c.st.themes.merged_settings(slug);
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for s in &merged {
-        let key = format!("theme.{slug}.{}", s.key);
-        let val = match body.get(&s.key) {
-            Some(Value::String(x)) => x.clone(),
-            Some(Value::Bool(b)) => if *b { "1".into() } else { "0".into() },
-            Some(Value::Number(n)) => n.to_string(),
-            _ => {
-                let alt = body.get(&format!("s_{}", s.key));
-                match alt {
-                    Some(Value::String(x)) => x.clone(),
-                    _ => if s.kind == "bool" { "0".to_string() } else { String::new() },
+    let mut ignored: Vec<String> = Vec::new();
+    for (raw_key, v) in obj {
+        let key = raw_key.strip_prefix("s_").unwrap_or(raw_key.as_str());
+        let Some(def) = merged.iter().find(|s| s.key == key) else {
+            ignored.push(raw_key.clone());
+            continue;
+        };
+        let val = match v {
+            Value::String(x) => x.clone(),
+            Value::Bool(b) => {
+                if *b {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
                 }
             }
+            Value::Number(n) => n.to_string(),
+            Value::Null => {
+                if def.kind == "bool" {
+                    "0".to_string()
+                } else {
+                    String::new()
+                }
+            }
+            _ => {
+                ignored.push(raw_key.clone());
+                continue;
+            }
         };
-        pairs.push((key, val));
+        pairs.push((format!("theme.{slug}.{}", def.key), val));
     }
-    if let Err(e) = repo::opt_set_many(&c.st.db, &pairs).await {
-        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("{e}"));
+    if !pairs.is_empty() {
+        if let Err(e) = repo::opt_set_many(&c.st.db, &pairs).await {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("{e}"));
+        }
+        let _ = c.st.bump_epoch().await;
+        if slug == c.st.site_opts().theme().as_ref() {
+            let _ = c.st.reload_theme();
+        }
+        audit(c, "theme.file.save", slug, "保存主题设置").await;
+        let _ = crate::static_pages::rotate_to_old(&c.st);
+        Arc::clone(&c.st).spawn_static_rebuild();
     }
-    let _ = c.st.bump_epoch().await;
-    if slug == c.st.site_opts().theme().as_ref() {
-        let _ = c.st.reload_theme();
-    }
-    audit(c, "theme.file.save", slug, "保存主题设置").await;
-    let _ = crate::static_pages::rotate_to_old(&c.st);
-    Arc::clone(&c.st).spawn_static_rebuild();
-    json_response(StatusCode::OK, &json!({"slug": slug, "saved": true}))
+    json_response(
+        StatusCode::OK,
+        &json!({"slug": slug, "saved": true, "updated": pairs.len(), "ignored": ignored}),
+    )
 }
 
 // ================= 插件 =================
@@ -880,7 +906,7 @@ async fn plugin_settings_save(c: &Ctx, id: &str) -> Response {
             Some(Value::Bool(b)) => if *b { "1".into() } else { "0".into() },
             Some(Value::Number(n)) => n.to_string(),
             _ => {
-                let alt = body.get(&format!("s_{}", s.key));
+                let alt = body.get(format!("s_{}", s.key));
                 match alt {
                     Some(Value::String(x)) => x.clone(),
                     _ => if s.kind == "bool" { "0".to_string() } else { String::new() },
@@ -941,7 +967,7 @@ async fn plugin_admin_ext(c: &Ctx, id: &str, rest: &[&str]) -> Response {
         .collect();
     let body_text = String::from_utf8_lossy(&c.body).to_string();
     let input = json!({
-        "method": if rest.is_empty() { "GET" } else { "GET" },
+        "method": "GET",
         "path": path,
         "query": query,
         "body": body_text,

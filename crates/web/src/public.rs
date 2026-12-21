@@ -59,7 +59,7 @@ pub fn attach_set_cookie(mut resp: Response, cookie: Option<String>) -> Response
 fn html_cache_control(route: &Route) -> &'static str {
     match route {
         Route::Search { .. } | Route::NotFound => "no-store",
-        _ => render_public::CC_PAGE,
+        _ => render_public::page_cc(),
     }
 }
 
@@ -322,8 +322,8 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         }
     };
     let cc = html_cache_control(&route);
-    let resp = cached_to_response_with_cc(&cached, &req, status, cc);
-    resp
+    
+    cached_to_response_with_cc(&cached, &req, status, cc)
 }
 
 /// 解析搜索分面过滤参数（category / tag / year），未知/非法值按不过滤处理。
@@ -628,7 +628,7 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap, qu
         let Some((slug, file)) = rest.split_once('/') else {
             return text_response(StatusCode::NOT_FOUND, "404");
         };
-        let Some(p) = pagella_theme::resolve_theme_asset(&st.themes_dir, slug, file) else {
+        let Some(p) = st.themes.asset_path(slug, file) else {
             return text_response(StatusCode::NOT_FOUND, "404");
         };
         (format!("themes/{rest}"), p)
@@ -1243,7 +1243,7 @@ async fn comment_post(st: Arc<AppState>, req: Request, cid: i64) -> Response {
     // 3) 蜜罐与时间戳
     let hp = form.hp.as_deref().map(|s| s.trim()).unwrap_or("");
     if !hp.is_empty() {
-        return redirect(&back);
+        return redirect(back);
     }
     let ts = form.ts.as_deref().and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
     let t = now();

@@ -61,8 +61,12 @@ enum Cmd {
         #[command(subcommand)]
         op: PostCmd,
     },
-    /// 立即备份数据库（VACUUM INTO）
-    Backup,
+    /// 立即备份数据库（VACUUM INTO）；可用 --keep N 自动清理旧备份
+    Backup {
+        /// 只保留最近 N 份 `blog-*.db` 备份（不填或 0 = 不清理；pre-migrate / pre-restore 等手工留底不动）
+        #[arg(long)]
+        keep: Option<usize>,
+    },
     /// 缓存相关操作
     Cache {
         #[command(subcommand)]
@@ -251,6 +255,9 @@ struct InstallArgs {
     admin_pass: Option<String>,
     #[arg(long)]
     timezone: Option<String>,
+    /// 站点描述（用于分享卡片与 RSS；可留空，之后可在后台「设置」修改）
+    #[arg(long)]
+    site_description: Option<String>,
     /// 数据目录（默认 /opt/pagella/var）；给出时据此推导 database/static/media 路径（资源目录取上一级的 usr/）
     #[arg(long)]
     data_dir: Option<PathBuf>,
@@ -523,6 +530,9 @@ async fn cmd_install(args: InstallArgs, cfg_path: &Path) -> Result<()> {
 
     // 6) 写入站点选项
     repo::opt_set(&db, "site_name", &site_name).await?;
+    if let Some(desc) = args.site_description.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        repo::opt_set(&db, "site_description", desc).await?;
+    }
     repo::opt_set(&db, "site_url", cfg.server.public_url.trim_end_matches('/')).await?;
     repo::opt_set(&db, "site_timezone", &timezone).await?;
     println!("✓ 站点设置：{site_name} / {} / {timezone}", cfg.server.public_url);
@@ -758,7 +768,7 @@ fn spawn_theme_watcher(state: std::sync::Arc<pagella_web::AppState>) {
     });
 }
 
-async fn cmd_backup(cfg: &Config) -> Result<()> {
+async fn cmd_backup(cfg: &Config, keep: usize) -> Result<()> {
     let db = Db::connect(Path::new(&cfg.database.path), cfg.database.busy_timeout_ms).await?;
     let tz_name = repo::opt_get(&db, "site_timezone").await?.unwrap_or_else(|| "Asia/Shanghai".into());
     let tz = tz_parse(&tz_name).unwrap_or_else(|_| tz_parse("Asia/Shanghai").unwrap());
@@ -775,6 +785,14 @@ async fn cmd_backup(cfg: &Config) -> Result<()> {
     db.backup_to(&path).await?;
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     println!("✓ 备份完成：{}（{} 字节）", path.display(), size);
+    if keep > 0 {
+        let removed = pagella_core::util::prune_backups(&dir, keep);
+        if removed.is_empty() {
+            println!("✓ 备份轮转：不超过 {keep} 份，无需清理");
+        } else {
+            println!("✓ 备份轮转：保留最近 {keep} 份，已清理 {} 份旧备份（{}）", removed.len(), removed.join(", "));
+        }
+    }
     Ok(())
 }
 
@@ -1194,7 +1212,7 @@ async fn cmd_user(cfg: &Config, op: UserCmd) -> Result<()> {
     match op {
         UserCmd::List => {
             let users = repo::user_list(&db).await?;
-            println!("{:<4} {:<16} {:<22} {:<8} {:<18} {}", "ID", "登录名", "邮箱", "角色", "时区", "2FA");
+            println!("{:<4} {:<16} {:<22} {:<8} {:<18} 2FA", "ID", "登录名", "邮箱", "角色", "时区");
             for u in users {
                 println!(
                     "{:<4} {:<16} {:<22} {:<8} {:<18} {}",
@@ -1352,27 +1370,6 @@ fn rewrite_new_theme_manifest(txt: &str, slug: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod theme_new_tests {
-    use super::rewrite_new_theme_manifest;
-
-    #[test]
-    fn rewrites_top_level_slug_name_and_description_only() {
-        let src = "slug = \"default\"\nname = \"纸墨\"\nversion = \"1.1.0\"\napi = 1\ndescription = \"旧描述\"\n\n[[settings]]\nkey = \"slug\"\nlabel = \"name = 保留\"\ntype = \"text\"\ndefault = \"slug = 原样\"\n";
-        let out = rewrite_new_theme_manifest(src, "my-skin");
-        assert!(out.contains("slug = \"my-skin\"\n"), "{out}");
-        assert!(out.contains("name = \"my-skin\"\n"), "{out}");
-        assert!(out.contains("description = \"基于默认主题创建的自定义主题\"\n"), "{out}");
-        assert!(!out.contains("slug = \"default\""), "{out}");
-        assert!(!out.contains("name = \"纸墨\""), "{out}");
-        // 设置区里的 key / label / default 行不被误改
-        assert!(out.contains("key = \"slug\"\n"), "{out}");
-        assert!(out.contains("label = \"name = 保留\"\n"), "{out}");
-        assert!(out.contains("default = \"slug = 原样\"\n"), "{out}");
-        assert!(out.contains("version = \"1.1.0\"\n"), "{out}");
-    }
-}
-
 async fn cmd_plugin(cfg: &Config, op: PluginCmd) -> Result<()> {
     let state = pagella_web::AppState::bootstrap(cfg.clone()).await?;
     match op {
@@ -1505,8 +1502,8 @@ async fn cmd_token(cfg: &Config, op: TokenCmd) -> Result<()> {
                 }
             }
             println!(
-                "{:<4} {:<14} {:<16} {:<20} {:<20} {:<20} {}",
-                "ID", "前缀", "用户", "名称", "创建时间", "最后使用", "过期时间"
+                "{:<4} {:<14} {:<16} {:<20} {:<20} {:<20} 过期时间",
+                "ID", "前缀", "用户", "名称", "创建时间", "最后使用"
             );
             for (uname, t) in rows {
                 println!(
@@ -1585,8 +1582,8 @@ async fn cmd_import(cfg: &Config, args: ImportArgs) -> Result<()> {
 }
 
 /// mimalloc 运行期选项调优（0.8.2，进程启动最早时机调用一次，此时尚未创建工作线程）：
-/// - `purge_delay = 0`：空闲页使用后立即 purge（默认延迟 1000ms），压测实测峰值内存下降；
-/// - `arena_eager_commit = 0`：arena 页按需提交，不再一次性整块提交预留区。
+/// `purge_delay = 0`：空闲页使用后立即 purge（默认延迟 1000ms），压测实测峰值内存下降；
+/// `arena_eager_commit = 0`：arena 页按需提交，不再一次性整块提交预留区。
 /// 选项编号取自 mimalloc v3 `mi_option_e` 枚举顺序（libmimalloc-sys 0.1.49 把实验选项
 /// 刻意未导出为 Rust 常量，仅提供 `mi_option_set(option, value)` 数值接口）：
 /// 4 = arena_eager_commit，15 = purge_delay。
@@ -1645,9 +1642,9 @@ fn main() {
                 let cfg = Config::load(&cfg_path)?;
                 cmd_post(&cfg, op).await
             }
-            Cmd::Backup => {
+            Cmd::Backup { keep } => {
                 let cfg = Config::load(&cfg_path)?;
-                cmd_backup(&cfg).await
+                cmd_backup(&cfg, keep.unwrap_or(0)).await
             }
             Cmd::Cache { op } => {
                 let cfg = Config::load(&cfg_path)?;
@@ -1693,4 +1690,25 @@ fn main() {
         std::process::exit(1);
     }
     });
+}
+
+#[cfg(test)]
+mod theme_new_tests {
+    use super::rewrite_new_theme_manifest;
+
+    #[test]
+    fn rewrites_top_level_slug_name_and_description_only() {
+        let src = "slug = \"default\"\nname = \"纸墨\"\nversion = \"1.1.0\"\napi = 1\ndescription = \"旧描述\"\n\n[[settings]]\nkey = \"slug\"\nlabel = \"name = 保留\"\ntype = \"text\"\ndefault = \"slug = 原样\"\n";
+        let out = rewrite_new_theme_manifest(src, "my-skin");
+        assert!(out.contains("slug = \"my-skin\"\n"), "{out}");
+        assert!(out.contains("name = \"my-skin\"\n"), "{out}");
+        assert!(out.contains("description = \"基于默认主题创建的自定义主题\"\n"), "{out}");
+        assert!(!out.contains("slug = \"default\""), "{out}");
+        assert!(!out.contains("name = \"纸墨\""), "{out}");
+        // 设置区里的 key / label / default 行不被误改
+        assert!(out.contains("key = \"slug\"\n"), "{out}");
+        assert!(out.contains("label = \"name = 保留\"\n"), "{out}");
+        assert!(out.contains("default = \"slug = 原样\"\n"), "{out}");
+        assert!(out.contains("version = \"1.1.0\"\n"), "{out}");
+    }
 }

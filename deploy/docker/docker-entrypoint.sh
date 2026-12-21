@@ -95,6 +95,7 @@ if [ ! -f "$CONFIG_PATH" ]; then
     if [ "${PAGELLA_INIT:-0}" = "1" ]; then
         PUBLIC="${PAGELLA__SERVER__PUBLIC_URL:-${PUBLIC_URL:-}}"
         SITE_NAME="${PAGELLA_INIT_SITE_NAME:-我的博客}"
+        SITE_DESC="${PAGELLA_INIT_SITE_DESCRIPTION:-}"
         TZ_NAME="${PAGELLA_INIT_TIMEZONE:-Asia/Shanghai}"
         ADMIN_USER="${PAGELLA_INIT_ADMIN_USER:-admin}"
         ADMIN_MAIL="${PAGELLA_INIT_ADMIN_MAIL:-admin@example.com}"
@@ -107,6 +108,7 @@ if [ ! -f "$CONFIG_PATH" ]; then
         echo "[pagella] 首次启动：执行非交互初始化 ……"
         as_pagella "$BIN" install \
             --site-name "$SITE_NAME" \
+            --site-description "$SITE_DESC" \
             --site-url "$PUBLIC" \
             --admin-user "$ADMIN_USER" \
             --admin-mail "$ADMIN_MAIL" \

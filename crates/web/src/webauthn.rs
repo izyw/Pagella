@@ -36,7 +36,7 @@ const WA_MAX_PER_USER: i64 = 10;
 /// 其次 config.server.public_url，最后回退到本次请求 Host（http 场景 Origin 为
 /// http://host；WebAuthn 在非 localhost 的 http 下浏览器不会发起，此路径仅供
 /// 本地调试，生产请配 https 的 site_url 或 public_url）。
-pub fn rp_config(a: &Actx) -> Option<(String, Url)> {
+pub(crate) fn rp_config(a: &Actx) -> Option<(String, Url)> {
     let base = {
         let site_url = a.st.site_opts().site_url_trimmed().trim().to_string();
         if !site_url.is_empty() {
@@ -119,7 +119,7 @@ fn prune_webauthn_mem(a: &Actx) {
 // ================= 注册（已登录，个人资料页/API 共用） =================
 
 /// 开始注册：须当前密码复验（调用方先做）。返回挑战 JSON 直接下发浏览器。
-pub async fn register_begin(a: &Actx, uid: i64) -> Result<Value, String> {
+pub(crate) async fn register_begin(a: &Actx, uid: i64) -> Result<Value, String> {
     prune_webauthn_mem(a);
     let user = repo::user_by_id(&a.st.db, uid)
         .await
@@ -160,7 +160,7 @@ fn user_display(u: &pagella_core::models::User) -> String {
 }
 
 /// 完成注册：校验浏览器返回的凭据后落库。重复凭据 ID 直接拒绝（防同一密钥绑多账号）。
-pub async fn register_finish(a: &Actx, uid: i64, label: &str, credential_json: &Value) -> Result<String, String> {
+pub(crate) async fn register_finish(a: &Actx, uid: i64, label: &str, credential_json: &Value) -> Result<String, String> {
     prune_webauthn_mem(a);
     let state_json = {
         let mut g = a.st.mem.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,11 +193,11 @@ pub async fn register_finish(a: &Actx, uid: i64, label: &str, credential_json: &
 }
 
 /// 删除一枚自己的凭据（按行 id；越权删除（别人的行）返回 false）。
-pub async fn delete_credential(a: &Actx, uid: i64, row_id: i64) -> bool {
+pub(crate) async fn delete_credential(a: &Actx, uid: i64, row_id: i64) -> bool {
     repo::webauthn_delete(&a.st.db, row_id, uid).await.unwrap_or(false)
 }
 
-pub async fn list_credentials_json(a: &Actx, uid: i64) -> Vec<Value> {
+pub(crate) async fn list_credentials_json(a: &Actx, uid: i64) -> Vec<Value> {
     let rows = repo::webauthn_list_user(&a.st.db, uid).await.unwrap_or_default();
     rows.iter()
         .map(|r| {
@@ -222,7 +222,7 @@ pub async fn user_has_credentials(st: &Arc<AppState>, uid: i64) -> bool {
 
 /// 生成登录挑战并把会话状态存入内存；返回 (挑战 JSON, 会话 cookie 值)。
 /// `bound_uid` = None 表示无密码的“仅安全密钥登录”（本版不开启；保留签名口子待后续开关）。
-pub async fn auth_begin(a: &Actx, bound_uid: Option<i64>) -> Result<(Value, String), String> {
+pub(crate) async fn auth_begin(a: &Actx, bound_uid: Option<i64>) -> Result<(Value, String), String> {
     prune_webauthn_mem(a);
     let creds: Vec<Passkey> = match bound_uid {
         Some(uid) => user_credentials(a, uid).await,
@@ -249,7 +249,7 @@ pub async fn auth_begin(a: &Actx, bound_uid: Option<i64>) -> Result<(Value, Stri
 }
 
 /// 完成登录断言校验：成功返回 (uid, 凭据行 id)。校验状态一次性作废（防重放）。
-pub async fn auth_finish(a: &Actx, sid: &str, assertion_json: &Value) -> Result<(i64, i64), String> {
+pub(crate) async fn auth_finish(a: &Actx, sid: &str, assertion_json: &Value) -> Result<(i64, i64), String> {
     prune_webauthn_mem(a);
     let (state_json, bound_uid) = {
         let mut g = a.st.mem.lock().unwrap_or_else(|e| e.into_inner());
@@ -290,7 +290,7 @@ pub async fn auth_finish(a: &Actx, sid: &str, assertion_json: &Value) -> Result<
 
 // ================= 个人资料页（HTML + 内联脚本） =================
 
-pub async fn profile_section(a: &Actx, uid: i64) -> String {
+pub(crate) async fn profile_section(a: &Actx, uid: i64) -> String {
     let rows = repo::webauthn_list_user(&a.st.db, uid).await.unwrap_or_default();
     let mut list = String::new();
     let tz = a.tz();

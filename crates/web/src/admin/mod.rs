@@ -386,11 +386,17 @@ pub(crate) fn parse_datetime_local(s: &str, tz_name: &str) -> Option<i64> {
 
 fn is_auth_route(method: &Method, rest: &[String]) -> bool {
     let r: Vec<&str> = rest.iter().map(|s| s.as_str()).collect();
-    match (method.as_str(), r.as_slice()) {
-        (_, ["login"]) | (_, ["2fa"]) | (_, ["email-code"]) | (_, ["forgot"]) | (_, ["reset"])
-        | (_, ["webauthn"]) | (_, ["webauthn", "begin"]) | (_, ["webauthn", "finish"]) => true,
-        _ => false,
-    }
+    matches!(
+        (method.as_str(), r.as_slice()),
+        (_, ["login"])
+            | (_, ["2fa"])
+            | (_, ["email-code"])
+            | (_, ["forgot"])
+            | (_, ["reset"])
+            | (_, ["webauthn"])
+            | (_, ["webauthn", "begin"])
+            | (_, ["webauthn", "finish"])
+    )
 }
 
 /// 后台统一入口（只处理 /admin 与 /admin/*）。
@@ -1511,6 +1517,17 @@ async fn dashboard(a: &Actx) -> Response {
         pl = esc(&plugins_text),
     );
 
+    let hot_searches: Vec<(String, i64, i64)> = pagella_core::repo::search_stats_top(&a.st.db, 10).await.unwrap_or_default();
+    let hot_searches_html = if hot_searches.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::from("<section class=\"block\"><p class=\"section-title\">搜索热词 Top 10</p><div class=\"quick\">");
+        for (q, hits, _) in &hot_searches {
+            s.push_str(&format!("<span class=\"chip\">{} <b>{}</b></span>", esc(q), hits));
+        }
+        s.push_str("</div></section>");
+        s
+    };
     let mut quick = String::from(
         "<a class=\"btn btn--primary btn--sm\" href=\"/admin/posts/new\">＋ 新建文章</a>",
     );
@@ -1555,6 +1572,7 @@ async fn dashboard(a: &Actx) -> Response {
             "<div class=\"dash-lower\"><div class=\"dash-main\">{audit_block}</div><aside class=\"dash-side\"><div class=\"block\"><p class=\"section-title\">快捷操作</p><div class=\"quick\">{quick}</div></div><div class=\"block\"><p class=\"section-title\">系统信息</p>{sysinfo}</div></aside></div>"
         )
     };
+    let dbm = format!("{:.1}", stats.db_bytes as f64 / 1048576.0);
     let body = format!(
         concat!(
             "<style nonce=\"{n}\">{chart_css}</style>",
@@ -1579,7 +1597,7 @@ async fn dashboard(a: &Actx) -> Response {
             "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">媒体</p><p class=\"v\">{media}</p></div>",
             "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">用户</p><p class=\"v\">{users}</p></div>",
             "<div class=\"ledger-item\" role=\"listitem\"><p class=\"k\">数据库</p><p class=\"v\">{dbm}<span class=\"u\">MB</span></p></div>",
-            "</div>{dash_lower}</div>",
+            "</div>{dash_lower}{hot_searches_html}</div>",
         ),
         n = esc(&a.nonce),
         chart_css = chart_css,
@@ -1598,8 +1616,9 @@ async fn dashboard(a: &Actx) -> Response {
         hot = hot,
         media = stats.media,
         users = stats.users,
-        dbm = format!("{:.1}", stats.db_bytes as f64 / 1048576.0),
+        dbm = dbm,
         dash_lower = dash_lower,
+        hot_searches_html = hot_searches_html,
     );
     a.admin_page("仪表盘", "", &body)
 }
@@ -2234,7 +2253,7 @@ async fn token_create_post(a: &mut Actx) -> Response {
             Err(_) => return a.message_page("创建失败", "有效期天数必须是整数（0 表示永不过期）。"),
         }
     };
-    if days < 0 || days > 36500 {
+    if !(0..=36500).contains(&days) {
         return a.message_page("创建失败", "有效期天数须在 0–36500 之间（0 表示永不过期）。");
     }
     let pw = a.f(&form, "password");

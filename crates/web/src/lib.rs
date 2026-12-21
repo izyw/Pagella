@@ -3,6 +3,7 @@
 //! 三环（公开 GET）：req_id → 日志/安全头（中间件）→ 路由分发。
 //! 六环（后台/写）：在路由分发后额外经过会话校验、权限与 CSRF。
 
+#![allow(clippy::type_complexity)]
 pub mod admin;
 pub mod api;
 pub mod api_admin;
@@ -143,6 +144,9 @@ impl SiteOptions {
         let site_url_trim: Arc<str> = Arc::from(opt_or("site_url", "").trim_end_matches('/'));
         let site_name: Arc<str> = Arc::from(opt_or("site_name", "Pagella"));
         let site_desc: Arc<str> = Arc::from(opt_or("site_description", ""));
+        // 副标题（tagline）：独立设置 site_tagline；未设置时沿用站点描述（兼容旧行为，site.tagline 曾是 description 的别名）
+        let raw_tagline: Arc<str> = Arc::from(opt_or("site_tagline", ""));
+        let site_tagline: Arc<str> = if raw_tagline.trim().is_empty() { site_desc.clone() } else { raw_tagline };
         let locale: Arc<str> = Arc::from(opt_or("locale", "zh-CN"));
         let site_keywords: Arc<str> = Arc::from(opt_or("site_keywords", ""));
         let rss_items = map
@@ -154,7 +158,7 @@ impl SiteOptions {
             "title": site_name.as_ref(),
             "initial": initial_of_str(&site_name, "纸"),
             "description": site_desc.as_ref(),
-            "tagline": site_desc.as_ref(),
+            "tagline": site_tagline.as_ref(),
             "keywords": site_keywords.as_ref(),
             "url": site_url_trim.as_ref(),
             "home_url": format!("{}/", site_url_trim.as_ref()),
@@ -493,9 +497,9 @@ fn migrate_legacy_usr(legacy: &std::path::Path, dest: &std::path::Path) {
 // （高并发 16 核下这些共享缓存行会跨核来回失效，是缓存命中路径的主要隐性成本）。
 thread_local! {
     static TLS_SITE: std::cell::RefCell<Option<(u64, Arc<SiteOptions>)>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
     static TLS_PATH_INDEX: std::cell::RefCell<Option<(i64, Arc<HashMap<String, i64>>)>> =
-        std::cell::RefCell::new(None);
+        const { std::cell::RefCell::new(None) };
 }
 
 pub struct AppState {
@@ -573,6 +577,7 @@ pub struct AppState {
 impl AppState {
     /// 启动装配：建目录（释放内嵌默认主题/内置插件）、连库迁移、加载选项/主题/插件/缓存。
     pub async fn bootstrap(cfg: Config) -> Result<Arc<AppState>> {
+        crate::render_public::set_page_cache_control(cfg.cache.page_max_age_secs);
         let db_path = PathBuf::from(&cfg.database.path);
         let data_dir = cfg.data_dir();
         let root_dir = cfg.root_dir();
@@ -1004,7 +1009,7 @@ impl AppState {
                     .iter()
                     .map(|(k, v)| (*v.last().unwrap_or(&0), k.clone()))
                     .collect();
-                recent.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                recent.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                 let keep: std::collections::HashSet<String> =
                     recent.into_iter().take(4096).map(|(_, k)| k).collect();
                 g.events.retain(|k, _| keep.contains(k));
@@ -1018,7 +1023,7 @@ impl AppState {
                     .iter()
                     .map(|(k, (_, first))| (*first, k.clone()))
                     .collect();
-                recent.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+                recent.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
                 let keep: std::collections::HashSet<String> =
                     recent.into_iter().take(4096).map(|(_, k)| k).collect();
                 g.login_fails.retain(|k, _| keep.contains(k));
@@ -1062,7 +1067,7 @@ impl AppState {
         if idle_ticks == IDLE_RECLAIM_TICKS || (idle_ticks > IDLE_RECLAIM_TICKS && idle_ticks % 12 == 0) {
             // 空闲满 30 秒做第一次全线程回收；持续空闲时每 60 秒再回收一次（兜底维护任务自身的小额分配）。
             self.reclaim_idle_heaps().await;
-        } else if tick % 12 == 0 {
+        } else if tick.is_multiple_of(12) {
             // 高压持续期间主动让 mimalloc 归还空闲页：已释放页滞留在线程堆中，
             // 需要在各 tokio 工作线程上分别 collect 才能 decommit 归还给系统。
             collect_worker_heaps(self.workers).await;
@@ -1453,9 +1458,9 @@ fn emit_access_json(req_id: &str, method: &str, path: &str, status: u16, dur_ms:
     push_json_escaped(&mut out, method);
     out.push_str(",\"path\":");
     push_json_escaped(&mut out, path);
-    let _ = write!(
+    let _ = writeln!(
         out,
-        ",\"status\":{status},\"dur_ms\":{dur_ms},\"cache\":\"{cache}\"}},\"target\":\"pagella::http\"}}\n"
+        ",\"status\":{status},\"dur_ms\":{dur_ms},\"cache\":\"{cache}\"}},\"target\":\"pagella::http\"}}"
     );
     let _ = tx.try_send(out.into_bytes());
 }
@@ -1496,10 +1501,7 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
     let n = st.req_counter.fetch_add(1, Ordering::Relaxed);
     let mut rid_buf = [0u8; 32];
     let rid_len = write_req_id(&mut rid_buf, now() as u64, n as u32);
-    let req_id = match std::str::from_utf8(&rid_buf[..rid_len]) {
-        Ok(s) => s,
-        Err(_) => "",
-    };
+    let req_id = std::str::from_utf8(&rid_buf[..rid_len]).unwrap_or_default();
     let log_access = st.cfg.log.access;
     // 仅按需克隆轻量的 Method / Uri（Uri 内部为引用计数缓冲，避免每请求 String 分配）。
     let logged = if log_access {
@@ -1541,7 +1543,7 @@ async fn observe_mw(State(st): State<Arc<AppState>>, req: Request, next: Next) -
             && access_sink_ready()
             && tracing::enabled!(target: "pagella::http", tracing::Level::INFO)
         {
-            emit_access_json(&req_id, method.as_str(), uri.path(), status_u16, dur_ms, cache_status);
+            emit_access_json(req_id, method.as_str(), uri.path(), status_u16, dur_ms, cache_status);
         } else {
             tracing::info!(
                 target: "pagella::http",
@@ -1690,7 +1692,7 @@ static HEAP_RECLAIM_GEN: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 thread_local! {
-    static HEAP_RECLAIM_SEEN: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    static HEAP_RECLAIM_SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// 发布一次全线程堆回收请求（见 `reclaim_if_requested`）。
