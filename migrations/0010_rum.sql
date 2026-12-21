@@ -11,3 +11,5 @@ CREATE TABLE IF NOT EXISTS rum_samples (
     load_ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_rum_samples_created ON rum_samples(created_at);
+
+PRAGMA user_version = 10;
