@@ -2,6 +2,17 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.21] - 2026-12-21
+
+**超大文件纯移动拆分（无行为变化、无数据库迁移：schema 保持 11）**
+
+- 拆分 5 个千行以上单文件为职责子模块，全部纯移动（项数 1:1 核对、clippy 0 警告、全仓测试与 E2E 399 项不变）：
+  - `crates/web/src/public.rs`（1498 行）→ 入口 387 行（请求令牌/路由过滤/分发）+ `public/pages.rs`（Feed/站点地图/搜索分面/跳转，190 行）+ `public/assets.rs`（主题/分享/媒体/后台资源，513 行）+ `public/comments.rs`（评论判定与提交，432 行）；删除全仓零调用的死函数 `is_post`（58→57 项）。
+  - `crates/plugin/src/lib.rs`（1453 行）→ 入口 407 行（宿主上下文/测试）+ `builtin_impl.rs`（官方内置插件，216 行）+ `engine.rs`（插件引擎生命周期与调用，838 行）。
+  - `crates/web/src/content_write.rs`（1322 行）→ 入口 668 行（输入类型与主写路径）+ `content_write/helpers.rs`（A3/A4/B4/B5 扩展辅助，662 行）。
+  - `crates/plugin/src/process.rs`（1252 行）→ 入口 600 行（单次进程模式与出站校验）+ `process/stream.rs`（常驻工作进程池与回调，490 行）。
+  - `crates/render/src/ext.rs`（1035 行）→ 入口 85 行（RenderHooks/类型）+ `ext/shortcodes.rs`（短代码扫描展开，442 行）+ `ext/events.rs`（事件流钩子，160 行）+ `ext/post.rs`（后处理钩子与分块，367 行）。
+
 ## [0.9.20] - 2026-12-21
 
 **Paper 2 侧栏两段式吸顶与双套排序、正文图宽高修复（无数据库迁移：schema 保持 11）**
