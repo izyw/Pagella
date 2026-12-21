@@ -117,7 +117,7 @@ async fn public_routes_etag_304_br_and_tier0_static() {
         .expect("/sw.js 必须带 ETag")
         .to_string();
     let sw = body_text(resp).await;
-    assert!(sw.contains("pagella-shell-v1") && sw.contains("addEventListener(\"fetch\""), "/sw.js 内容异常");
+    assert!(sw.contains("pagella-shell-v2") && sw.contains("addEventListener(\"fetch\""), "/sw.js 内容异常");
     let req = Request::builder()
         .uri("/sw.js")
         .header(header::IF_NONE_MATCH, &sw_etag)
@@ -737,8 +737,10 @@ async fn template_reads_post_fields() {
     let _ = AppState::bootstrap(cfg.clone()).await.expect("bootstrap");
     let post_tpl = tmp.0.join("resources").join("themes").join("default").join("post.html");
     let src = std::fs::read_to_string(&post_tpl).expect("读 post.html");
-    let marker = "<p id=\"f-tpl\">{{ post.fields.subtitle }}|{{ post.fields[\"中文键\"] }}|{{ post.fields[\"x-y\"] }}|{{ fields.mood }}</p>\n{% endblock %}\n{% block scripts %}";
-    let patched = src.replacen("{% endblock %}\n{% block scripts %}", marker, 1);
+    // 0.9.15 起 post.html 精简为单 content block（无 `{% block scripts %}`）：探针插在 content 开头。
+    let marker = "<p id=\"f-tpl\">{{ post.fields.subtitle }}|{{ post.fields[\"中文键\"] }}|{{ post.fields[\"x-y\"] }}|{{ fields.mood }}</p>\n";
+    let anchor = "{% block content %}\n";
+    let patched = src.replacen(anchor, &format!("{anchor}{marker}"), 1);
     assert_ne!(src, patched, "post.html 未找到插入点（模板结构变了？）");
     std::fs::write(&post_tpl, &patched).expect("写 post.html");
 
