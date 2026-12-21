@@ -1042,6 +1042,20 @@ need "POST /admin/comments/batch（delete）→ 303" "$C" "303"
 C=$(api GET "/admin/comments?status=approved" -b "$JAR")
 if printf '%s' "$(body)" | grep -q '批量评论甲'; then bad "评论批量删除后列表仍出现"; else ok "评论批量删除后列表不再出现"; fi
 
+# 每页显示 X 条：文章/评论列表的下拉筛选
+C=$(api GET "/admin/posts?per_page=50" -b "$JAR")
+need "文章列表每页条数下拉 → 200" "$C" "200"
+need "文章列表每页条数下拉选中 50 条/页" "$(body)" '<option value="50" selected>50 条/页</option>'
+need "文章列表每页条数下拉带自动提交标记" "$(body)" 'name="per_page" data-auto-submit'
+C=$(api GET "/admin/posts?per_page=99999" -b "$JAR")
+need "文章列表非法 per_page 回退默认 20 条/页" "$(body)" '<option value="20" selected>20 条/页</option>'
+C=$(api GET "/admin/comments?per_page=10" -b "$JAR")
+need "评论列表每页条数下拉 → 200" "$C" "200"
+need "评论列表每页条数下拉选中 10 条/页" "$(body)" '<option value="10" selected>10 条/页</option>'
+C=$(api GET "/admin/posts?per_page=10&status=draft" -b "$JAR")
+need "文章列表 per_page 与状态筛选共存" "$(body)" 'name="per_page" data-auto-submit'
+need "文章列表 per_page 保留 hidden status" "$(body)" 'type="hidden" name="status" value="draft"'
+
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1

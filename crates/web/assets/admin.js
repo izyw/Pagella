@@ -659,4 +659,12 @@
       true
     );
   })();
+  /* ---------- N+1. 下拉筛选自动提交（每页条数等 data-auto-submit） ---------- */
+
+  document.addEventListener("change", function (e) {
+    var t = e.target;
+    if (!(t instanceof HTMLSelectElement) || !t.hasAttribute("data-auto-submit") || !t.form) return;
+    if (typeof t.form.requestSubmit === "function") t.form.requestSubmit();
+    else t.form.submit();
+  });
 })();

@@ -12,7 +12,14 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
     let status = a.query.get("status").cloned().filter(|s| !s.is_empty());
     let q = a.query.get("q").cloned().filter(|s| !s.is_empty());
     let page: i64 = a.query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
-    let limit = 20i64;
+    let per_page_choices: &[i64] = &[10, 20, 50, 100];
+    let per_page: i64 = a
+        .query
+        .get("per_page")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| per_page_choices.contains(n))
+        .unwrap_or(20);
+    let limit = per_page;
     let (rows, total) = repo::admin_list_contents(&a.st.db, kind, status.as_deref(), q.as_deref(), limit, (page - 1) * limit)
         .await
         .unwrap_or_default();
@@ -59,10 +66,14 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         ));
     }
     let total_pages = ((total + limit - 1) / limit).max(1);
-    let extra: Vec<(&str, &str)> = vec![
+    let per_page_s = per_page.to_string();
+    let mut extra: Vec<(&str, &str)> = vec![
         ("status", status.as_deref().unwrap_or("")),
         ("q", q.as_deref().unwrap_or("")),
     ];
+    if per_page != 20 {
+        extra.push(("per_page", per_page_s.as_str()));
+    }
     let pager = pager_html(&base, page, total_pages, extra);
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
     let tab = |label: &str, st: &str, n: i64| -> String {
@@ -74,6 +85,10 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         if let Some(qv) = q.as_deref() {
             href.push_str(if st.is_empty() { "?" } else { "&" });
             href.push_str(&format!("q={}", enc(qv)));
+        }
+        if per_page != 20 {
+            href.push_str(if href.contains('?') { "&" } else { "?" });
+            href.push_str(&format!("per_page={per_page}"));
         }
         let cur = if status.as_deref().unwrap_or("") == st {
             " aria-current=\"true\""
@@ -107,6 +122,21 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         q = esc(q.as_deref().unwrap_or("")),
     );
     let title = kind_label(kind);
+    let hidden_q = q
+        .as_deref()
+        .map(|v| format!("<input type=\"hidden\" name=\"q\" value=\"{}\">", esc(v)))
+        .unwrap_or_default();
+    let perpage_options = per_page_choices
+        .iter()
+        .map(|n| format!("<option value=\"{n}\"{}>{n} 条/页</option>", if *n == per_page { " selected" } else { "" }))
+        .collect::<String>();
+    let perpage_form = format!(
+        "<form method=\"get\" action=\"{base}\" class=\"inline-form perpage-form\">{hidden_status}{hidden_q}<label class=\"small\" for=\"per-page\">每页显示</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>",
+        base = base,
+        hidden_status = hidden_status,
+        hidden_q = hidden_q,
+        perpage_options = perpage_options,
+    );
     let batch_opts = if kind == "page" {
         "<option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option>"
     } else {
@@ -119,9 +149,10 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         batch_opts = batch_opts,
     );
     let body = format!(
-        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}</div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\" class=\"col-check\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></th><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}{perpage_form}</div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\" class=\"col-check\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></th><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
         tabs = tabs,
         search = search,
+        perpage_form = perpage_form,
         batch_form = batch_form,
         title = esc(&title),
         total = total,

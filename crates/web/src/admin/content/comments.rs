@@ -14,7 +14,14 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
         _ => None,
     };
     let page: i64 = a.query.get("page").and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
-    let limit = 30i64;
+    let per_page_choices: &[i64] = &[10, 30, 50, 100];
+    let per_page: i64 = a
+        .query
+        .get("per_page")
+        .and_then(|s| s.parse::<i64>().ok())
+        .filter(|n| per_page_choices.contains(n))
+        .unwrap_or(30);
+    let limit = per_page;
     let (rows, total) = repo::comments_admin(&a.st.db, status.as_deref(), None, None, limit, (page - 1) * limit)
         .await
         .unwrap_or_default();
@@ -98,27 +105,55 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
         items.push_str("<p class=\"term-empty\">暂无评论</p>");
     }
     let cur = status.as_deref().unwrap_or("");
+    let per_page_q = if per_page != 30 { format!("per_page={per_page}") } else { String::new() };
     let tabs = [("", "全部"), ("waiting", "待审"), ("approved", "已通过"), ("spam", "垃圾")]
         .iter()
         .map(|(v, label)| {
+            let mut qs: Vec<String> = Vec::new();
+            if !v.is_empty() {
+                qs.push(format!("status={v}"));
+            }
+            if !per_page_q.is_empty() {
+                qs.push(per_page_q.clone());
+            }
             format!(
                 "<a href=\"/admin/comments{qs}\"{cur}>{label}</a>",
-                qs = if v.is_empty() { String::new() } else { format!("?status={v}") },
+                qs = if qs.is_empty() { String::new() } else { format!("?{}", qs.join("&")) },
                 cur = if *v == cur { " aria-current=\"true\"" } else { "" },
                 label = label
             )
         })
         .collect::<String>();
     let total_pages = ((total + limit - 1) / limit).max(1);
-    let pager = pager_html("/admin/comments", page, total_pages, status.as_deref().map(|s| vec![("status", s)]).unwrap_or_default());
+    let per_page_s = per_page.to_string();
+    let mut pager_extra: Vec<(&str, &str)> = Vec::new();
+    if let Some(s) = status.as_deref() {
+        pager_extra.push(("status", s));
+    }
+    if per_page != 30 {
+        pager_extra.push(("per_page", per_page_s.as_str()));
+    }
+    let pager = pager_html("/admin/comments", page, total_pages, pager_extra);
+    let hidden_status2 = status
+        .as_deref()
+        .map(|s| format!("<input type=\"hidden\" name=\"status\" value=\"{}\">", esc(s)))
+        .unwrap_or_default();
+    let perpage_options = per_page_choices
+        .iter()
+        .map(|n| format!("<option value=\"{n}\"{}>{n} 条/页</option>", if *n == per_page { " selected" } else { "" }))
+        .collect::<String>();
+    let perpage_form = format!(
+        "<form method=\"get\" action=\"/admin/comments\" class=\"inline-form perpage-form\">{hidden_status2}<label class=\"small\" for=\"per-page\">每页显示</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>"
+    );
     let batch_form = format!(
         "<form id=\"batch-form\" method=\"post\" action=\"/admin/comments/batch\" class=\"inline-form batch-form\" data-batch>{csrf}<label class=\"small\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><select name=\"action\" aria-label=\"批量操作\"><option value=\"approved\">通过</option><option value=\"waiting\">待审</option><option value=\"spam\">垃圾</option><option value=\"delete\">删除</option></select><button class=\"btn btn--sm\" type=\"submit\" data-confirm=\"确认对选中的评论执行该批量操作？\">批量操作</button></form>",
         csrf = a.form_hidden()
     );
     let body = format!(
-        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><span class=\"result-meta muted small\">共 {total} 条</span></div>{batch_form}<div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><span class=\"result-meta muted small\">共 {total} 条</span>{perpage_form}</div>{batch_form}<div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
         tabs = tabs,
         total = total,
+        perpage_form = perpage_form,
         batch_form = batch_form,
         items = items,
         pager = pager,
