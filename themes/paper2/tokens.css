@@ -1,6 +1,6 @@
 /* ==========================================================================
    Paper 2 · tokens & base
-   - 全站设计令牌（颜色 / 字体 / 阴影），亮暗两套；--bg 米白，--surface 卡片白。
+   - 全站设计令牌（颜色 / 字体 / 阴影），亮暗两套；配色对齐「纸墨 default」主题（暖纸底 / 墨色字 / 朱砂强调），与后台界面统一。
    - 与 paper.css 分成两枚小文件并行加载；本文件只含 reset 与变量，首屏即用。
    ========================================================================== */
 
@@ -110,29 +110,34 @@ blockquote, figure, p, pre, table { margin: 0 0 1em; }
     "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji";
 
   /* 亮色 */
-  --bg: #fbfaf8;
-  --surface: #ffffff;
-  --surface2: #f2f1ee;
-  --fg: #17181a;
-  --fg2: #3b3c41;
-  --muted: #6a6b73;
-  --faint: #8e8f97;
-  --line: #e8e6e2;
-  --line2: #d4d2cd;
-  --accent: #2f6fed;
-  --accent-soft: rgba(47, 111, 237, 0.1);
-  --on-accent: #ffffff;
-  --mark: #fbe89a;
-  --code: #f3f2ef;
-  --on-pink: #ffffff;
-  --pink: #d6457a;
-  --pink-soft: rgba(214, 69, 122, 0.07);
-  --pink-line: rgba(214, 69, 122, 0.28);
-  --warn: #8a6212;
-  --warn-soft: #fdf8e6;
-  --warn-line: #eddfb4;
-  --shadow: 0 1px 2px rgba(20, 20, 30, 0.06), 0 4px 10px rgba(20, 20, 30, 0.07);
-  --backdrop: rgba(10, 10, 12, 0.6);
+  --bg: #f8f5f0;
+  --surface: #fdfbf7;
+  --surface2: #f0ede6;
+  --fg: #1d1914;
+  --fg2: #514c47;
+  --muted: #6c6864;
+  --faint: #898581;
+  --line: #cdcac3;
+  --line2: #aeaaa2;
+  --accent: #bc2823;
+  --accent-soft: #ffdfd8;
+  --on-accent: #f8f5f0;
+  --mark: #f3dca1;
+  --code: #f0ede6;
+  --hl-key: #a92227;
+  --hl-str: #1f613c;
+  --hl-num: #8d5406;
+  --hl-fn: #0a5470;
+  --hl-com: #75716d;
+  --on-pink: #f8f5f0;
+  --pink: #ac1922;
+  --pink-soft: rgba(172, 25, 34, 0.08);
+  --pink-line: rgba(172, 25, 34, 0.3);
+  --warn: #976712;
+  --warn-soft: rgba(151, 103, 18, 0.1);
+  --warn-line: rgba(151, 103, 18, 0.32);
+  --shadow: 0 1px 2px rgba(40, 30, 20, 0.07), 0 4px 10px rgba(40, 30, 20, 0.08);
+  --backdrop: rgba(26, 21, 15, 0.62);
   --backdrop-blur: blur(4px);
   --viewport-height: 100vh;
 
@@ -150,27 +155,32 @@ blockquote, figure, p, pre, table { margin: 0 0 1em; }
 
 .dark {
   color-scheme: dark;
-  --bg: #101012;
-  --surface: #171719;
-  --surface2: #1f1f22;
-  --fg: #ececee;
-  --fg2: #c6c6cb;
-  --muted: #94959d;
-  --faint: #73747c;
-  --line: #26262a;
-  --line2: #343438;
-  --accent: #7ea6ff;
-  --accent-soft: rgba(126, 166, 255, 0.16);
-  --on-accent: #101012;
-  --mark: #5b4c0c;
-  --code: #1c1c1f;
-  --on-pink: #101012;
-  --pink: #f07ca6;
-  --pink-soft: rgba(240, 124, 166, 0.12);
-  --pink-line: rgba(240, 124, 166, 0.32);
-  --warn: #e0b64a;
-  --warn-soft: rgba(224, 182, 74, 0.09);
-  --warn-line: rgba(224, 182, 74, 0.24);
+  --bg: #1a150f;
+  --surface: #221d17;
+  --surface2: #2f2923;
+  --fg: #ebe7e0;
+  --fg2: #aeaaa4;
+  --muted: #928f88;
+  --faint: #75716b;
+  --line: #514c46;
+  --line2: #6e6860;
+  --accent: #f87962;
+  --accent-soft: #502922;
+  --on-accent: #1a150f;
+  --mark: #63471c;
+  --code: #2f2923;
+  --hl-key: #fb8371;
+  --hl-str: #7bc495;
+  --hl-num: #e3b667;
+  --hl-fn: #71bcdf;
+  --hl-com: #928f88;
+  --on-pink: #1a150f;
+  --pink: #f9786a;
+  --pink-soft: rgba(249, 120, 106, 0.14);
+  --pink-line: rgba(249, 120, 106, 0.34);
+  --warn: #deb866;
+  --warn-soft: rgba(222, 184, 102, 0.1);
+  --warn-line: rgba(222, 184, 102, 0.28);
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 10px rgba(0, 0, 0, 0.4);
 }
 
@@ -182,27 +192,32 @@ blockquote, figure, p, pre, table { margin: 0 0 1em; }
 @media (prefers-color-scheme: dark) {
   :not(.light):root {
     color-scheme: dark;
-    --bg: #101012;
-    --surface: #171719;
-    --surface2: #1f1f22;
-    --fg: #ececee;
-    --fg2: #c6c6cb;
-    --muted: #94959d;
-    --faint: #73747c;
-    --line: #26262a;
-    --line2: #343438;
-    --accent: #7ea6ff;
-    --accent-soft: rgba(126, 166, 255, 0.16);
-    --on-accent: #101012;
-    --mark: #5b4c0c;
-    --code: #1c1c1f;
-    --on-pink: #101012;
-    --pink: #f07ca6;
-    --pink-soft: rgba(240, 124, 166, 0.12);
-    --pink-line: rgba(240, 124, 166, 0.32);
-    --warn: #e0b64a;
-    --warn-soft: rgba(224, 182, 74, 0.09);
-    --warn-line: rgba(224, 182, 74, 0.24);
+    --bg: #1a150f;
+    --surface: #221d17;
+    --surface2: #2f2923;
+    --fg: #ebe7e0;
+    --fg2: #aeaaa4;
+    --muted: #928f88;
+    --faint: #75716b;
+    --line: #514c46;
+    --line2: #6e6860;
+    --accent: #f87962;
+    --accent-soft: #502922;
+    --on-accent: #1a150f;
+    --mark: #63471c;
+    --code: #2f2923;
+  --hl-key: #fb8371;
+  --hl-str: #7bc495;
+  --hl-num: #e3b667;
+  --hl-fn: #71bcdf;
+  --hl-com: #928f88;
+    --on-pink: #1a150f;
+    --pink: #f9786a;
+    --pink-soft: rgba(249, 120, 106, 0.14);
+    --pink-line: rgba(249, 120, 106, 0.34);
+    --warn: #deb866;
+    --warn-soft: rgba(222, 184, 102, 0.1);
+    --warn-line: rgba(222, 184, 102, 0.28);
     --shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 4px 10px rgba(0, 0, 0, 0.4);
   }
 }

@@ -4405,3 +4405,12 @@ body.admin.auth {
     break-inside: avoid;
   }
 }
+
+/* 主题设置 · 多选可拖拽排序（order 类型） */
+.order-list { display: grid; gap: 6px; }
+.order-list > .hint { margin-top: 0; }
+.order-item { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border: 1px solid var(--rule); border-radius: 6px; background: var(--surface); cursor: grab; }
+.order-item.is-dragging { opacity: .5; }
+.order-item label { display: flex; align-items: center; gap: 8px; flex: 1; cursor: pointer; font-size: 13px; }
+.order-item input[type="checkbox"] { margin: 0; }
+.order-grip { color: var(--ink-3); user-select: none; font-size: 12px; letter-spacing: -2px; flex: none; }

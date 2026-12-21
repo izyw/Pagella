@@ -244,11 +244,16 @@ const THEME_TOGGLE: &str = "<button class=\"icon-btn theme-toggle\" type=\"butto
 
 pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String {
     let role = a.role();
+    // Paper 2 主题不使用「菜单 / 小工具」模块（顶部导航、侧边栏、页脚都在主题设置里配置），后台侧栏精简掉这一项
+    let hide_layout = a.st.site_opts().theme().as_ref() == "paper2";
     let mut nav = String::new();
     let mut last_group = "";
     let mut crumb_group = "后台";
     for (group, slug, label, section) in NAV {
         if !can(role, section) {
+            continue;
+        }
+        if *slug == "layout" && hide_layout {
             continue;
         }
         if *slug == active {

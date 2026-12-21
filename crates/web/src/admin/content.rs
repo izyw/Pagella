@@ -1972,8 +1972,46 @@ fn theme_setting_input(key: &str, s: &pagella_theme::SettingDef, value: &str) ->
         "color" => format!("<input type=\"color\" name=\"{name}\" value=\"{}\">", esc(if value.is_empty() { "#000000" } else { value })),
         "url" => format!("<input type=\"url\" name=\"{name}\" value=\"{}\">", esc(value)),
         "image" => format!("<input name=\"{name}\" value=\"{}\" placeholder=\"/media/...\">", esc(value)),
+        "order" => {
+            // 多选 + 拖拽排序：value 存逗号分隔的已选值（按顺序）；已选项按保存顺序排前，其余未选项随后。
+            let vals: Vec<String> = value
+                .split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            let mut ordered: Vec<&pagella_theme::SettingOption> = Vec::new();
+            for v in &vals {
+                if let Some(o) = s.options.iter().find(|o| &o.value == v) {
+                    if !ordered.iter().any(|x| x.value == o.value) {
+                        ordered.push(o);
+                    }
+                }
+            }
+            for o in &s.options {
+                if !ordered.iter().any(|x| x.value == o.value) {
+                    ordered.push(o);
+                }
+            }
+            let mut rows = String::new();
+            for o in ordered {
+                let checked = vals.iter().any(|v| v == &o.value);
+                rows.push_str(&format!(
+                    "<div class=\"order-item\" draggable=\"true\" data-val=\"{v}\"><span class=\"order-grip\" aria-hidden=\"true\">⋮⋮</span><label><input type=\"checkbox\" value=\"{v}\"{ck}><span>{l}</span></label></div>",
+                    v = esc(&o.value),
+                    l = esc(&o.label),
+                    ck = if checked { " checked" } else { "" }
+                ));
+            }
+            format!(
+                "<div class=\"order-list\" data-order-list><span class=\"hint\">勾选要显示的项；按住左侧「⋮⋮」拖动可调整顺序。</span><input type=\"hidden\" name=\"{name}\" value=\"{val}\" data-order-input>{rows}</div>",
+                val = esc(&vals.join(","))
+            )
+        }
         _ => format!("<input name=\"{name}\" value=\"{}\">", esc(value)),
     };
+    if s.kind == "order" {
+        return format!("<div class=\"field\"><span class=\"fl\">{label}</span>{control}{hint}</div>", label = esc(&s.label), control = control, hint = hint);
+    }
     format!("<label class=\"field\"><span class=\"fl\">{label}</span>{control}{hint}</label>", label = esc(&s.label), control = control, hint = hint)
 }
 
@@ -3140,5 +3178,42 @@ mod pre_restore_backup_tests {
         assert!(pre.is_file(), "留底成功应生成副本文件");
         drop(db);
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
+mod order_setting_tests {
+    use super::theme_setting_input;
+    use pagella_theme::{SettingDef, SettingOption};
+
+    fn def() -> SettingDef {
+        SettingDef {
+            key: "nav_items".into(),
+            kind: "order".into(),
+            label: "顶部导航".into(),
+            default: None,
+            options: vec![
+                SettingOption { value: "home".into(), label: "首页".into() },
+                SettingOption { value: "archives".into(), label: "归档".into() },
+                SettingOption { value: "tags".into(), label: "标签".into() },
+            ],
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn order_control_keeps_saved_order_and_checks() {
+        let html = theme_setting_input("nav_items", &def(), "tags,home");
+        assert!(html.contains("data-order-list"));
+        assert!(html.contains("name=\"s_nav_items\" value=\"tags,home\""));
+        let i_tags = html.find("data-val=\"tags\"").unwrap();
+        let i_home = html.find("data-val=\"home\"").unwrap();
+        let i_arch = html.find("data-val=\"archives\"").unwrap();
+        assert!(i_tags < i_home && i_home < i_arch, "已选顺序在前，未选随后");
+        let seg = |i: usize| -> &str { &html[i..html.len().min(i + 220)] };
+        assert!(seg(i_tags).contains(" checked>"));
+        assert!(seg(i_home).contains(" checked>"));
+        assert!(!seg(i_arch).contains(" checked>"));
+        assert!(html.contains("<div class=\"field\">"), "外层不能用 label 包住 checkbox 列表");
     }
 }

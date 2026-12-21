@@ -50,7 +50,7 @@
 .prev-next a:hover .ttl { color: var(--accent); }
 .prev-next .nx { text-align: right; }
 
-/* ---------- 长文分块与图片骨架（借鉴 Sukka 博客图片组件与白屏优化） ---------- */
+/* ---------- 长文分块与图片骨架 ---------- */
 /* 文章正文按 h2 分块（渲染层注入 div.story）：屏外区块跳过样式与布局计算，
    contain-intrinsic-size 估算高度避免滚动条跳动；不支持的浏览器自动忽略。 */
 .prose .story {

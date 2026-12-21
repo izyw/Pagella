@@ -1,19 +1,25 @@
-{% from "partials/macros.html" import words_k %}
+{% from "partials/macros.html" import words_k, gen_cover %}
 <article class="post-card">
   <div class="pc-text">
     <div class="pc-meta">
       {%- for m in post.categories %}<a href="{{ m.url }}">{{ m.name }}</a><span class="dot" aria-hidden="true">·</span>{% endfor -%}
       <time datetime="{{ post.created_at|date('%Y-%m-%dT%H:%M:%S') }}">{{ post.created_at|date('%Y-%m-%d') }}</time>
-      <span class="dot" aria-hidden="true">·</span>
-      <span>约 {{ words_k(post.word_count) }} 千字</span>
+      {% if settings('show_card_words') != '0' %}<span class="dot" aria-hidden="true">·</span>
+      <span>约 {{ words_k(post.word_count) }} 千字</span>{% endif %}
     </div>
     <h2 class="pc-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
-    {% if post.excerpt %}<p class="pc-excerpt">{{ post.excerpt }}</p>{% endif %}
+    {% if settings('show_card_excerpt') != '0' and post.excerpt %}<p class="pc-excerpt">{{ post.excerpt }}</p>{% endif %}
   </div>
+  {% if settings('show_card_cover') != '0' %}
   {% if post.cover %}
   <a class="pc-cover" href="{{ post.url }}" tabindex="-1" aria-hidden="true">
     {% set im = image(post.cover, w=720, h=405, mode="fill", fm="webp", q=80) %}
     <span class="thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}" alt="" width="720" height="405" loading="{% if eager %}eager{% else %}lazy{% endif %}"{% if eager %} fetchpriority="high"{% endif %} decoding="async"></span>
   </a>
+  {% else %}
+  <a class="pc-cover" href="{{ post.url }}" tabindex="-1" aria-hidden="true">
+    <span class="thumb thumb-gen">{{ gen_cover(post) }}</span>
+  </a>
+  {% endif %}
   {% endif %}
 </article>

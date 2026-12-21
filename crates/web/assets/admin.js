@@ -555,3 +555,54 @@
     }
   }
 })();
+
+/* 主题设置 · 多选可拖拽排序（theme.toml type="order"）：勾选即同步隐藏域，拖动「⋮⋮」调顺序 */
+(function () {
+  var lists = document.querySelectorAll('[data-order-list]');
+  if (!lists.length) return;
+  function sync(list) {
+    var input = list.querySelector('[data-order-input]');
+    if (!input) return;
+    var vals = [];
+    var items = list.querySelectorAll('.order-item');
+    for (var i = 0; i < items.length; i++) {
+      var cb = items[i].querySelector('input[type=checkbox]');
+      if (cb && cb.checked) vals.push(items[i].getAttribute('data-val') || '');
+    }
+    input.value = vals.join(',');
+  }
+  for (var li = 0; li < lists.length; li++) {
+    (function (list) {
+      list.addEventListener('change', function () { sync(list); });
+      var dragEl = null;
+      list.addEventListener('dragstart', function (e) {
+        var it = e.target && e.target.closest ? e.target.closest('.order-item') : null;
+        if (!it) return;
+        dragEl = it;
+        it.classList.add('is-dragging');
+        try {
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', it.getAttribute('data-val') || '');
+        } catch (err) { /* 忽略 */ }
+      });
+      list.addEventListener('dragover', function (e) {
+        if (!dragEl) return;
+        e.preventDefault();
+        try { e.dataTransfer.dropEffect = 'move'; } catch (err) { /* 忽略 */ }
+        var after = null;
+        var items = list.querySelectorAll('.order-item:not(.is-dragging)');
+        for (var i = 0; i < items.length; i++) {
+          var r = items[i].getBoundingClientRect();
+          if (e.clientY < r.top + r.height / 2) { after = items[i]; break; }
+        }
+        if (after) list.insertBefore(dragEl, after); else list.appendChild(dragEl);
+      });
+      list.addEventListener('drop', function (e) { e.preventDefault(); });
+      list.addEventListener('dragend', function () {
+        if (dragEl) dragEl.classList.remove('is-dragging');
+        dragEl = null;
+        sync(list);
+      });
+    })(lists[li]);
+  }
+})();

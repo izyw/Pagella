@@ -6,8 +6,8 @@
     <div class="post-meta">
       {%- for m in post.categories %}<a href="{{ m.url }}">{{ m.name }}</a><span class="dot" aria-hidden="true">·</span>{% endfor -%}
       <time datetime="{{ post.created_at|date('%Y-%m-%dT%H:%M:%S') }}">{{ post.created_at|date('%Y-%m-%d') }}</time>
-      <span class="dot" aria-hidden="true">·</span>
-      <span>约 {{ words_k(post.word_count) }} 千字</span>
+      {% if settings('show_card_words') != '0' %}<span class="dot" aria-hidden="true">·</span>
+      <span>约 {{ words_k(post.word_count) }} 千字</span>{% endif %}
     </div>
     <h1 class="post-title">{{ post.title }}</h1>
     {% if post.tags and post.tags|length > 0 %}
@@ -15,7 +15,7 @@
       {% for t in post.tags %}<a href="{{ t.url }}">{{ t.name }}</a>{% endfor %}
     </div>
     {% endif %}
-    {% if post.cover %}
+    {% if settings('show_card_cover') != '0' and post.cover %}
     <span class="post-cover">
       <span class="ph" aria-hidden="true"></span>
       {% set im = image(post.cover, w=960, h=503, mode="fill", fm="webp", q=80) %}
@@ -77,9 +77,11 @@
 {% endblock %}
 
 {% block aside %}
-{% include "partials/author_card.html" %}
-<div class="side-sticky">
-  {% if post.toc and post.toc|length > 0 %}
+{% set sb_ids = (settings('sidebar_blocks') or 'author,recent,cats,toc,related')|split(',') %}
+<div class="side-blocks">
+{% for raw in sb_ids %}{% set bid = raw|trim %}
+  {% if bid == 'author' %}{% include "partials/author_card.html" %}
+  {% elif bid == 'toc' %}{% if post.toc and post.toc|length > 0 %}
   <section class="side-sec" aria-label="目录">
     <div class="toc-title">目录</div>
     <div class="toc-box">
@@ -89,23 +91,27 @@
     </div>
   </section>
   {% endif %}
-  {% if related and related|length > 0 %}
+  {% elif bid == 'related' %}{% if related and related|length > 0 %}
   <section class="side-sec" aria-label="相关文章">
     <h3 class="side-title">相关文章</h3>
     {% for p in related[:5] %}<a class="recent-item" href="{{ p.url }}"><div class="ri-title">{{ p.title }}</div><time class="ri-time" datetime="{{ p.created_at|date('%Y-%m-%d') }}">{{ p.created_at|date('%Y-%m-%d') }}</time></a>{% endfor %}
   </section>
   {% endif %}
+  {% elif bid == 'cats' %}
   <section class="side-sec" aria-label="分类">
     <h3 class="side-title side-title--gap">分类</h3>
     <div class="cat-list">
       {% for c in widgets.categories %}<a class="cat-item" href="{{ c.url }}"><span>{{ c.name }}</span><span class="cnt">{{ c.count }}</span></a>{% endfor %}
     </div>
   </section>
+  {% endif %}
+{% endfor %}
 </div>
 {% endblock %}
 
 {% block scripts %}
-{% if post.toc and post.toc|length > 0 %}
+{% set sb_ids = (settings('sidebar_blocks') or 'author,recent,cats,toc,related')|split(',') %}
+{% if 'toc' in sb_ids and post.toc and post.toc|length > 0 %}
 <div class="toc-fab-wrap"><button class="toc-fab" type="button" aria-label="打开目录" aria-haspopup="dialog" data-toc-open><svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h.01"></path><path d="M3 12h.01"></path><path d="M3 18h.01"></path><path d="M8 6h13"></path><path d="M8 12h13"></path><path d="M8 18h13"></path></svg></button></div>
 <div class="toc-drawer" aria-hidden="true">
   <div class="toc-backdrop"></div>

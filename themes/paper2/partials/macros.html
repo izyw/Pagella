@@ -7,8 +7,17 @@
 <a href="{{ it.url }}"{% if is_cur(it.url, page) %} aria-current="page"{% endif %}>{{ it.label }}</a>
 {%- endmacro %}
 
+{% macro nav_a(url, label, page) -%}
+<a href="{{ url }}"{% if is_cur(url, page) %} aria-current="page"{% endif %}>{{ label }}</a>
+{%- endmacro %}
+
 {# 约 N 千字（一位小数；整千不显示 .0） #}
 {% macro words_k(n) -%}
 {%- set t = ((n|default(0) + 50) // 100) -%}
 {%- if t >= 10 %}{{ t // 10 }}{% if t % 10 %}.{{ t % 10 }}{% endif %}{% else %}0.{{ t }}{% endif -%}
+{%- endmacro %}
+
+{# 无封面文章的自动预览图：纸墨配色 6 种色调（按 post.id 取模），纯内联 SVG、零请求、随亮暗自动切换 #}
+{% macro gen_cover(post) -%}
+<span class="gen-cover gv{{ post.id % 6 }}" aria-hidden="true"><svg viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice" focusable="false"><rect class="gbg" width="320" height="180"/><circle class="gblob" cx="264" cy="22" r="88"/><path class="ghill" d="M0 148C62 126 122 168 182 148S282 120 320 140V180H0Z"/><text class="gch" x="22" y="102" font-size="84" font-weight="700">{{ post.title[:1] }}</text><rect class="gbar" x="24" y="125" width="46" height="4" rx="2"/></svg></span>
 {%- endmacro %}

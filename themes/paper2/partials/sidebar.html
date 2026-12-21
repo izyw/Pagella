@@ -1,15 +1,21 @@
-{% include "partials/author_card.html" %}
+{% set sb_ids = (settings('sidebar_blocks') or 'author,recent,cats,toc,related')|split(',') %}
 <div class="side-blocks">
+{% for raw in sb_ids %}{% set bid = raw|trim %}
+  {% if bid == 'author' %}{% include "partials/author_card.html" %}
+  {% elif bid == 'recent' %}
   <section class="side-sec" aria-label="最近文章">
     <h3 class="side-title">最近文章</h3>
     {% for p in widgets.recent_posts[:4] %}
     <a class="recent-item" href="{{ p.url }}"><div class="ri-title">{{ p.title }}</div><time class="ri-time" datetime="{{ p.created_at|date('%Y-%m-%d') }}">{{ p.created_at|date('%Y-%m-%d') }}</time></a>
     {% endfor %}
   </section>
+  {% elif bid == 'cats' %}
   <section class="side-sec" aria-label="分类">
     <h3 class="side-title side-title--gap">分类</h3>
     <div class="cat-list">
       {% for c in widgets.categories %}<a class="cat-item" href="{{ c.url }}"><span>{{ c.name }}</span><span class="cnt">{{ c.count }}</span></a>{% endfor %}
     </div>
   </section>
+  {% endif %}
+{% endfor %}
 </div>

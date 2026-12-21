@@ -32,11 +32,13 @@ parent = ""                # 子主题填父主题 slug（只允许一层继承�
 
 [[settings]]
 key = "accent"
-type = "color"             # text / textarea / bool / select / number / color
+type = "color"             # text / textarea / bool / select / number / color / url / image / order
 label = "强调色"
 default = "#bc2823"
 description = "说明（可选）"
 ```
+
+**`order` 类型（勾选 + 拖拽排序）**：设置 `type = "order"` 并列出 `options = [{ value = "a", label = "A" }, …]`，`default` 为逗号分隔的已选值（顺序即显示顺序）。后台渲染成可勾选的列表，按住「⋮⋮」拖动排序；保存的值形如 `"a,c"`，模板里用 `settings('key')|split(',')` 逐个判断即可。
 
 必需模板（11 个）：`layout.html`、`index.html`、`post.html`、`page.html`、`404.html`、`partials/{head,header,footer,pagination,comment_form,comment_list}.html`。
 

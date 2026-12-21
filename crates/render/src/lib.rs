@@ -379,7 +379,7 @@ pub(crate) fn img_with_attrs_with<'a>(
 ) -> String {
     let first = *img_index == 0;
     *img_index += 1;
-    // 借鉴 Sukka 博客图片组件（宽高比盒子 + 等比占位）：站内媒体图若缺宽高，
+    // 图片宽高预留（宽高比盒子 + 等比占位）：站内媒体图若缺宽高，
     // 按 src 查媒体库尺寸补上 width/height，浏览器据此算 aspect-ratio，
     // 图片到达前就预留高度，避免 Layout Shift（CLS）。外链图保持原样。
     let dims = {

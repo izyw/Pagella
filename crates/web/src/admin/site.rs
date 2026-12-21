@@ -67,6 +67,12 @@ pub(super) async fn layout_page(a: &Actx) -> Response {
     if !a.can("themes") {
         return a.forbidden("当前角色无权管理导航与小工具");
     }
+    if a.st.site_opts().theme().as_ref() == "paper2" {
+        return a.message_page(
+            "导航与小工具已精简",
+            "当前启用的 Paper 2 主题不使用「菜单」与「小工具」模块：顶部导航、侧边栏区块与顺序、页脚项都在「外观 → 主题 → Paper 2 主题设置」里配置（勾选 + 拖拽排序）；切回「纸墨」默认主题后本模块才会启用。",
+        );
+    }
     let saved = repo::opt_all(&a.st.db).await.unwrap_or_default();
     let site = a.st.site_opts();
     let csrf = a.form_hidden();

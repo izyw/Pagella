@@ -149,8 +149,8 @@ need "预加载 Fraunces woff2（font/woff2 + crossorigin）" "$HOME_HTML" 'frau
 PAPER_REFS=$(printf '%s' "$HOME_HTML" | grep -o 'paper\.css' | wc -l | tr -d ' ')
 if [ "$PAPER_REFS" -le 1 ]; then ok "paper.css 引用不重复（$PAPER_REFS 次）"; else bad "paper.css 引用重复（$PAPER_REFS 次，应 <=1）"; fi
 if grep -q 'font-display: swap' "$TD/paper.css"; then ok "字体带 font-display: swap"; else bad "字体缺少 font-display: swap"; fi
-need "Speculation Rules（moderate）" "$HOME_HTML" 'type="speculationrules"'
-need "预渲染白名单排除 admin/comment/search/feed" "$HOME_HTML" '"eagerness":"moderate"'
+need "主题脚本预加载（theme.min.js）" "$HOME_HTML" 'theme.min.js'
+if printf '%s' "$HOME_HTML" | grep -q 'speculationrules'; then bad "首页残留 Speculation Rules（已由 PJAX 客户端路由取代）"; else ok "首页无 Speculation Rules（PJAX 客户端路由 + 预取接管）"; fi
 CSP=$(hdr content-security-policy)
 need "CSP 样式哈希保留（阻塞加载后无害兼容）" "$CSP" "'unsafe-hashes'"
 if printf '%s' "$CSP" | grep -q "'unsafe-inline'"; then bad "CSP 不应包含 'unsafe-inline'"; else ok "CSP 不含 'unsafe-inline'"; fi
@@ -167,14 +167,17 @@ need "post.css → 200" "$C" "200"
 need "post.css br 压缩" "$(hdr content-encoding)" "br"
 C=$(api GET /assets/themes/default/theme.js -H "Accept-Encoding: br")
 need "theme.js → 200" "$C" "200"
+C=$(api GET /assets/themes/default/theme.min.js -H "Accept-Encoding: br")
+need "theme.min.js → 200" "$C" "200"
+need "theme.min.js br 压缩" "$(hdr content-encoding)" "br"
 G_PAPER=$(gzip -9 -c "$TD/paper.css" | wc -c | tr -d ' ')
 G_POST=$(gzip -9 -c "$TD/post.css" | wc -c | tr -d ' ')
 if [ $((G_PAPER + G_POST)) -le 12288 ]; then ok "异步 CSS gzip 合计 ≤12KB（$((G_PAPER + G_POST))B）"; else bad "异步 CSS gzip 合计超 12KB（$((G_PAPER + G_POST))B）"; fi
-G_THEME=$(gzip -9 -c "$TD/theme.js" | wc -c | tr -d ' ')
+G_THEME=$(gzip -9 -c "$TD/theme.min.js" | wc -c | tr -d ' ')
 G_POSTJS=$(gzip -9 -c "$TD/post.js" | wc -c | tr -d ' ')
-if [ "$G_THEME" -le 400 ]; then ok "theme.js gzip ≤400B（${G_THEME}B）"; else bad "theme.js gzip 超 400B（${G_THEME}B）"; fi
+if [ "$G_THEME" -le 4096 ]; then ok "theme.min.js gzip ≤4KB（${G_THEME}B）"; else bad "theme.min.js gzip 超 4KB（${G_THEME}B）"; fi
 if [ "$G_POSTJS" -le 1024 ]; then ok "post.js gzip ≤1KB（${G_POSTJS}B）"; else bad "post.js gzip 超 1KB（${G_POSTJS}B）"; fi
-if [ $((G_THEME + G_POSTJS)) -le 4096 ]; then ok "交互脚本 gzip 合计 ≤4KB（$((G_THEME + G_POSTJS))B）"; else bad "交互脚本 gzip 合计超 4KB（$((G_THEME + G_POSTJS))B）"; fi
+if [ $((G_THEME + G_POSTJS)) -le 4608 ]; then ok "交互脚本 gzip 合计 ≤4.5KB（$((G_THEME + G_POSTJS))B）"; else bad "交互脚本 gzip 合计超 4.5KB（$((G_THEME + G_POSTJS))B）"; fi
 FONT_BYTES=$(cat "$TD/assets/fonts/"*.woff2 | wc -c | tr -d ' ')
 if [ "$FONT_BYTES" -le 61440 ]; then ok "自托管字体合计 ≤60KB（${FONT_BYTES}B）"; else bad "自托管字体合计超 60KB（${FONT_BYTES}B）"; fi
 

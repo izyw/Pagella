@@ -305,7 +305,7 @@ pub async fn content_write(
     let (text_rewritten, att_ids) = rewrite_attachment_refs(st, cid_hint(existing.as_ref()), &text).await;
     text = text_rewritten;
     let refs = preload_refs(st, &text, &site_pre).await;
-    // 图片宽高预留（借鉴 Sukka 博客图片组件）：块外预查本站媒体尺寸并备好回调，
+    // 图片宽高预留：块外预查本站媒体尺寸并备好回调，
     // 块内渲染时注入 render 的 thread-local，<img> 会带 width/height，
     // 浏览器据此算 aspect-ratio 避免 CLS。尺寸表在块外构造，避免借用冲突。
     let media_size_map: std::collections::HashMap<String, (i64, i64)> = {

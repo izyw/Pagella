@@ -30,11 +30,20 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.15 → 0.9.16：两内置主题 PJAX 预取换页 + Paper 2 2.1.0 / 纸墨 1.1.0（无数据库迁移）
+
+本节对应 0.9.16（schema 仍为 **10**）。**无数据库迁移**；替换二进制或拉取新镜像并重启后，请**重建一次静态页**（`pagella cache rebuild`）。
+
+- **两内置主题改为 PJAX 客户端路由**：点击站内链接局部换页（后台 / 评论 / 搜索 / Feed 与带查询参数链接仍整页），原 Speculation Rules 已移除；Paper 2 侧栏在桌面端粘在页面顶部，无封面文章自动生成首字预览图。
+- **后台**：主题设置新增「勾选 + 拖拽排序」类型（`type = "order"`）；启用 Paper 2 时后台侧栏不再显示「导航与小工具」（顶部导航 / 侧边栏区块 / 页脚都在「外观 → 主题 → Paper 2 设置」里配），切回纸墨主题后该入口自动恢复。
+- **如果你手动改过 `resources/themes/paper2/` 或 `resources/themes/default/`**：本版内置主题文件已更新，建议用新版覆盖后再执行 `pagella theme check paper2` / `pagella theme check default` 校验。
+- 验收：首页与文章页点击站内链接无整页刷新（瞬时换页）、后退 / 前进正常；后台主题设置里可见 Paper 2 的三组排序列表。
+
 ## 0.9.14 → 0.9.15：Paper 2 全新主题 + HTML 压缩 + RUM（数据库迁移 schema 9 → 10）
 
 本节对应 0.9.15（schema **9 → 10**）。**有数据库迁移**：启动时自动新建 `rum_samples` 表（只增不改、幂等）；建议升级前先 `pagella backup`。
 
-- **Paper 2 主题完全重做**：新模板、CSS、JS（对齐 blog.skk.moe 现代版；含 `/tags/` 标签云总览页、归档时间线、三态外观菜单、目录滚动高亮与移动端抽屉）。主题文件随镜像内置更新；**如果你曾把旧 Paper 2 拷到 `resources/themes/paper2/`**，请用新版覆盖，否则资源目录里的旧文件会盖住内置新版（主题设置键已换新，旧键忽略；可用 `pagella theme check paper2` 校验）。
+- **Paper 2 主题完全重做**：新模板、CSS、JS（现代双栏文章流；含 `/tags/` 标签云总览页、归档时间线、三态外观菜单、目录滚动高亮与移动端抽屉）。主题文件随镜像内置更新；**如果你曾把旧 Paper 2 拷到 `resources/themes/paper2/`**，请用新版覆盖，否则资源目录里的旧文件会盖住内置新版（主题设置键已换新，旧键忽略；可用 `pagella theme check paper2` 校验）。
 - **HTML 压缩**：渲染出口保守压缩（`pre`/`code`/`script` 等原样保留），首页约省 30% 字节。
 - **RUM**：`POST /_rum` + `GET /api/v1/rum/summary?days=7`（管理员）；主题设置 `rum_enabled` 默认开，不想采集可在主题设置关闭。
 - **修复**：`chunk_story` 重复调用叠加 `</div>` 导致文章页 DOM 错位的问题（幂等化 + 回归测试）。

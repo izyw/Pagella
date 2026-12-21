@@ -2,11 +2,27 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.16] - 2026-12-21
+
+**两个内置主题统一上「预取 + 客户端路由（PJAX）」；Paper 2 图片与配色收尾；主题设置新增勾选 + 拖拽排序控件（无数据库迁移：schema 仍为 10）**
+
+- **客户端路由换页（两内置主题）**：`theme.js` 新增 PJAX——页面加载后视口 180px 内、悬停/聚焦/触摸的站内链接提前 `fetch` 成 HTML 进内存缓存（预算 30、LRU 30 条）；点击站内链接不再整页重载，只替换内容容器、同步 `<title>` / canonical / og:url / 导航当前项，`pushState` 改地址栏、`popstate` 还原并恢复滚动；排除 `/admin` `/comment` `/search` `/feed` `/api` `/assets` `/media`、带查询参数与外链，取页失败自动退回整页导航。两主题的 `<script type="speculationrules">` 已移除（点击被 JS 接管后原生预取只会重复下载）。
+- **默认主题「纸墨」1.1.0**：`theme.min.js`（9.6KB / gzip 3.7KB）承载主题切换 + PJAX + RUM + 原 `post.js` 的页面级功能（代码块复制、评论表单校验、`_ts`、`reply_to`、正文图片淡入，换页后幂等重跑；`post.js` 留兼容占位不再被引用）；换页时自动补挂目标页额外的 `post.css` 并用构造样式表（`adoptedStyleSheets`）应用 `post-critical.css`；`sw.js` 升 `pagella-shell-v2`，带 `X-Requested-With: pjax` 的请求不经过 Service Worker；新增设置项「站点图标（favicon）」「收集真实用户性能样本（RUM，默认开）」。
+- **Paper 2 2.1.0**：
+  - 配色对齐纸墨（颜色令牌、代码高亮 `--hl-*`、favicon、`theme-color`、`THEME_COLORS`），与后台界面统一；新增设置「强调色覆盖」`accent_color`；
+  - **无封面文章的自动预览图**：首页卡片与归档页按 `post.id % 6` 取 6 种纸墨色调渲染内联 SVG 首字封面（零请求、亮暗自适应；设了真实封面 `cover_media_id` 时仍优先真图）；
+  - **侧栏 sticky**：≥1000px 时首页与文章页整个侧栏固定在顶部 72px（超高时内部滚动、隐藏滚动条）；
+  - 修复：`/search/`（无关键词）500——模板误用字符串方法 `hots.split` 与不存在的 `urlencode` 过滤器（改用 `split` 过滤器与直出文本，搜索表单与链接统一 `/search/?q=`）；TOC 滚动高亮改为按滚动位置计算（锚点跳转 / 滚到底 / 短文章都准），轨道线用 `--line2`；翻页条贴住最后一张卡片分割线（`.pagination` 加 `margin-top: 24px`）；后台主题设置页新增「站点图标（favicon）」设置；旧版同名设置键（`theme.paper2.show_author` 等）残留值会覆盖新默认值的问题（新设置键改名避开，旧键自动忽略）。
+- **主题设置新控件类型 `order`（勾选 + 拖拽排序）**：`theme.toml` 里 `type = "order"` + `options = [{ value, label }]`，后台渲染成可勾选的列表、按住「⋮⋮」拖动排序，保存为逗号分隔的已选值（顺序即显示顺序）；`crates/theme` 白名单、后台表单渲染、`admin.js` 拖拽/同步与 `admin.css` 同步更新。
+- **Paper 2 主题设置扩充**：`nav_items`（顶部导航显示的项与顺序）、`sidebar_blocks`（侧边栏区块与顺序：作者卡 / 最近文章 / 分类 / 目录 / 相关文章，首页与文章页按各自适用项渲染）、`footer_items`（页脚右侧链接项与顺序）三处勾选 + 拖拽；保留卡片级开关（封面 / 摘要 / 字数）、强调色覆盖、favicon、许可、赞助、热搜词等。
+- **后台精简「导航与小工具」**：启用 Paper 2 时后台侧栏隐藏该入口，直接访问 `/admin/layout` 会提示到主题设置里配置；默认主题「纸墨」仍保留该模块。
+- 其它：移除源码注释与文档中的第三方站点字样；`scripts/e2e.sh` 断言随新口径更新（`theme.min.js` gzip ≤4KB、无 `speculationrules` 残留、`theme.min.js` 200 / br 压缩）。
+
 ## [0.9.15] - 2026-12-21
 
-**Paper 2 全新主题（对标 blog.skk.moe 现代版）+ HTML 压缩 + RUM 性能观测（数据库迁移 schema 9 → 10）**
+**Paper 2 全新主题（现代双栏文章流）+ HTML 压缩 + RUM 性能观测（数据库迁移 schema 9 → 10）**
 
-- **Paper 2 完全重做**：新模板、样式与脚本。设计语言与版式数值对齐 blog.skk.moe（米白纸面 / 近黑暗色双主题、系统字体零外部请求、容器查询断点 1000/719px、双栏文章流 + 悬浮侧栏 + 作者卡 + 目录/相关文章、归档时间线、标签云总览页 `/tags/` 支持按数量/按名称排序、搜索页热词与标签云、404、评论区与表单）；主题设置项重写（作者名/签名/头像/外链按钮/许可协议/版权声明/热搜词/赞助文案/`rum_enabled`）。
+- **Paper 2 完全重做**：新模板、样式与脚本。设计语言与版式如下（米白纸面 / 近黑暗色双主题、系统字体零外部请求、容器查询断点 1000/719px、双栏文章流 + 悬浮侧栏 + 作者卡 + 目录/相关文章、归档时间线、标签云总览页 `/tags/` 支持按数量/按名称排序、搜索页热词与标签云、404、评论区与表单）；主题设置项重写（作者名/签名/头像/外链按钮/许可协议/版权声明/热搜词/赞助文案/`rum_enabled`）。
 - **首屏与加载策略**：tokens/paper 两枚 CSS 经 clean-css 压缩（min 后 gzip 约 1.6KB + 5.3KB；源文件保留）、`theme.min.js`（esbuild）；脚本用 `preload as=script` + 动态插入 `async` 加载；首图 `preload` + `fetchpriority=high`；图片骨架宽高比容器 + 灰底，`load` 后等 `decode()` 完成才撤（不透明淡入、不推迟 LCP）。
 - **CLS 防护**：主内容布局改用 CSS Grid 固定列 + 0 高占位项 `.sb-hold`，避免浏览器分片解析 HTML 时主列先铺满整行再回缩。
 - **HTML 压缩**：模板渲染出口统一走保守档压缩（折叠普通文本节点空白、删注释；`pre/textarea/script/style/code/kbd/samp` 字节级原样保留，`a <b>` 行内间距不粘连）。
@@ -27,14 +43,14 @@
 
 **导航预取 + 第二代皮肤 Paper 2（骨架）+ 脚本加载策略（无数据库迁移：schema 仍为 9；内置主题渲染标记变化，升级后请重建静态页）**
 
-- **列表页预取**：内置主题的 Speculation Rules 新增一条 `prefetch`（`eagerness: conservative`：浏览器空闲时预加载列表页链接指向的页面资源），与既有 `prerender: moderate`（悬停预渲染整页）并存。未赶上悬停预渲染的点击也更快；排除 `/admin/*`、`/comment/*`、`/search*`、`/feed/*` 不变。借鉴 Sukka 博客悬停预取的思路，落点仍是浏览器原生规则，不引入框架软导航。
+- **列表页预取**：内置主题的 Speculation Rules 新增一条 `prefetch`（`eagerness: conservative`：浏览器空闲时预加载列表页链接指向的页面资源），与既有 `prerender: moderate`（悬停预渲染整页）并存。未赶上悬停预渲染的点击也更快；排除 `/admin/*`、`/comment/*`、`/search*`、`/feed/*` 不变。预取按悬停触发，落点仍是浏览器原生规则，不引入框架软导航。
 - **第二代皮肤 Paper 2（骨架）**：新增内置主题 `paper2`（仓库根 `themes/paper2/`，与默认主题 `default` 并存、互不影响）。设计取向：简约大气、纸与墨；以单栏/双栏可切换为骨架（主题设置 `layout_mode`：单栏居中 / 双栏含侧栏），高度可自定义（强调色、版心宽度、正文字号、行高、暗色开关、页脚文字等设置）；首屏内联关键样式 + 阻塞外链全文、图片宽高与骨架、长文分块、悬停预渲染 + 空闲预取、Service Worker 回访秒开。与默认主题同一套加载口径，仅视觉与布局骨架不同，方便第三方在此地基上换肤。
 - **脚本加载策略**：内置脚本统一改 `async`——`theme.js`、`post.js`（内置主题）与内置插件 `code-copy` 都是单一作者统一维护、无顺序依赖，异步执行省去顺序等待。第三方插件/脚本保持 `defer`（按文档顺序执行，避免未知的顺序依赖竞态）。判定标准：谁维护谁负责——内置组件按 async 统一管理，外来脚本默认 defer 保安全。
 - **测试**：E2E 新增断言（预取规则存在、内置脚本 async、第三方 defer 模板不变、Paper 2 关键资源可访问）；全仓测试与官方 E2E 全过后发版。
 
 ## [0.9.12] - 2026-12-20
 
-**首屏体验优化第二轮（借鉴 Sukka 博客五篇性能文的最终形态；无数据库迁移：schema 仍为 9；`RENDERER_VERSION` 0.1.5 → 0.1.6 触发存量重渲）**
+**首屏体验优化第二轮（五篇性能文实践落地；无数据库迁移：schema 仍为 9；`RENDERER_VERSION` 0.1.5 → 0.1.6 触发存量重渲）**
 
 - **去掉重复样式引用**：主题 `paper.css` 此前既被 `preload` 预加载、又被正式阻塞引用（同一文件在 HTML 里出现 2 次）。本版删掉预加载那条，只留一份阻塞引用。首屏少一轮重复解析与可能的闪跳。
 - **长文分块跳过屏外布局**：渲染层按 `h2` 把正文切成 `<div class="story">` 块，主题给 `.story` 加 `content-visibility: auto; contain-intrinsic-size: auto 800px`。屏外区块不计算样式与布局，长文首屏少等一截；不支持的浏览器自动忽略。
@@ -49,8 +65,8 @@
 **修复 0.9.10 目录调整遗留：主题/插件静态资源 404（评论区无样式）+ 首屏体验优化（无数据库迁移：schema 仍为 9；`RENDERER_VERSION` 0.1.4 → 0.1.5 触发存量文章重渲）**
 
 - **评论区无样式修复（P0）**：0.9.10 把运行目录 `usr/` 改名为 `resources/` 后，Nginx 四份模板（`deploy/nginx/*.tmpl`）的主题/插件 `alias` 仍指向 `/opt/pagella/usr/...`，导致 `paper.css`、`post.css`、`theme.js`、`post.js` 与插件资源全部 404。文章正文靠内联关键 CSS 顶着、评论区样式全在外部文件里，所以评论表单裸奔。本版把四份模板的 alias 全部改到 `/opt/pagella/resources/...`，并同步后台提示文案与源码注释里的旧路径表述。回归保障：E2E 已有“应用直连”静态断言，本版另在发版验证中加经 Nginx（18443）直测 CSS/JS 200。
-- **CSS 改阻塞加载（借鉴 Sukka 博客的“无内联、双文件阻塞”取舍）**：原 `media="print" onload` 异步写法首屏靠内联关键 CSS 顶着、完整样式晚到就闪变/裸奔。本版把主题 `paper.css`/`post.css` 与内置 `code-copy.css` 全部改为普通阻塞加载（gzip 后分别约 4.4KB / 1.9KB / 0.3KB，阻塞成本可忽略），去掉重复引用；内联关键 CSS 保留作首帧兜底。
-- **图片宽高预留（借鉴 Sukka 博客图片组件）**：Markdown 渲染时按站内媒体路径预查尺寸表，给缺宽高的 `<img>` 自动补 `width`/`height`（媒体宽高在上传时已入库），浏览器据此计算 `aspect-ratio` 预留高度，消除图片晚到时的布局跳动（CLS）。外链图片、已手动写宽高的图片不受影响；覆盖后台保存与导入两条写路径，`RENDERER_VERSION` 升级后存量文章在下次静态重建时统一补齐。
+- **CSS 改阻塞加载（“无内联、双文件阻塞”取舍）**：原 `media="print" onload` 异步写法首屏靠内联关键 CSS 顶着、完整样式晚到就闪变/裸奔。本版把主题 `paper.css`/`post.css` 与内置 `code-copy.css` 全部改为普通阻塞加载（gzip 后分别约 4.4KB / 1.9KB / 0.3KB，阻塞成本可忽略），去掉重复引用；内联关键 CSS 保留作首帧兜底。
+- **图片宽高预留**：Markdown 渲染时按站内媒体路径预查尺寸表，给缺宽高的 `<img>` 自动补 `width`/`height`（媒体宽高在上传时已入库），浏览器据此计算 `aspect-ratio` 预留高度，消除图片晚到时的布局跳动（CLS）。外链图片、已手动写宽高的图片不受影响；覆盖后台保存与导入两条写路径，`RENDERER_VERSION` 升级后存量文章在下次静态重建时统一补齐。
 - **测试**：`cargo test --locked --workspace` 全过（含新增图片宽高回归）；`scripts/e2e.sh` 同步断言无异步 CSS 残留；发版时另验博客机经 Nginx 的主题 CSS/JS 全部 200。
 
 ## [0.9.10] - 2026-12-20

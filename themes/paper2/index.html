@@ -1,4 +1,5 @@
 {% extends "layout.html" %}
+{% from "partials/macros.html" import gen_cover %}
 {% block content %}
 {% if page.kind == "home" %}
   <h1 class="sr-only">{{ site.name }}</h1>
@@ -23,7 +24,7 @@
     <h2 class="ph-title">搜索</h2>
     <div class="ph-sub">大浪淘沙始见金</div>
   </div>
-  <form class="search-form" role="search" action="/search" method="get">
+  <form class="search-form" role="search" action="/search/" method="get">
     <div class="sf-field">
       <input class="sf-input" id="q" type="search" name="q" value="{{ query }}" placeholder="请输入关键字..." autocomplete="off" enterkeyhint="search" aria-label="搜索关键词">
       <span class="sf-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="m21 21-4.3-4.3"></path></svg></span>
@@ -60,14 +61,14 @@
   {% else %}
   <div class="search-help">
     <p>这是 {{ site.name }} 的站内搜索引擎。</p>
-    <p>搜索多个关键词时请用空格分隔，如「<a href="/search?q=渲染">渲染</a>」、「<a href="/search?q=性能 优化">性能 优化</a>」。</p>
+    <p>搜索多个关键词时请用空格分隔，如「<a href="/search/?q=渲染">渲染</a>」、「<a href="/search/?q=性能 优化">性能 优化</a>」。</p>
   </div>
-  {% set hots = settings('hot_searches') or 'DNS,Go,Rust,代理,网络,性能优化,前端,macOS' %}
+  {% set hots = settings('hot_searches') %}
   {% if hots %}
   <div class="search-block">
     <h3 class="side-title side-title--gap">热搜词</h3>
     <div class="hot-list">
-      {% for h in hots.split(',') %}{% set hh = h|trim %}{% if hh %}<a class="hot-chip" href="/search?q={{ hh|urlencode }}">{{ hh }}</a>{% endif %}{% endfor %}
+      {% for h in hots|split(',') %}{% set hh = h|trim %}{% if hh %}<a class="hot-chip" href="/search/?q={{ hh }}">{{ hh }}</a>{% endif %}{% endfor %}
     </div>
   </div>
   {% endif %}
@@ -95,10 +96,10 @@
     </div>
     <div class="yg-list">
       {% for post in g.posts %}
-      <a class="yg-row{% if not post.cover %} yg-row--noimg{% endif %}" href="{{ post.url }}">
+      <a class="yg-row" href="{{ post.url }}">
         <time class="yg-date" datetime="{{ post.created_at|date('%Y-%m-%d') }}">{{ post.created_at|date('%m-%d') }}</time>
         <span class="yg-title">{{ post.title }}</span>
-        {% if post.cover %}{% set im = image(post.cover, w=320, h=180, mode="fill", fm="webp", q=80) %}<span class="yg-thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}" alt="" width="320" height="180" loading="lazy" decoding="async"></span>{% endif %}
+        {% if post.cover %}{% set im = image(post.cover, w=320, h=180, mode="fill", fm="webp", q=80) %}<span class="yg-thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}" alt="" width="320" height="180" loading="lazy" decoding="async"></span>{% else %}<span class="yg-thumb yg-gen">{{ gen_cover(post) }}</span>{% endif %}
       </a>
       {% endfor %}
     </div>

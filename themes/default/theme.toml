@@ -1,6 +1,6 @@
 slug = "default"
 name = "纸墨"
-version = "1.0.0"
+version = "1.1.0"
 api = 1
 author = "Zime"
 description = "纸墨编辑风：单栏列表、宋体标题、细线分隔、朱砂印章。"
@@ -30,3 +30,17 @@ key = "dark_mode"
 type = "bool"
 label = "显示明暗切换"
 default = true
+
+[[settings]]
+key = "favicon"
+type = "image"
+label = "站点图标（favicon）"
+default = ""
+description = "站内图片路径或完整 URL（如上传到媒体库后复制 /media/... 路径）；留空使用主题内置的「纸」印章图标。"
+
+[[settings]]
+key = "rum_enabled"
+type = "bool"
+label = "收集真实用户性能样本（RUM）"
+default = true
+description = "开启后访客浏览器会在离开页面时用 sendBeacon 匿名上报一次 Navigation Timing 分阶段耗时（仅路径与毫秒数，无 Cookie），供管理员通过 GET /api/v1/rum/summary 查看分位聚合；关闭后不再采集。"

@@ -1,6 +1,6 @@
 /* ==========================================================================
    Paper 2 · components
-   设计语言与版式数值对齐 blog.skk.moe（亮：米白纸面 + 墨色；暗：近黑）。
+   亮色：米白纸面 + 墨色；暗色：近黑。
    约定：
    - 只写单类 / 单层选择器，减少浏览器样式匹配成本；
    - 断点只两档：容器宽 1000px（双栏）与 719px（单栏卡片、顶栏折叠）；
@@ -56,7 +56,7 @@
 /* 布局用 Grid 而不是 flex-grow 弹性列：列宽在 CSS 里是定值，浏览器在
    分片解析 HTML 时（遇到 <script> 后会 yield 首帧）即使先只看到 main，
    它的列位置与宽度也不会先整行拉伸、等侧栏到达后再回缩 —— 从根上避免 CLS。
-   参照 Sukka「优化博客的累计布局偏移（CLS）」用 0 高占位项标记第一列的思路。 */
+   用 0 高占位项标记第一列即可避免首帧列宽回缩。 */
 .page-main {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -117,8 +117,15 @@
     grid-column: 2;
     grid-row: 1;
     grid-template-columns: minmax(0, 1fr);
-    align-self: stretch;
+    align-self: start;
+    position: sticky;
+    top: 72px;
+    max-height: calc(100vh - 96px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
   }
+  .sidebar::-webkit-scrollbar { display: none; }
 
   .side-blocks {
     display: grid;
@@ -130,14 +137,7 @@
     display: grid;
     row-gap: 28px;
     align-content: start;
-    position: sticky;
-    top: 72px;
-    max-height: calc(100vh - 96px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    scrollbar-width: none;
   }
-  .side-sticky::-webkit-scrollbar { display: none; }
 }
 
 @container (max-width: 719px) {
@@ -419,6 +419,23 @@
 .thumb.is-loaded .ph { opacity: 0; }
 .thumb.is-error .ph { opacity: 0; }
 
+/* 无封面文章的自动预览图（纸墨 6 色调，随亮暗切换；内联 SVG，零请求） */
+.thumb-gen { background: var(--surface2); }
+.gen-cover { position: absolute; inset: 0; display: block; background: var(--gvb, var(--surface2)); }
+.gen-cover svg { display: block; width: 100%; height: 100%; }
+.gbg { fill: var(--gvb); }
+.gblob { fill: currentColor; opacity: .13; }
+.ghill { fill: currentColor; opacity: .10; }
+.gbar { fill: currentColor; opacity: .55; }
+.gch { font-family: Georgia, "Songti SC", "Noto Serif SC", "Source Han Serif SC", SimSun, serif; font-weight: 700; fill: currentColor; }
+.gv0 { color: light-dark(#b8442c, #e5947c); --gvb: light-dark(#f6e7de, #3b261f); }
+.gv1 { color: light-dark(#40694f, #84bc99); --gvb: light-dark(#e8efe6, #23302a); }
+.gv2 { color: light-dark(#8a5a2b, #d6a461); --gvb: light-dark(#f4ecdc, #352b1f); }
+.gv3 { color: light-dark(#40597a, #93b4d8); --gvb: light-dark(#e6ecf3, #222b36); }
+.gv4 { color: light-dark(#7a4a63, #c08ba7); --gvb: light-dark(#f0e6ec, #322631); }
+.gv5 { color: light-dark(#4f565e, #aab1b9); --gvb: light-dark(#ecebe6, #2a2b2d); }
+.yg-gen { background: var(--surface2); }
+
 @container (max-width: 719px) {
   .post-card {
     flex-direction: column;
@@ -448,6 +465,7 @@
   justify-content: space-between;
   gap: 12px;
   min-height: 30px;
+  margin-top: 24px;
 }
 
 .pg-btn {
@@ -700,7 +718,7 @@ a.ac-stat:hover { background: var(--surface2); }
   margin: 0;
   padding: 0;
   list-style: none;
-  border-left: 2px solid var(--line);
+  border-left: 2px solid var(--line2);
 }
 .toc-link {
   display: block;
@@ -943,7 +961,7 @@ a.ac-stat:hover { background: var(--surface2); }
   padding: 0;
   font-size: 13px;
   line-height: 1.7;
-  color: #24292e;
+  color: var(--fg);
   background: var(--code);
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -962,26 +980,26 @@ a.ac-stat:hover { background: var(--surface2); }
   white-space: pre;
 }
 
-/* 语法高亮：GitHub 亮色；暗色对应 GitHub Dark */
-.tok-k { color: #d73a49; }
-.tok-s { color: #032f62; }
-.tok-n { color: #005cc5; }
-.tok-f { color: #6f42c1; }
-.tok-c { color: #6a737d; font-style: italic; }
+/* 语法高亮：纸墨 hl-* 令牌（亮暗两套见 tokens.css） */
+.tok-k { color: var(--hl-key); }
+.tok-s { color: var(--hl-str); }
+.tok-n { color: var(--hl-num); }
+.tok-f { color: var(--hl-fn); }
+.tok-c { color: var(--hl-com); font-style: italic; }
 .tok-p { color: inherit; }
 
 .dark .prose pre,
-:not(.light) .prose pre { color: #ffffff; }
-.dark .tok-k, :not(.light) .tok-k { color: #ff7b72; }
-.dark .tok-s, :not(.light) .tok-s { color: #a5d6ff; }
-.dark .tok-n, :not(.light) .tok-n { color: #79c0ff; }
-.dark .tok-f, :not(.light) .tok-f { color: #d2a8ff; }
-.dark .tok-c, :not(.light) .tok-c { color: #8b949e; }
-.light .tok-k { color: #d73a49; }
-.light .tok-s { color: #032f62; }
-.light .tok-n { color: #005cc5; }
-.light .tok-f { color: #6f42c1; }
-.light .tok-c { color: #6a737d; }
+:not(.light) .prose pre { color: var(--fg); }
+.dark .tok-k, :not(.light) .tok-k { color: var(--hl-key); }
+.dark .tok-s, :not(.light) .tok-s { color: var(--hl-str); }
+.dark .tok-n, :not(.light) .tok-n { color: var(--hl-num); }
+.dark .tok-f, :not(.light) .tok-f { color: var(--hl-fn); }
+.dark .tok-c, :not(.light) .tok-c { color: var(--hl-com); }
+.light .tok-k { color: var(--hl-key); }
+.light .tok-s { color: var(--hl-str); }
+.light .tok-n { color: var(--hl-num); }
+.light .tok-f { color: var(--hl-fn); }
+.light .tok-c { color: var(--hl-com); }
 
 .prose table {
   display: block;

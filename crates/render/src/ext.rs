@@ -907,7 +907,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
     (out_html, toc)
 }
 
-/// 按 h2 分块（借鉴 Sukka 博客白屏优化）：把正文按 `<h2 ` 起始切成
+/// 按 h2 分块（长文渲染优化）：把正文按 `<h2 ` 起始切成
 /// `<div class="story">…</div>` 块，配合 CSS `content-visibility: auto`
 /// 让屏外区块跳过样式与布局计算。无 h2 时原样返回；h1 不分块。
 /// 注意：调用点须在 sanitize 之后、且 `div` 在清洗白名单内（已含 div）。
@@ -943,7 +943,7 @@ pub fn unwrap_story(html: &str) -> String {
     out
 }
 
-/// 按 h2 分块（借鉴 Sukka 博客白屏优化）：把正文按 `<h2 ` 起始切成
+/// 按 h2 分块（长文渲染优化）：把正文按 `<h2 ` 起始切成
 /// `<div class="story">…</div>` 块，配合 CSS `content-visibility: auto`
 /// 让屏外区块跳过样式与布局计算。无 h2 时原样返回；h1 不分块。
 /// 幂等：入参若已带 story 包裹，会先拆包再重新分块，重复调用不会叠加 `</div>`。

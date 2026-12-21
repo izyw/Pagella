@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="{{ site.locale|default('zh-CN') }}">
+<html lang="{{ site.locale|default('zh-CN') }}"{% if settings('rum_enabled') != '0' %} data-rum="1"{% endif %}>
 <head>
 {% include "partials/head.html" %}
 <style nonce="{{ csp_nonce }}">{% include "critical.css" %}{% if settings('accent') and settings('accent') != '#bc2823' %}:root{--accent:light-dark({{ settings('accent') }},color-mix(in oklab,{{ settings('accent') }} 68%,white))}{% endif %}</style>
@@ -15,6 +15,6 @@
 {% include "partials/footer.html" %}
 {% block scripts %}{% endblock %}
 <script nonce="{{ csp_nonce }}">if("serviceWorker"in navigator)window.addEventListener("load",function(){navigator.serviceWorker.register("/sw.js").catch(function(){})});</script>
-{% if settings('dark_mode') != '0' %}<script src="{{ 'theme.js'|asset }}" async></script>{% endif %}
+<script src="{{ 'theme.min.js'|theme_asset }}" async></script>
 </body>
 </html>

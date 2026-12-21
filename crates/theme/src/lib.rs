@@ -242,7 +242,7 @@ impl ThemeManifest {
             if !seen.insert(s.key.clone()) {
                 bail!("主题 {} 的 settings 存在重复 key: {}", m.slug, s.key);
             }
-            if !["text", "textarea", "color", "select", "bool", "number", "url", "image"]
+            if !["text", "textarea", "color", "select", "bool", "number", "url", "image", "order"]
                 .contains(&s.kind.as_str())
             {
                 bail!("主题 {} 的 settings 类型不支持: {}", m.slug, s.kind);

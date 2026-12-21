@@ -2,7 +2,7 @@
  * 回访秒开——同源页面与静态资源先返回本地副本，同时后台用网络刷新副本供下次使用；
  * 不接管后台、API、评论、搜索、Feed、健康检查、媒体与 Range 请求。 */
 "use strict";
-var CACHE = "pagella-shell-v1";
+var CACHE = "pagella-shell-v2";
 var MAX_ENTRIES = 120;
 
 function bypass(p) {
@@ -40,6 +40,8 @@ self.addEventListener("activate", function (event) {
 self.addEventListener("fetch", function (event) {
   var req = event.request;
   if (req.method !== "GET") return;
+  // PJAX 的预取/换页 fetch 直接走网络（配合内存缓存），不经过 SW 的离线壳
+  if (req.headers.get("X-Requested-With") === "pjax") return;
   var url;
   try { url = new URL(req.url); } catch (e) { return; }
   if (url.origin !== self.location.origin || bypass(url.pathname)) return;
