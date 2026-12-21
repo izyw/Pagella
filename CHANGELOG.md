@@ -2,6 +2,10 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+- **全自动发版**：`scripts/release.sh <版本> --ci`（本地只做版本 bump + CHANGELOG 检查 + commit + tag，然后 `git push origin HEAD v<版本>`；测试、构建、打包、GitHub Release 与镜像全部由 GitHub Actions `release.yml` 完成）。`release.yml` 增强：镜像构建后推 **GHCR**（`ghcr.io/izyw/pagella:<版本>` 与 `latest`，用内置 `GITHUB_TOKEN`，零配置）；配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets 时同时推 Docker Hub（版本 + `latest`）；`scripts/docker-build.sh` 推送时同步 `latest`；`ci.yml` 支持手动 `workflow_dispatch`。
+
 ## [0.9.18] - 2026-12-21
 
 **工程化与主题生态收尾（数据库迁移 schema 10 → 11：新增 search_stats 表）**

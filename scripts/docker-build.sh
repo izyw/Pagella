@@ -119,6 +119,10 @@ if [ "$DO_PUSH" = "1" ]; then
     die "推送失败：$REMOTE（请先 docker login -u $OWNER；只建不推可加 --no-push）"
   }
   printf '%s\n' "$PUSH_OUT" | grep -E 'digest:|Pushed|Mounted' | tail -n 3 | while IFS= read -r line; do log "  $line"; done
+  log "打 tag 并推送 latest：$OWNER/pagella:latest"
+  docker tag "$OWNER/pagella:$VERSION" "$OWNER/pagella:latest"
+  docker push "$OWNER/pagella:latest" >/dev/null 2>&1 || die "推送失败：$OWNER/pagella:latest"
+  log "  latest 已推送"
 else
   log "已跳过推送（--no-push / PAGELLA_DOCKER_PUSH=0）：仅本地镜像，未推送到 $OWNER"
 fi

@@ -7,9 +7,12 @@
 #   bash scripts/release.sh major            # 0.9.17 → 1.0.0
 #   bash scripts/release.sh 0.9.18           # 直接指定版本
 #   bash scripts/release.sh --notes 0.9.17   # 只从 CHANGELOG 生成 dist/RELEASE_NOTES-v0.9.17.md（不改任何文件）
+#   bash scripts/release.sh 0.9.19 --ci      # 全自动：本地只 bump+commit+tag+push，其余交给 GitHub Actions
 #
 # 选项：--skip-tests 跳过测试与 clippy；--no-tag 不打 git tag；--docker 额外构建、断言并推送镜像；
-#       --src 同时产出源码包；--gh-release 打包后用 gh 创建/更新 GitHub Release（需已 push tag 或本地 tag 存在）。
+#       --src 同时产出源码包；--gh-release 打包后用 gh 创建/更新 GitHub Release（需已 push tag 或本地 tag 存在）；
+#       --ci 全自动发版：提交并打 tag 后推送 main 与 tag，测试/构建/打包/GitHub Release/镜像全部由
+#            GitHub Actions（.github/workflows/release.yml）完成，本地不做测试与构建。
 #
 # 环境要求：cargo、git；Linux x86_64 直接本地构建，其它架构（arm64 开发机等）自动用 Docker + rust:1-bookworm
 #           容器交叉编译（需要网络拉 apt 包与 rust-std）；Docker 镜像步骤见 scripts/docker-build.sh。
@@ -24,6 +27,7 @@ NO_TAG=0
 WITH_DOCKER=0
 WITH_SRC=0
 WITH_GH=0
+WITH_CI=0
 NOTES_ONLY=""
 while [ $# -gt 0 ]; do
   arg="$1"; shift || true
@@ -33,6 +37,7 @@ while [ $# -gt 0 ]; do
     --docker) WITH_DOCKER=1 ;;
     --src) WITH_SRC=1 ;;
     --gh-release) WITH_GH=1 ;;
+    --ci) WITH_CI=1 ;;
     --notes) NOTES_ONLY="${1:-}"; shift || true ;;
     -h|--help) awk 'NR==1{next} /^$/{exit} {sub(/^# ?/, ""); print}' "$0"; exit 0 ;;
     major|minor|patch) BUMP="$arg" ;;
@@ -90,6 +95,10 @@ if [ -n "$NOTES_ONLY" ]; then
 fi
 
 [ -n "$BUMP" ] || { echo "缺少版本参数（major|minor|patch|X.Y.Z；或 --notes <版本> 只生成 Release notes）" >&2; exit 2; }
+if [ "$WITH_CI" = "1" ] && [ "$NO_TAG" = "1" ]; then
+  echo "--ci 与 --no-tag 不能同时使用" >&2
+  exit 2
+fi
 
 CUR=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT/Cargo.toml")
 IFS=. read -r MJ MN PT <<< "$CUR"
@@ -114,7 +123,9 @@ if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/n
 fi
 
 # 2) 测试与 lint
-if [ "$SKIP_TESTS" != "1" ]; then
+if [ "$WITH_CI" = "1" ]; then
+  echo "[1/6] --ci：测试、clippy、构建、打包与发布交给 GitHub Actions（release.yml）"
+elif [ "$SKIP_TESTS" != "1" ]; then
   echo "[1/6] cargo test / clippy"
   cargo test --workspace
   cargo clippy --workspace --all-targets -- -D warnings
@@ -160,6 +171,14 @@ if [ "$NO_TAG" != "1" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-
   git tag -a "v$NEW" -m "Pagella v$NEW"
 else
   echo "[4/6] 跳过 git tag"
+fi
+
+if [ "$WITH_CI" = "1" ]; then
+  echo "[ci] 推送 main 与 tag v$NEW，交给 GitHub Actions Release workflow…"
+  git push origin HEAD "v$NEW"
+  echo "== 已推送 v$NEW：release.yml 将自动完成 测试→构建→打包→GitHub Release→镜像（GHCR；配了 Docker Hub secrets 时也推 Docker Hub）=="
+  echo "查看进度：gh run list --workflow=release.yml -L 3"
+  exit 0
 fi
 
 # 6) 构建与打包

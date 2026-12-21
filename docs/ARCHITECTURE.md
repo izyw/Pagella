@@ -62,7 +62,7 @@
 
 - `cargo build --release --bin pagella`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、`bash scripts/e2e.sh`（真实进程 + curl 冒烟，360 项断言）。
 - CI：`.github/workflows/ci.yml`（push main / PR 跑 clippy、单测、release 构建、e2e）；`.github/workflows/release.yml`（推 `v*` tag 或手动触发：测试 → 构建 x86_64 产物 → `pack.sh` 打二进制/源码包 → 生成 Release notes → 创建/更新 GitHub Release；配置 Docker Hub secrets 时构建推镜像）。
-- 发版工具：`scripts/release.sh`（一处输版本号：同步 `Cargo.toml`/`Cargo.lock`/`README.md`/`deploy/docker/dockerhub-pagella.md`、检查 `CHANGELOG.md` 段、打 tag；x86_64 主机本地构建，非 x86_64 自动用 `rust:1-bookworm` 容器交叉编译；`pack.sh` 打包；`--notes <版本>` 生成 `dist/RELEASE_NOTES-v<版本>.md`；`--docker` / `--gh-release` 可选）。
+- 发版工具：`scripts/release.sh`（一处输版本号：同步 `Cargo.toml`/`Cargo.lock`/`README.md`/`deploy/docker/dockerhub-pagella.md`、检查 `CHANGELOG.md` 段、打 tag；x86_64 主机本地构建，非 x86_64 自动用 `rust:1-bookworm` 容器交叉编译；`pack.sh` 打包；`--notes <版本>` 生成 `dist/RELEASE_NOTES-v<版本>.md`；`--docker` / `--gh-release` 可选；`--ci` 全自动发版——本地只 bump + commit + tag 并 `git push main vX`，其余交给 `release.yml`：测试 → 构建 → 打包 → GitHub Release → GHCR 镜像，配了 Docker Hub secrets 时同时推 Docker Hub）。
 - `scripts/pack.sh`：产出 `pagella-<版本>-linux-x86_64.tar.{xz,gz}` 与 `pagella-<版本>-src.tar.{xz,gz}` + `SHA256SUMS`。
 
 ## 文档地图

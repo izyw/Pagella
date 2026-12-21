@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: release-${{ github.event.inputs.tag || github.ref_name }}
@@ -75,10 +76,31 @@ jobs:
             fi
           fi
 
-      - name: Push Docker image (optional, needs DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets)
-        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+      - name: Build Docker image (no push)
         env:
           PAGELLA_DOCKER_BUILDKIT: "1"
+          PAGELLA_DOCKER_PUSH: "0"
+        run: bash scripts/docker-build.sh --no-push
+
+      - name: Push image to GHCR (ghcr.io, no secrets needed)
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag "pagella:$VER" "ghcr.io/${{ github.repository_owner }}/pagella:$VER"
+          docker tag "pagella:$VER" "ghcr.io/${{ github.repository_owner }}/pagella:latest"
+          docker push "ghcr.io/${{ github.repository_owner }}/pagella:$VER"
+          docker push "ghcr.io/${{ github.repository_owner }}/pagella:latest"
+
+      - name: Push image to Docker Hub (optional, needs DOCKERHUB_USERNAME / DOCKERHUB_TOKEN secrets)
+        if: ${{ env.DOCKERHUB_USERNAME != '' && env.DOCKERHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
-          PAGELLA_DOCKER_OWNER="$DOCKERHUB_USERNAME" bash scripts/docker-build.sh
+          docker tag "pagella:$VER" "$DOCKERHUB_USERNAME/pagella:$VER"
+          docker tag "pagella:$VER" "$DOCKERHUB_USERNAME/pagella:latest"
+          docker push "$DOCKERHUB_USERNAME/pagella:$VER"
+          docker push "$DOCKERHUB_USERNAME/pagella:latest"

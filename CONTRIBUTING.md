@@ -28,7 +28,7 @@ bash scripts/e2e.sh                        # end-to-end smoke test (real process
 
 CI (`.github/workflows/ci.yml`) runs the same commands on every push and pull request, so make sure they pass locally before opening a PR. `scripts/e2e.sh --docker` and `--oneclick` additionally exercise the Docker image and the one-command installers and are optional locally.
 
-Release builds are cross-compiled for `x86_64-unknown-linux-gnu`; see `scripts/release.sh` (version bump, CHANGELOG check, cross build, packaging, release notes, optional Docker image / GitHub release).
+Release builds are cross-compiled for `x86_64-unknown-linux-gnu`; see `scripts/release.sh` (version bump, CHANGELOG check, cross build, packaging, release notes, optional Docker image / GitHub release). For a fully automated release run `bash scripts/release.sh <version> --ci`: it bumps/commits/tags and pushes `main` + the tag, then GitHub Actions `release.yml` runs tests, builds and packs, publishes the GitHub Release and pushes container images (GHCR `ghcr.io/izyw/pagella`, plus Docker Hub when the `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets are configured).
 
 ## Code style
 
