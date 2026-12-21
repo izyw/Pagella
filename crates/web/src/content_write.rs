@@ -308,91 +308,19 @@ pub async fn content_write(
     // 图片宽高预留：块外预查本站媒体尺寸并备好回调，
     // 块内渲染时注入 render 的 thread-local，<img> 会带 width/height，
     // 浏览器据此算 aspect-ratio 避免 CLS。尺寸表在块外构造，避免借用冲突。
-    let media_size_map: std::collections::HashMap<String, (i64, i64)> = {
-        let mut m: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for part in text.split("/media/").skip(1) {
-            let rel: String = part.chars().take_while(|c| !matches!(c, ' ' | '"' | '\'' | ')' | ']' | '>' | '?' | '#')).collect();
-            if !rel.is_empty() && seen.insert(rel.clone()) {
-                let p1 = format!("/media/{rel}");
-                if let Ok(Some(mrow)) = repo::media_by_path(&st.db, &p1).await {
-                    m.insert(rel.clone(), (mrow.width, mrow.height));
-                } else if let Ok(Some(mrow)) = repo::media_by_path(&st.db, &rel).await {
-                    m.insert(rel.clone(), (mrow.width, mrow.height));
-                }
-                let _ = &rel;
-            }
-        }
-        m
-    };
-    let media_size_arc: std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync> = {
-        let m = std::sync::Arc::new(media_size_map);
-        std::sync::Arc::new(move |src: &str| {
-            let key = src.strip_prefix("/media/").unwrap_or(src);
-            m.get(key).copied()
-        })
-    };
-    let (rendered, warnings, links) = {
-    let rt = st.themes.runtime();
-    let fields_obj: Map<String, Value> = fields.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
-    let base_ctx = json!({
-        "site": {
-            "name": site_pre.get_or("site_name", "Pagella"),
-            "url": site_pre.get_or("site_url", ""),
-            "locale": site_pre.get_or("locale", "zh-CN"),
-        },
-        "post": {
-            "id": id,
-            "title": title,
-            "slug": slug,
-            "lang": d.lang,
-            "fields": fields_obj,
-        },
-        "page": {
-            "title": title,
-            "slug": slug,
-            "lang": d.lang,
-            "fields": fields_obj,
-        },
-        "fields": fields_obj,
-    });
-    let base_sc = base_ctx.clone();
-    let shortcode_cb = move |name: &str, args: &[String], kwargs: &Map<String, Value>, inner: &str, depth: u8| -> Option<String> {
-        let tpl = format!("shortcodes/{name}.html");
-        if !rt.has_template(&tpl) {
-            return None;
-        }
-        let mut ctx = base_sc.clone();
-        if let Some(o) = ctx.as_object_mut() {
-            o.insert("name".into(), Value::String(name.to_string()));
-            o.insert("args".into(), Value::Array(args.iter().map(|a| Value::String(a.clone())).collect()));
-            o.insert("kwargs".into(), Value::Object(kwargs.clone()));
-            o.insert("inner".into(), Value::String(inner.to_string()));
-            o.insert("depth".into(), Value::from(depth));
-        }
-        rt.render(&tpl, &ctx).ok()
-    };
-    let rt_hook = st.themes.runtime();
-    let hook_cb = move |kind: &str, ctx: &Map<String, Value>| -> Option<String> {
-        let tpl = format!("markup/render-{kind}.html");
-        if !rt_hook.has_template(&tpl) {
-            return None;
-        }
-        rt_hook.render(&tpl, &Value::Object(ctx.clone())).ok()
-    };
-    let refs_ref = &refs;
-    let resolve_cb = move |key: &str| -> Option<(i64, String)> { refs_ref.get(key.trim()).cloned() };
-    let hooks = RenderHooks {
-        base: base_ctx,
-        shortcode: Some(&shortcode_cb),
-        hook: Some(&hook_cb),
-        resolve_ref: Some(&resolve_cb),
-    };
-    pagella_render::set_media_size(Some(media_size_arc.clone()));
-    let rendered_inner = render_markdown_hooked(&text, &hooks);
-    pagella_render::set_media_size(None);
-    rendered_inner
-    };
+    let media_size_arc = build_media_size_lookup(st, &text).await;
+    let (rendered, warnings, links) = render_body_with_hooks(
+        st,
+        &d.lang,
+        id,
+        &title,
+        &slug,
+        &fields,
+        &site_pre,
+        &text,
+        &refs,
+        media_size_arc,
+    );
     let content_arg = json!({"post_id": id, "html": rendered.html}).to_string();
     let content_out = st.plugins.run_filter("filter.content", &st.db, &content_arg).await;
     // 审计 #6 补漏：插件输出入库前强制二次清洗（与 render_markdown_with 口径一致），
@@ -413,45 +341,7 @@ pub async fn content_write(
     let tz_perm = site.tz();
     let pattern_cur = site.get_or("permalink_pattern", "/{slug}/");
     // 分类与标签先落元数据：链接冲突校验要先知道本篇首个分类（按 sort_order, id 最小）的 slug。
-    let mut meta_ids: Vec<i64> = Vec::new();
-    let mut cat_metas: Vec<pagella_core::models::Meta> = Vec::new();
-    for name in &d.categories {
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if let Ok((mid, created)) = repo::meta_find_or_create_ex(&st.db, "category", name).await {
-            if created && st.plugins.has_hook("action.meta.created") {
-                let slug = repo::meta_by_id(&st.db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
-                let ev = json!({"type": "category", "id": mid, "name": name, "slug": slug, "parent_id": 0});
-                st.plugins.run_action("action.meta.created", &st.db, &ev.to_string()).await;
-            }
-            if let Ok(Some(m)) = repo::meta_by_id(&st.db, mid).await {
-                if !cat_metas.iter().any(|x| x.id == m.id) {
-                    cat_metas.push(m);
-                }
-            }
-            if !meta_ids.contains(&mid) {
-                meta_ids.push(mid);
-            }
-        }
-    }
-    for name in &d.tags {
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        if let Ok((mid, created)) = repo::meta_find_or_create_ex(&st.db, "tag", name).await {
-            if created && st.plugins.has_hook("action.meta.created") {
-                let slug = repo::meta_by_id(&st.db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
-                let ev = json!({"type": "tag", "id": mid, "name": name, "slug": slug, "parent_id": 0});
-                st.plugins.run_action("action.meta.created", &st.db, &ev.to_string()).await;
-            }
-            if !meta_ids.contains(&mid) {
-                meta_ids.push(mid);
-            }
-        }
-    }
+    let (meta_ids, cat_metas) = ensure_meta_terms(st, &d.categories, &d.tags).await;
     let first_cat_slug = cat_metas
         .iter()
         .min_by_key(|m| (m.sort_order, m.id))
@@ -468,58 +358,19 @@ pub async fn content_write(
         };
         pagella_core::permalink::permalink(&spec, &pattern_cur, tz_perm, &first_cat_slug)
     };
-    let old_url: Option<String> = match &existing {
-        Some(c) => {
-            let old_cat = repo::first_category_slugs(&st.db, &[c.id])
-                .await
-                .ok()
-                .and_then(|m| m.get(&c.id).cloned())
-                .unwrap_or_default();
-            Some(render_public::permalink(c, &site, &old_cat))
-        }
-        None => None,
-    };
+    let old_url: Option<String> = previous_permalink(st, existing.as_ref(), &site).await;
     // 增量静态路径需要「保存前」的分类/标签关联：set_rels 落库后旧集不可再取，
     // 故在此快照（更新才有；新建为空）。仅一次查询，且只在后续走增量分支时用。
     let old_rels_before_write: Vec<Meta> = match &existing {
         Some(c) => repo::rels_for_content(&st.db, c.id).await.unwrap_or_default(),
         None => Vec::new(),
     };
-    {
-        let links = repo::content_links_all(&st.db).await.unwrap_or_default();
-        let other_ids: Vec<i64> = links.iter().filter(|r| r.id != id).map(|r| r.id).collect();
-        if !other_ids.is_empty() {
-            let ocats = repo::first_category_slugs(&st.db, &other_ids).await.unwrap_or_default();
-            for r in links.iter().filter(|r| r.id != id) {
-                let oc = ocats.get(&r.id).map(String::as_str).unwrap_or("");
-                let ospec = pagella_core::permalink::LinkSpec {
-                    id: r.id,
-                    r#type: &r.r#type,
-                    slug: &r.slug,
-                    url_path: &r.url_path,
-                    created_at: r.created_at,
-                };
-                if pagella_core::permalink::permalink(&ospec, &pattern_cur, tz_perm, oc) == cand_url {
-                    return Err(WriteError::Invalid(format!(
-                        "链接 {cand_url} 已被《{}》占用，请修改自定义链接、slug 或分类。",
-                        r.title
-                    )));
-                }
-            }
-        }
-    }
+    assert_link_available(
+        st, id, kind, &slug, &url_path, created_at, &pattern_cur, tz_perm, &first_cat_slug,
+    )
+    .await?;
     // 更新前把旧版本存入修订历史（与最新一条修订内容相同则去重）。
-    if let Some(c) = &existing {
-        let old_fields: Vec<(String, String)> = repo::fields_for_content(&st.db, c.id)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|f| (f.name, f.value))
-            .collect();
-        if let Err(e) = repo::revision_snapshot(&st.db, c, &old_fields, actor_uid, NOTE_SAVE).await {
-            return Err(WriteError::Db(format!("保存修订历史失败：{e:#}")));
-        }
-    }
+    snapshot_previous_revision(st, existing.as_ref(), actor_uid).await?;
     let cid = if let Some(c) = &existing {
         let upd = repo::ContentUpdate {
             title: title.clone(),
@@ -625,27 +476,7 @@ pub async fn content_write(
         None => cand_url.clone(),
     };
     // 旧链接登记（A4）：链接变化时把旧的规范路径自动登记为 301 跳转，再并入作者手填的旧链接
-    {
-        let mut aliases: Vec<String> = repo::redirects_for_content(&st.db, cid).await.unwrap_or_default();
-        if let Some(old) = &old_url {
-            if old != &url_now && !aliases.iter().any(|a| a == old) {
-                aliases.push(old.clone());
-            }
-        }
-        for a in &d.aliases {
-            let a = a.trim();
-            if a.is_empty() || a == url_now {
-                continue;
-            }
-            let norm = if a.starts_with('/') { a.to_string() } else { format!("/{a}") };
-            if !aliases.iter().any(|x| x == &norm) {
-                aliases.push(norm);
-            }
-        }
-        if let Err(e) = repo::redirects_replace(&st.db, cid, &aliases).await {
-            return Err(WriteError::Db(format!("保存旧链接跳转失败：{e:#}")));
-        }
-    }
+    save_redirect_aliases(st, cid, old_url.as_deref(), &url_now, &d.aliases).await?;
     let payload = match &saved {
         Some(c) => json!({
             "id": cid, "title": title, "slug": slug, "url": url_now,
@@ -655,105 +486,26 @@ pub async fn content_write(
         None => json!({"id": cid, "title": title, "slug": slug, "status": status, "categories": cats, "tags": tags}),
     };
     let created = existing.is_none();
-    if created {
-        if status == "publish" {
-            st.plugins.run_action("action.post.published", &st.db, &payload.to_string()).await;
-        } else {
-            // 新建即为草稿/隐藏/待审：发状态流转事件，from = "none"
-            let ev = json!({
-                "post_id": cid, "type": kind, "from": "none", "to": status,
-                "actor_id": actor_uid, "actor_role": actor_role,
-            });
-            st.plugins.run_action("action.post.status_changed", &st.db, &ev.to_string()).await;
-        }
-    } else {
-        st.plugins.run_action("action.post.updated", &st.db, &payload.to_string()).await;
-        let old_status = existing.as_ref().map(|c| c.status.as_str()).unwrap_or("");
-        if old_status != status {
-            let ev = json!({
-                "post_id": cid, "type": kind, "from": old_status, "to": status,
-                "actor_id": actor_uid, "actor_role": actor_role,
-            });
-            st.plugins.run_action("action.post.status_changed", &st.db, &ev.to_string()).await;
-        }
-    }
+    let old_status = existing.as_ref().map(|c| c.status.as_str());
+    emit_saved_events(
+        st, created, old_status, cid, kind, status, &payload, actor_uid, actor_role,
+    )
+    .await;
     // 静态页失效（审计 #7 增量）：链接/可见性变化时轮换整目录 + 全站重建（轮换后目录为空，
     // 增量路径必然缺页，必须全量）；仅正文等内容变更走增量路径集合（5s 防抖队列）；
     // 拿不到路径上下文（如 saved 缺失/非文章纯草稿更新无受影响已发布页）回退全站。
     // 注：link_changed 本身也会走轮换分支（旧链接静态页随旧目录退休、跳转页由全量生成），
     // 故能进增量分支的已发布更新链接必然未变；纯函数里仍含 old_url 以覆盖语义完备性与单测。
-    let mut did_full_rebuild = false;
-    if let Some(c) = &saved {
-        let new_url = render_public::permalink(c, &site, render_public::first_category_slug(&rels));
-        let link_changed = old_url.as_deref() != Some(new_url.as_str());
-        let visible_changed = existing
-            .as_ref()
-            .map(|e| (e.status == "publish") != (c.status == "publish"))
-            .unwrap_or(c.status == "publish");
-        if link_changed || visible_changed {
-            let _ = static_pages::rotate_to_old(st);
-            st.spawn_static_rebuild();
-            did_full_rebuild = true;
-        } else {
-            // 增量：本篇新旧路径 + 首页/归档/年月 + 新旧分类标签第一页 + 相邻篇。
-            let is_post = c.r#type == "post";
-            let published = c.status == "publish";
-            // 旧关联快照在落库前已取（old_rels_before_write）：若旧集含新集没有的
-            // 分类/标签（本篇被移出），旧术语页第一页的卡片需刷新——增量集合已含
-            // 新旧并集（incremental_static_paths 并集语义），可覆盖该场景，无需全站。
-            let old_metas: &[Meta] = &old_rels_before_write;
-            let ym = if is_post {
-                let tz2 = site.tz();
-                let y = pagella_core::util::fmt_local(c.created_at, tz2, "%Y").parse::<i32>().unwrap_or(1970);
-                let m = pagella_core::util::fmt_local(c.created_at, tz2, "%m").parse::<u32>().unwrap_or(1);
-                Some((y, m))
-            } else {
-                None
-            };
-            let mut neighbor_urls: Vec<String> = Vec::new();
-            if is_post && published {
-                if let Ok((prev, next)) = repo::prev_next(&st.db, c.created_at, c.id).await {
-                    let mut pn: Vec<pagella_core::models::Content> = Vec::new();
-                    if let Some(p) = prev {
-                        pn.push(p);
-                    }
-                    if let Some(n) = next {
-                        pn.push(n);
-                    }
-                    if !pn.is_empty() {
-                        let pn_ids: Vec<i64> = pn.iter().map(|p| p.id).collect();
-                        let pn_cats = repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default();
-                        for p in &pn {
-                            let cat = pn_cats.get(&p.id).map(String::as_str).unwrap_or("");
-                            neighbor_urls.push(render_public::permalink(p, &site, cat));
-                        }
-                    }
-                }
-            }
-            let nrefs: Vec<&str> = neighbor_urls.iter().map(String::as_str).collect();
-            let paths = incremental_static_paths(
-                is_post,
-                published,
-                Some(new_url.as_str()),
-                old_url.as_deref(),
-                &rels,
-                old_metas,
-                ym,
-                &nrefs,
-            );
-            if paths.is_empty() {
-                // 纯草稿更新等无已发布受影响页：无需重建任何静态页（静态集合本就不含草稿）。
-                // 但为防路径计算遗漏导致陈旧，保守起见：非 publish 且无路径时不触发全站（无页可变）。
-            } else {
-                st.schedule_static_paths(paths);
-            }
-            did_full_rebuild = false;
-        }
-    }
-    if !did_full_rebuild && saved.is_none() {
-        // 保存后读回失败（极少）：无法确定受影响路径，回退全站重建保证一致性。
-        st.spawn_static_rebuild();
-    }
+    rebuild_after_save(
+        st,
+        saved.as_ref(),
+        existing.as_ref(),
+        old_url.as_deref(),
+        &old_rels_before_write,
+        &site,
+        &rels,
+    )
+    .await;
     let (author_id, created_ts, modified_ts) = match &saved {
         Some(c) => (c.author_id, c.created_at, c.modified_at),
         None => (if created { d.author_id } else { 0 }, created_at, t),
@@ -1099,6 +851,387 @@ fn trigram_set(s: &str) -> std::collections::HashSet<String> {
         set.insert(w.iter().collect::<String>());
     }
     set
+}
+
+async fn build_media_size_lookup(
+    st: &Arc<AppState>,
+    text: &str,
+) -> std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync> {
+    let mut m: std::collections::HashMap<String, (i64, i64)> = std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+for part in text.split("/media/").skip(1) {
+    let rel: String = part.chars().take_while(|c| !matches!(c, ' ' | '"' | '\'' | ')' | ']' | '>' | '?' | '#')).collect();
+    if !rel.is_empty() && seen.insert(rel.clone()) {
+        let p1 = format!("/media/{rel}");
+        if let Ok(Some(mrow)) = repo::media_by_path(&st.db, &p1).await {
+            m.insert(rel.clone(), (mrow.width, mrow.height));
+        } else if let Ok(Some(mrow)) = repo::media_by_path(&st.db, &rel).await {
+            m.insert(rel.clone(), (mrow.width, mrow.height));
+        }
+        let _ = &rel;
+    }
+}
+    let m = std::sync::Arc::new(m);
+    std::sync::Arc::new(move |src: &str| {
+        let key = src.strip_prefix("/media/").unwrap_or(src);
+        m.get(key).copied()
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_body_with_hooks(
+    st: &Arc<AppState>,
+    lang: &str,
+    id: i64,
+    title: &str,
+    slug: &str,
+    fields: &[(String, String)],
+    site_pre: &crate::SiteOptions,
+    text: &str,
+    refs: &std::collections::HashMap<String, (i64, String)>,
+    media_size_arc: std::sync::Arc<dyn Fn(&str) -> Option<(i64, i64)> + Send + Sync>,
+) -> (pagella_render::Rendered, Vec<String>, Vec<(i64, String)>) {
+let rt = st.themes.runtime();
+let fields_obj: Map<String, Value> = fields.iter().map(|(k, v)| (k.clone(), Value::String(v.clone()))).collect();
+let base_ctx = json!({
+    "site": {
+        "name": site_pre.get_or("site_name", "Pagella"),
+        "url": site_pre.get_or("site_url", ""),
+        "locale": site_pre.get_or("locale", "zh-CN"),
+    },
+    "post": {
+        "id": id,
+        "title": title,
+        "slug": slug,
+        "lang": lang,
+        "fields": fields_obj,
+    },
+    "page": {
+        "title": title,
+        "slug": slug,
+        "lang": lang,
+        "fields": fields_obj,
+    },
+    "fields": fields_obj,
+});
+let base_sc = base_ctx.clone();
+let shortcode_cb = move |name: &str, args: &[String], kwargs: &Map<String, Value>, inner: &str, depth: u8| -> Option<String> {
+    let tpl = format!("shortcodes/{name}.html");
+    if !rt.has_template(&tpl) {
+        return None;
+    }
+    let mut ctx = base_sc.clone();
+    if let Some(o) = ctx.as_object_mut() {
+        o.insert("name".into(), Value::String(name.to_string()));
+        o.insert("args".into(), Value::Array(args.iter().map(|a| Value::String(a.clone())).collect()));
+        o.insert("kwargs".into(), Value::Object(kwargs.clone()));
+        o.insert("inner".into(), Value::String(inner.to_string()));
+        o.insert("depth".into(), Value::from(depth));
+    }
+    rt.render(&tpl, &ctx).ok()
+};
+let rt_hook = st.themes.runtime();
+let hook_cb = move |kind: &str, ctx: &Map<String, Value>| -> Option<String> {
+    let tpl = format!("markup/render-{kind}.html");
+    if !rt_hook.has_template(&tpl) {
+        return None;
+    }
+    rt_hook.render(&tpl, &Value::Object(ctx.clone())).ok()
+};
+let refs_ref = refs;
+let resolve_cb = move |key: &str| -> Option<(i64, String)> { refs_ref.get(key.trim()).cloned() };
+let hooks = RenderHooks {
+    base: base_ctx,
+    shortcode: Some(&shortcode_cb),
+    hook: Some(&hook_cb),
+    resolve_ref: Some(&resolve_cb),
+};
+pagella_render::set_media_size(Some(media_size_arc.clone()));
+let rendered_inner = render_markdown_hooked(text, &hooks);
+pagella_render::set_media_size(None);
+rendered_inner
+}
+
+async fn ensure_meta_terms(
+    st: &Arc<AppState>,
+    categories: &[String],
+    tags: &[String],
+) -> (Vec<i64>, Vec<pagella_core::models::Meta>) {
+    let mut meta_ids: Vec<i64> = Vec::new();
+    let mut cat_metas: Vec<pagella_core::models::Meta> = Vec::new();
+for name in categories {
+    let name = name.trim();
+    if name.is_empty() {
+        continue;
+    }
+    if let Ok((mid, created)) = repo::meta_find_or_create_ex(&st.db, "category", name).await {
+        if created && st.plugins.has_hook("action.meta.created") {
+            let slug = repo::meta_by_id(&st.db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
+            let ev = json!({"type": "category", "id": mid, "name": name, "slug": slug, "parent_id": 0});
+            st.plugins.run_action("action.meta.created", &st.db, &ev.to_string()).await;
+        }
+        if let Ok(Some(m)) = repo::meta_by_id(&st.db, mid).await {
+            if !cat_metas.iter().any(|x| x.id == m.id) {
+                cat_metas.push(m);
+            }
+        }
+        if !meta_ids.contains(&mid) {
+            meta_ids.push(mid);
+        }
+    }
+}
+for name in tags {
+    let name = name.trim();
+    if name.is_empty() {
+        continue;
+    }
+    if let Ok((mid, created)) = repo::meta_find_or_create_ex(&st.db, "tag", name).await {
+        if created && st.plugins.has_hook("action.meta.created") {
+            let slug = repo::meta_by_id(&st.db, mid).await.ok().flatten().map(|m| m.slug).unwrap_or_default();
+            let ev = json!({"type": "tag", "id": mid, "name": name, "slug": slug, "parent_id": 0});
+            st.plugins.run_action("action.meta.created", &st.db, &ev.to_string()).await;
+        }
+        if !meta_ids.contains(&mid) {
+            meta_ids.push(mid);
+        }
+    }
+}
+    (meta_ids, cat_metas)
+}
+
+async fn previous_permalink(
+    st: &Arc<AppState>,
+    existing: Option<&pagella_core::models::Content>,
+    site: &crate::SiteOptions,
+) -> Option<String> {
+    match existing {
+        Some(c) => {
+            let old_cat = repo::first_category_slugs(&st.db, &[c.id])
+                .await
+                .ok()
+                .and_then(|m| m.get(&c.id).cloned())
+                .unwrap_or_default();
+            Some(render_public::permalink(c, site, &old_cat))
+        }
+        None => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_link_available(
+    st: &Arc<AppState>,
+    id: i64,
+    kind: &str,
+    slug: &str,
+    url_path: &str,
+    created_at: i64,
+    pattern_cur: &str,
+    tz_perm: chrono_tz::Tz,
+    first_cat_slug: &str,
+) -> Result<(), WriteError> {
+    let spec = pagella_core::permalink::LinkSpec {
+        id,
+        r#type: kind,
+        slug,
+        url_path,
+        created_at,
+    };
+    let cand_url = pagella_core::permalink::permalink(&spec, pattern_cur, tz_perm, first_cat_slug);
+let links = repo::content_links_all(&st.db).await.unwrap_or_default();
+let other_ids: Vec<i64> = links.iter().filter(|r| r.id != id).map(|r| r.id).collect();
+if !other_ids.is_empty() {
+    let ocats = repo::first_category_slugs(&st.db, &other_ids).await.unwrap_or_default();
+    for r in links.iter().filter(|r| r.id != id) {
+        let oc = ocats.get(&r.id).map(String::as_str).unwrap_or("");
+        let ospec = pagella_core::permalink::LinkSpec {
+            id: r.id,
+            r#type: &r.r#type,
+            slug: &r.slug,
+            url_path: &r.url_path,
+            created_at: r.created_at,
+        };
+        if pagella_core::permalink::permalink(&ospec, pattern_cur, tz_perm, oc) == cand_url {
+            return Err(WriteError::Invalid(format!(
+                "链接 {cand_url} 已被《{}》占用，请修改自定义链接、slug 或分类。",
+                r.title
+            )));
+        }
+    }
+}
+    Ok(())
+}
+
+async fn snapshot_previous_revision(
+    st: &Arc<AppState>,
+    existing: Option<&pagella_core::models::Content>,
+    actor_uid: i64,
+) -> Result<(), WriteError> {
+    if let Some(c) = existing {
+let old_fields: Vec<(String, String)> = repo::fields_for_content(&st.db, c.id)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|f| (f.name, f.value))
+    .collect();
+if let Err(e) = repo::revision_snapshot(&st.db, c, &old_fields, actor_uid, NOTE_SAVE).await {
+    return Err(WriteError::Db(format!("保存修订历史失败：{e:#}")));
+}
+    }
+    Ok(())
+}
+
+async fn save_redirect_aliases(
+    st: &Arc<AppState>,
+    cid: i64,
+    old_url: Option<&str>,
+    url_now: &str,
+    aliases_in: &[String],
+) -> Result<(), WriteError> {
+let mut aliases: Vec<String> = repo::redirects_for_content(&st.db, cid).await.unwrap_or_default();
+if let Some(old) = old_url {
+    if old != url_now && !aliases.iter().any(|a| a.as_str() == old) {
+        aliases.push(old.to_string());
+    }
+}
+for a in aliases_in {
+    let a = a.trim();
+    if a.is_empty() || a == url_now {
+        continue;
+    }
+    let norm = if a.starts_with('/') { a.to_string() } else { format!("/{a}") };
+    if !aliases.iter().any(|x| x == &norm) {
+        aliases.push(norm);
+    }
+}
+if let Err(e) = repo::redirects_replace(&st.db, cid, &aliases).await {
+    return Err(WriteError::Db(format!("保存旧链接跳转失败：{e:#}")));
+}
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_saved_events(
+    st: &Arc<AppState>,
+    created: bool,
+    old_status: Option<&str>,
+    cid: i64,
+    kind: &str,
+    status: &str,
+    payload: &Value,
+    actor_uid: i64,
+    actor_role: &str,
+) {
+    if created {
+        if status == "publish" {
+            st.plugins
+                .run_action("action.post.published", &st.db, &payload.to_string())
+                .await;
+        } else {
+            let ev = json!({
+                "post_id": cid, "type": kind, "from": "none", "to": status,
+                "actor_id": actor_uid, "actor_role": actor_role,
+            });
+            st.plugins
+                .run_action("action.post.status_changed", &st.db, &ev.to_string())
+                .await;
+        }
+    } else {
+        st.plugins
+            .run_action("action.post.updated", &st.db, &payload.to_string())
+            .await;
+        let old_status = old_status.unwrap_or("");
+        if old_status != status {
+            let ev = json!({
+                "post_id": cid, "type": kind, "from": old_status, "to": status,
+                "actor_id": actor_uid, "actor_role": actor_role,
+            });
+            st.plugins
+                .run_action("action.post.status_changed", &st.db, &ev.to_string())
+                .await;
+        }
+    }
+}
+
+async fn rebuild_after_save(
+    st: &Arc<AppState>,
+    saved: Option<&pagella_core::models::Content>,
+    existing: Option<&pagella_core::models::Content>,
+    old_url: Option<&str>,
+    old_rels_before_write: &[Meta],
+    site: &crate::SiteOptions,
+    rels: &[Meta],
+) {
+let mut did_full_rebuild = false;
+if let Some(c) = saved {
+    let new_url = render_public::permalink(c, site, render_public::first_category_slug(rels));
+    let link_changed = old_url != Some(new_url.as_str());
+    let visible_changed = existing
+        .map(|e| (e.status == "publish") != (c.status == "publish"))
+        .unwrap_or(c.status == "publish");
+    if link_changed || visible_changed {
+        let _ = static_pages::rotate_to_old(st);
+        st.spawn_static_rebuild();
+        did_full_rebuild = true;
+    } else {
+        // 增量：本篇新旧路径 + 首页/归档/年月 + 新旧分类标签第一页 + 相邻篇。
+        let is_post = c.r#type == "post";
+        let published = c.status == "publish";
+        // 旧关联快照在落库前已取（old_rels_before_write）：若旧集含新集没有的
+        // 分类/标签（本篇被移出），旧术语页第一页的卡片需刷新——增量集合已含
+        // 新旧并集（incremental_static_paths 并集语义），可覆盖该场景，无需全站。
+        let old_metas: &[Meta] = old_rels_before_write;
+        let ym = if is_post {
+            let tz2 = site.tz();
+            let y = pagella_core::util::fmt_local(c.created_at, tz2, "%Y").parse::<i32>().unwrap_or(1970);
+            let m = pagella_core::util::fmt_local(c.created_at, tz2, "%m").parse::<u32>().unwrap_or(1);
+            Some((y, m))
+        } else {
+            None
+        };
+        let mut neighbor_urls: Vec<String> = Vec::new();
+        if is_post && published {
+            if let Ok((prev, next)) = repo::prev_next(&st.db, c.created_at, c.id).await {
+                let mut pn: Vec<pagella_core::models::Content> = Vec::new();
+                if let Some(p) = prev {
+                    pn.push(p);
+                }
+                if let Some(n) = next {
+                    pn.push(n);
+                }
+                if !pn.is_empty() {
+                    let pn_ids: Vec<i64> = pn.iter().map(|p| p.id).collect();
+                    let pn_cats = repo::first_category_slugs(&st.db, &pn_ids).await.unwrap_or_default();
+                    for p in &pn {
+                        let cat = pn_cats.get(&p.id).map(String::as_str).unwrap_or("");
+                        neighbor_urls.push(render_public::permalink(p, site, cat));
+                    }
+                }
+            }
+        }
+        let nrefs: Vec<&str> = neighbor_urls.iter().map(String::as_str).collect();
+        let paths = incremental_static_paths(
+            is_post,
+            published,
+            Some(new_url.as_str()),
+            old_url,
+            rels,
+            old_metas,
+            ym,
+            &nrefs,
+        );
+        if paths.is_empty() {
+            // 纯草稿更新等无已发布受影响页：无需重建任何静态页（静态集合本就不含草稿）。
+            // 但为防路径计算遗漏导致陈旧，保守起见：非 publish 且无路径时不触发全站（无页可变）。
+        } else {
+            st.schedule_static_paths(paths);
+        }
+        did_full_rebuild = false;
+    }
+}
+if !did_full_rebuild && saved.is_none() {
+    // 保存后读回失败（极少）：无法确定受影响路径，回退全站重建保证一致性。
+    st.spawn_static_rebuild();
+}
 }
 
 #[cfg(test)]
