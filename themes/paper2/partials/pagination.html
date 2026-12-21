@@ -1,7 +1,13 @@
 {% if pagination and pagination.total_pages > 1 %}
 <nav class="pagination" aria-label="分页">
-  {% if pagination.prev_url %}<a class="prev" href="{{ pagination.prev_url }}" rel="prev">← 较新</a>{% else %}<span class="prev off" aria-disabled="true">← 较新</span>{% endif %}
-  <span class="pos">第 {{ pagination.page }} / {{ pagination.total_pages }} 页</span>
-  {% if pagination.next_url %}<a class="next" href="{{ pagination.next_url }}" rel="next">较旧 →</a>{% else %}<span class="next off" aria-disabled="true">较旧 →</span>{% endif %}
+  {% if pagination.prev_url %}<a class="pg-btn" href="{{ pagination.prev_url }}" rel="prev"><span aria-hidden="true">←</span><span>上一页</span></a>{% else %}<span class="pg-btn is-off" aria-disabled="true"><span aria-hidden="true">←</span><span>上一页</span></span>{% endif %}
+  <ul class="pg-nums">
+    {% if pagination.page > 3 and pagination.first_url %}<li><a class="pg-num" href="{{ pagination.first_url }}">1</a></li><li><span class="pg-dots" aria-hidden="true">…</span></li>{% endif %}
+    {% for it in pagination.items %}
+    <li>{% if it.current %}<span class="pg-num is-current" aria-current="page">{{ it.n }}</span>{% else %}<a class="pg-num" href="{{ it.url }}">{{ it.n }}</a>{% endif %}</li>
+    {% endfor %}
+    {% if pagination.total_pages - pagination.page > 2 and pagination.last_url %}<li><span class="pg-dots" aria-hidden="true">…</span></li><li><a class="pg-num" href="{{ pagination.last_url }}">{{ pagination.total_pages }}</a></li>{% endif %}
+  </ul>
+  {% if pagination.next_url %}<a class="pg-btn" href="{{ pagination.next_url }}" rel="next"><span>下一页</span><span aria-hidden="true">→</span></a>{% else %}<span class="pg-btn is-off" aria-disabled="true"><span>下一页</span><span aria-hidden="true">→</span></span>{% endif %}
 </nav>
 {% endif %}

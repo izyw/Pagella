@@ -40,7 +40,7 @@ mod ext;
 
 pub use ext::{
     extract_sections, RenderHooks, MAX_SHORTCODES_PER_DOC, MAX_SHORTCODE_DEPTH,
-    chunk_story,
+    chunk_story, unwrap_story,
 };
 
 fn syntax_set() -> &'static SyntaxSet {
@@ -779,6 +779,19 @@ mod tests {
         let r = render_markdown("# T\n\nintro\n\n## A\n\naaa\n\n## B\n\nbbb\n");
         assert_eq!(r.html.matches("<div class=\"story\">").count(), 2, "{}", r.html);
         assert!(r.html.contains("intro"), "{}", r.html);
+    }
+
+    #[test]
+    fn story_chunking_is_idempotent() {
+        let r = render_markdown("intro\n\n## A\n\naaa\n\n## B\n\nbbb\n");
+        let again = chunk_story(&r.html);
+        assert_eq!(r.html, again, "re-chunk 不应改变已分块 HTML");
+        assert_eq!(again.matches("<div class=\"story\">").count(), 2, "{}", again);
+        assert_eq!(
+            again.matches("<div").count(),
+            again.matches("</div>").count(),
+            "div 开闭必须配平: {}", again
+        );
     }
 
     #[test]

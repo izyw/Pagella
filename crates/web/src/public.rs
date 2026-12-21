@@ -164,6 +164,10 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
                 return comment_post(st, req, cid).await;
             }
         }
+        // RUM 样本上报（主题用 sendBeacon 在 pagehide 时发一次；端点永远 204）
+        if req.uri().path() == "/_rum" {
+            return crate::rum::rum_post(st, req).await;
+        }
         return text_response(StatusCode::METHOD_NOT_ALLOWED, "405 Method Not Allowed");
     }
     if method != Method::GET && method != Method::HEAD {
@@ -1076,6 +1080,7 @@ fn comment_static_paths(
     if content.r#type == "post" {
         out.push("/".to_string());
         out.push("/archives/".to_string());
+        out.push("/tags/".to_string());
         let tz = site.tz();
         let y = pagella_core::util::fmt_local(content.created_at, tz, "%Y");
         let m = pagella_core::util::fmt_local(content.created_at, tz, "%m");

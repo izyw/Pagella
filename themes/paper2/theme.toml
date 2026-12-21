@@ -1,67 +1,102 @@
 slug = "paper2"
 name = "Paper 2"
-version = "1.0.0"
+version = "2.0.0"
 api = 1
 author = "Pagella"
-description = "骨架皮肤（纸与墨）：单栏/双栏可切换、版心与字号可调；首屏内联关键样式、悬停预渲染 + 空闲预取、服务工作线程回访秒开。适合在此地基上二次换肤。"
+description = "Paper 2：双栏文章流与悬浮侧栏、系统字体零外部请求、容器查询响应式；两枚小体积 CSS + 渐进增强脚本，首图预加载、图片骨架与懒加载、三态外观切换。"
 parent = ""
 
 [[settings]]
-key = "layout_mode"
-type = "select"
-label = "布局模式"
-default = "single"
-options = [
-  { value = "single", label = "单栏（居中阅读）" },
-  { value = "double", label = "双栏（含右侧栏）" },
-]
-description = "单栏适合长文阅读；双栏在宽屏显示右侧栏（菜单、搜索、小工具），窄屏自动回落单栏。"
+key = "author_name"
+type = "text"
+label = "侧栏作者名"
+default = "站长"
 
 [[settings]]
-key = "accent"
-type = "color"
-label = "强调色（印泥）"
-default = "#b03a2e"
-description = "链接、焦点与印章色。留空或默认时为朱砂；可填任意十六进制颜色，暗色模式自动提亮。"
+key = "author_bio"
+type = "text"
+label = "侧栏签名"
+default = "写点值得留下的东西。"
 
 [[settings]]
-key = "measure"
-type = "select"
-label = "版心宽度"
-default = "1020"
-options = [
-  { value = "760", label = "窄（760px，专注阅读）" },
-  { value = "1020", label = "标准（1020px）" },
-  { value = "1240", label = "宽（1240px）" },
-]
-description = "控制正文与列表的容器最大宽度。"
+key = "author_avatar"
+type = "text"
+label = "头像地址"
+default = ""
+description = "站内图片路径，例如 /media/avatar.png；留空时显示作者名首字。"
 
 [[settings]]
-key = "font_scale"
-type = "select"
-label = "正文字号"
-default = "100"
-options = [
-  { value = "94", label = "小（94%）" },
-  { value = "100", label = "标准（100%）" },
-  { value = "106", label = "大（106%）" },
-]
-description = "按比例缩放基础字号，行高与间距同步适配。"
+key = "author_url"
+type = "text"
+label = "外链按钮地址"
+default = ""
+description = "侧栏作者卡第二个按钮的链接，例如个人主页；留空时不显示该按钮。"
 
 [[settings]]
-key = "show_author"
+key = "author_url_label"
+type = "text"
+label = "外链按钮文字"
+default = ""
+
+[[settings]]
+key = "license_name"
+type = "text"
+label = "文章许可协议"
+default = "CC BY-NC-SA 4.0"
+
+[[settings]]
+key = "license_url"
+type = "url"
+label = "许可协议链接"
+default = "https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh"
+
+[[settings]]
+key = "copyright_note"
+type = "text"
+label = "文末版权声明"
+default = "转载或引用本文时请遵守许可协议，注明出处、不得用于商业用途！"
+
+[[settings]]
+key = "hot_searches"
+type = "text"
+label = "搜索页热搜词"
+default = "DNS,Go,Rust,代理,网络,性能优化,前端,macOS"
+description = "用英文逗号分隔；留空则隐藏热搜词区块。"
+
+[[settings]]
+key = "sponsor_text"
+type = "text"
+label = "文末支持说明"
+default = ""
+description = "留空则隐藏文末的粉色支持卡片。"
+
+[[settings]]
+key = "sponsor_label1"
+type = "text"
+label = "支持按钮 1 文字"
+default = ""
+
+[[settings]]
+key = "sponsor_url1"
+type = "url"
+label = "支持按钮 1 链接"
+default = ""
+
+[[settings]]
+key = "sponsor_label2"
+type = "text"
+label = "支持按钮 2 文字"
+default = ""
+
+[[settings]]
+key = "sponsor_url2"
+type = "url"
+label = "支持按钮 2 链接"
+default = ""
+
+[[settings]]
+key = "rum_enabled"
 type = "bool"
-label = "文章页显示作者"
-default = false
-
-[[settings]]
-key = "show_toc"
-type = "bool"
-label = "文章页显示目录"
+label = "收集真实用户性能样本（RUM）"
 default = true
-
-[[settings]]
-key = "dark_mode"
-type = "bool"
-label = "显示明暗切换"
-default = true
+description = "开启后访客浏览器会在离开页面时用 sendBeacon 匿名上报一次 Navigation Timing 分阶段耗时（仅路径与毫秒数，无 Cookie），供管理员通过 GET /api/v1/rum/summary 查看分位聚合；关闭后不再采集。"

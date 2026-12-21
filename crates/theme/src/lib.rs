@@ -23,6 +23,8 @@ use pagella_core::util::{
 use pagella_core::version::THEME_API;
 use pagella_render::{excerpt_from_html, render_markdown, strip_html};
 
+mod html_min;
+
 /// 主题模板文件白名单后缀。
 pub const EDITABLE_EXTS: &[&str] = &["html", "j2", "css", "js", "json", "svg"];
 /// 在线编辑单文件上限 256KB。
@@ -337,6 +339,7 @@ impl ThemeRuntime {
             .get_template(template)
             .with_context(|| format!("找不到模板 {template}"))?;
         tmpl.render(ctx)
+            .map(|h| html_min::minify(&h))
             .with_context(|| format!("渲染模板 {template} 失败"))
     }
 
@@ -347,10 +350,12 @@ impl ThemeRuntime {
         match self.env.get_template(template) {
             Ok(tmpl) => tmpl
                 .render(ctx)
+                .map(|h| html_min::minify(&h))
                 .with_context(|| format!("渲染模板 {template} 失败")),
             Err(_) => self
                 .env
                 .render_str(fallback, ctx)
+                .map(|h| html_min::minify(&h))
                 .with_context(|| format!("渲染兜底模板 {template} 失败")),
         }
     }
@@ -844,6 +849,13 @@ impl ThemeEngine {
             let conv = backend_value_args.clone();
             env.add_function("get_user", move |args: minijinja::Value| -> Result<minijinja::Value, minijinja::Error> {
                 call("get_user", conv(&args))
+            });
+        }
+        {
+            // site_stats()：站点统计（已发布文章数、分类/标签数、总字符数）
+            let call = make_backend_call.clone();
+            env.add_function("site_stats", move || -> Result<minijinja::Value, minijinja::Error> {
+                call("site_stats", serde_json::json!({}))
             });
         }
         {

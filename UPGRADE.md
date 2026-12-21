@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.14 → 0.9.15：Paper 2 全新主题 + HTML 压缩 + RUM（数据库迁移 schema 9 → 10）
+
+本节对应 0.9.15（schema **9 → 10**）。**有数据库迁移**：启动时自动新建 `rum_samples` 表（只增不改、幂等）；建议升级前先 `pagella backup`。
+
+- **Paper 2 主题完全重做**：新模板、CSS、JS（对齐 blog.skk.moe 现代版；含 `/tags/` 标签云总览页、归档时间线、三态外观菜单、目录滚动高亮与移动端抽屉）。主题文件随镜像内置更新；**如果你曾把旧 Paper 2 拷到 `resources/themes/paper2/`**，请用新版覆盖，否则资源目录里的旧文件会盖住内置新版（主题设置键已换新，旧键忽略；可用 `pagella theme check paper2` 校验）。
+- **HTML 压缩**：渲染出口保守压缩（`pre`/`code`/`script` 等原样保留），首页约省 30% 字节。
+- **RUM**：`POST /_rum` + `GET /api/v1/rum/summary?days=7`（管理员）；主题设置 `rum_enabled` 默认开，不想采集可在主题设置关闭。
+- **修复**：`chunk_story` 重复调用叠加 `</div>` 导致文章页 DOM 错位的问题（幂等化 + 回归测试）。
+- **操作**：替换二进制/拉新镜像并重启 → 确认启动日志 schema 迁移成功 → `pagella cache rebuild` 重建静态页 → 浏览器刷新应看到全新 Paper 2 样式（静态资源 URL 带新 hash）。
+
 ## 0.9.13 → 0.9.14：页脚署名固定（无数据库迁移）
 
 本节对应 0.9.14（schema 仍为 **9**）。**无数据库迁移**，替换二进制或拉取新镜像并重启即可；建议重启后重建一次静态页。

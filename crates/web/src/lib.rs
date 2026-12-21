@@ -16,6 +16,7 @@ pub mod media;
 pub mod notify;
 pub mod public;
 pub mod render_public;
+pub mod rum;
 pub mod site_ext;
 pub mod static_pages;
 pub mod webauthn;

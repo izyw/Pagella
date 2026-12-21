@@ -2,6 +2,19 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.15] - 2026-12-21
+
+**Paper 2 全新主题（对标 blog.skk.moe 现代版）+ HTML 压缩 + RUM 性能观测（数据库迁移 schema 9 → 10）**
+
+- **Paper 2 完全重做**：新模板、样式与脚本。设计语言与版式数值对齐 blog.skk.moe（米白纸面 / 近黑暗色双主题、系统字体零外部请求、容器查询断点 1000/719px、双栏文章流 + 悬浮侧栏 + 作者卡 + 目录/相关文章、归档时间线、标签云总览页 `/tags/` 支持按数量/按名称排序、搜索页热词与标签云、404、评论区与表单）；主题设置项重写（作者名/签名/头像/外链按钮/许可协议/版权声明/热搜词/赞助文案/`rum_enabled`）。
+- **首屏与加载策略**：tokens/paper 两枚 CSS 经 clean-css 压缩（min 后 gzip 约 1.6KB + 5.3KB；源文件保留）、`theme.min.js`（esbuild）；脚本用 `preload as=script` + 动态插入 `async` 加载；首图 `preload` + `fetchpriority=high`；图片骨架宽高比容器 + 灰底，`load` 后等 `decode()` 完成才撤（不透明淡入、不推迟 LCP）。
+- **CLS 防护**：主内容布局改用 CSS Grid 固定列 + 0 高占位项 `.sb-hold`，避免浏览器分片解析 HTML 时主列先铺满整行再回缩。
+- **HTML 压缩**：模板渲染出口统一走保守档压缩（折叠普通文本节点空白、删注释；`pre/textarea/script/style/code/kbd/samp` 字节级原样保留，`a <b>` 行内间距不粘连）。
+- **RUM 真实用户性能监测**：公开端点 `POST /_rum`（每 IP 120/分、≤2KB、非法静默 204，只存路径与毫秒数）；`GET /api/v1/rum/summary?days=7`（管理员令牌）返回 TTFB/FCP/DCL/Load 的 count/p50/p75/p95 与 top_paths。主题设置 `rum_enabled`（默认开）控制前端 `sendBeacon` 上报；样本保留 30 天。
+- **主题数据与路由补齐**：`site_stats` 主题函数（文章/分类/标签/总字数）、`theme_card` 增加 `cover`/`cover_url`/`word_count`、全站标签页路由 `/tags/`（`Route::Tags`，主题提供 `tags.html` 时启用）、分页 `first_url`/`last_url`（模板可渲染 `1 … N`）。
+- **修复**：`chunk_story` 在写路径被重复调用时（`content_write.rs` / `import.rs` 先拆旧包裹的写法有误）每块多输出一个 `</div>`，解析后 `</article>` 提前关闭导致文章页 DOM 错位（桌面侧栏掉出主容器、页面偏宽 8px）。新增 `unwrap_story()` 按 div 嵌套配对拆包并让 `chunk_story` 幂等，附回归测试 `story_chunking_is_idempotent`。
+- **数据库**：schema 10，新增 `rum_samples` 表（只增不改，启动时自动迁移）。
+
 ## [0.9.14] - 2026-12-20
 
 **页脚署名收归程序所有（无数据库迁移：schema 仍为 9）**

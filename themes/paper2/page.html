@@ -1,16 +1,9 @@
 {% extends "layout.html" %}
-{% set defer_css = "post.css" %}
-{% block extra_css %}{% include "partials/defer_css.html" %}{% endblock %}
-{% block main_class %}article-layout{% endblock %}
 {% block content %}
-<article>
-  <h1 class="article-title">{{ post.title }}</h1>
-  {% if post.modified_at %}
-  <p class="article-meta">
-    <time datetime="{{ post.modified_at|date('%Y-%m-%dT%H:%M:%S') }}">更新于 {{ post.modified_at|date("%Y-%m-%d") }}</time>
-  </p>
-  {% endif %}
-  <div class="prose">{{ post.html|safe }}</div>
+<article class="post">
+  <header class="post-head">
+    <h1 class="post-title">{{ post.title }}</h1>
+  </header>
+  <section class="prose">{{ post.html|safe }}</section>
 </article>
 {% endblock %}
-{% block scripts %}<script src="{{ 'post.js'|asset }}" async></script>{% endblock %}

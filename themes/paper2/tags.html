@@ -1,0 +1,17 @@
+{% extends "layout.html" %}
+{% block content %}
+<h1 class="sr-only">{{ site.name }} · 标签</h1>
+<div class="tags-head">
+  <div>
+    <h2 class="ph-title">标签</h2>
+    <div class="ph-sub">{{ tag_total }} 个标签</div>
+  </div>
+  <div class="seg" role="group" aria-label="排序">
+    <button type="button" aria-pressed="true" data-tag-sort="count">按数量</button>
+    <button type="button" aria-pressed="false" data-tag-sort="name">按名称</button>
+  </div>
+</div>
+<div class="tag-cloud">
+  {% for t in tags %}<a class="tag-chip{% if loop.index <= 8 %} is-top{% endif %}" href="{{ t.url }}" data-count="{{ t.count }}" data-name="{{ t.name }}"><span>{{ t.name }}</span><span class="n">{{ t.count }}</span></a>{% endfor %}
+</div>
+{% endblock %}

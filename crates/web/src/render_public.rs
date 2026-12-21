@@ -43,6 +43,8 @@ pub enum Route {
     /// 自定义内容类型单篇（`/<base>/<slug>/`）。
     Single { kind: String, slug: String },
     Archives { page: u32 },
+    /// 全站标签云（`/tags/`；仅当主题提供 `tags.html` 模板时渲染）。
+    Tags,
     Year { year: i32, page: u32 },
     Month { year: i32, month: u32, page: u32 },
     Search { q: String, page: u32, cat: String, tag: String, year: i32 },
@@ -118,6 +120,7 @@ impl Route {
                 slug: (*slug).to_string(),
                 page: parse_page_no(n)?,
             },
+            ["tags"] => Route::Tags,
             ["archives"] => Route::Archives { page: 1 },
             ["archives", "page", n] => Route::Archives {
                 page: parse_page_no(n)?,
@@ -241,6 +244,7 @@ impl Route {
                 let base = site_ext::type_base(kind).unwrap_or_else(|| kind.clone());
                 write!(out, "/{base}/{slug}/")
             }
+            Route::Tags => out.write_str("/tags/"),
             Route::Archives { page } => {
                 if *page <= 1 {
                     out.write_str("/archives/")
@@ -285,6 +289,7 @@ impl Route {
             | Route::TypeArchive { page, .. }
             | Route::TaxTerm { page, .. } => *page <= 1,
             Route::Single { .. } => true,
+            Route::Tags => true,
             Route::Archives { page } | Route::Year { page, .. } | Route::Month { page, .. } => {
                 *page <= 1
             }
@@ -506,10 +511,39 @@ fn card(c: &Content, metas: &[Meta], site: &crate::SiteOptions) -> Value {
         "views": c.views,
         "sticky": c.sticky != 0,
         "allow_comment": c.allow_comment != 0,
+        "word_count": crate::site_ext::count_words(&c.text),
         "metas": metas.iter().map(meta_json).collect::<Vec<_>>(),
         "categories": cats,
         "tags": tags,
     })
+}
+
+/// 为列表卡片批量补充封面（`cover` / `cover_url`）：一次 IN 查询取齐媒体路径，避免逐卡查库。
+/// `card()` 是同步热路径，本身不查库；所有列表出口在拿到卡片数组后调用本函数。
+async fn attach_card_covers(
+    st: &AppState,
+    cards: &mut [Value],
+    posts: &[Content],
+    site: &crate::SiteOptions,
+) {
+    if cards.is_empty() {
+        return;
+    }
+    let ids: Vec<i64> = posts
+        .iter()
+        .filter_map(|p| p.cover_media_id.filter(|i| *i > 0))
+        .collect();
+    let media = repo::media_paths_by_ids(&st.db, &ids).await.unwrap_or_default();
+    let base = site.site_url_trimmed();
+    for (cardv, p) in cards.iter_mut().zip(posts.iter()) {
+        let Some(obj) = cardv.as_object_mut() else { continue };
+        if let Some(mid) = p.cover_media_id.filter(|i| *i > 0) {
+            if let Some(path) = media.get(&mid) {
+                obj.insert("cover".into(), json!(format!("/media/{path}")));
+                obj.insert("cover_url".into(), json!(format!("{base}/media/{path}")));
+            }
+        }
+    }
 }
 
 fn pagination(page: u32, per_page: i64, total: i64, base: &str, query_suffix: &str) -> Value {
@@ -538,6 +572,8 @@ fn pagination(page: u32, per_page: i64, total: i64, base: &str, query_suffix: &s
         "total_pages": total_pages,
         "total": total,
         "base": base,
+        "first_url": url_for(1),
+        "last_url": url_for(total_pages),
         "prev_url": if page > 1 { Some(url_for(page - 1)) } else { None::<String> },
         "next_url": if page < total_pages { Some(url_for(page + 1)) } else { None::<String> },
         "items": items,
@@ -650,6 +686,7 @@ pub fn route_cache_bucket(route: &Route) -> CacheBucket {
         | Route::Author { .. }
         | Route::TypeArchive { .. }
         | Route::TaxTerm { .. }
+        | Route::Tags
         | Route::Archives { .. }
         | Route::Year { .. }
         | Route::Month { .. } => CacheBucket::List,
@@ -674,6 +711,7 @@ fn write_cache_variant(st: &AppState, route: &Route, out: &mut impl std::fmt::Wr
         | Route::Author { .. }
         | Route::TypeArchive { .. }
         | Route::TaxTerm { .. }
+        | Route::Tags
         | Route::Archives { .. }
         | Route::Year { .. }
         | Route::Month { .. } => {
@@ -952,6 +990,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
         Route::Author { .. } => "author",
         Route::TypeArchive { .. } | Route::TaxTerm { .. } => "archive",
         Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
+        Route::Tags => "tags",
         Route::Single { .. } => "post",
         Route::Search { .. } => "search",
         Route::NotFound => "404",
@@ -1023,10 +1062,11 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             let posts = repo::list_published_q(&st.db, "post", &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
-            let cards: Vec<Value> = posts
+            let mut cards: Vec<Value> = posts
                 .iter()
                 .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
                 .collect();
+            attach_card_covers(st, &mut cards, &posts, &site).await;
             let ctx = base_ctx(
                 json!({"kind": "home", "title": site.get_or("site_name", "Pagella"), "page_no": page_no, "base_url": "/"}),
                 json!({
@@ -1107,10 +1147,11 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             let posts = repo::list_by_metaset_q(&st.db, &types, &meta_ids, &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
-            let cards: Vec<Value> = posts
+            let mut cards: Vec<Value> = posts
                 .iter()
                 .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
                 .collect();
+            attach_card_covers(st, &mut cards, &posts, &site).await;
             let base = format!("/{}/{}/", site_ext::tax_base(tax), meta.slug);
             let kind = builtin_kind.unwrap_or("archive");
             let mut page_val = json!({
@@ -1153,10 +1194,11 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             let posts = repo::list_by_author_q(&st.db, u.id, &types, &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
-            let cards: Vec<Value> = posts
+            let mut cards: Vec<Value> = posts
                 .iter()
                 .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
                 .collect();
+            attach_card_covers(st, &mut cards, &posts, &site).await;
             let base = format!("/author/{}/", u.slug);
             let display = if u.screen_name.trim().is_empty() { u.name.clone() } else { u.screen_name.clone() };
             let author_json = json!({
@@ -1195,10 +1237,11 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
             let posts = repo::list_published_q(&st.db, &t.name, &qf.args, per_page, offset).await?;
             let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
             let rels = repo::rels_for_contents(&st.db, &ids).await?;
-            let cards: Vec<Value> = posts
+            let mut cards: Vec<Value> = posts
                 .iter()
                 .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), &site))
                 .collect();
+            attach_card_covers(st, &mut cards, &posts, &site).await;
             let base = format!("/{}/", t.base);
             let mut page_val = json!({
                 "kind": "archive",
@@ -1232,6 +1275,7 @@ async fn render_uncached_core(st: &Arc<AppState>, route: &Route, rc: &RenderCtx)
                 _ => render_not_found(st, rc, &site, &rt, &csp, &base_ctx).await,
             }
         }
+        Route::Tags => render_tags(st, rc, &site, &rt, &csp, &base_ctx).await,
         Route::Archives { page } => render_listing(
             st,
             route,
@@ -1479,6 +1523,7 @@ async fn page_type_for(st: &Arc<AppState>, route: &Route) -> &'static str {
         Route::Author { .. } => "author",
         Route::TypeArchive { .. } | Route::TaxTerm { .. } => "archive",
         Route::Archives { .. } | Route::Year { .. } | Route::Month { .. } => "archive",
+        Route::Tags => "tags",
         Route::Single { kind, .. } => {
             if kind == "page" {
                 "page"
@@ -1585,6 +1630,8 @@ fn pagination_search(page: u32, per_page: i64, total: i64, q: &str) -> Value {
         "total_pages": total_pages,
         "total": total,
         "base": "/search",
+        "first_url": url_for(1),
+        "last_url": url_for(total_pages),
         "prev_url": if page > 1 { Some(url_for(page - 1)) } else { None::<String> },
         "next_url": if page < total_pages { Some(url_for(page + 1)) } else { None::<String> },
         "items": items,
@@ -1633,6 +1680,51 @@ fn search_card(h: &SearchHit, site: &crate::SiteOptions, category_slug: &str) ->
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 全站标签云（`/tags/`）：仅当主题提供 `tags.html` 模板时渲染；否则与未知路由一样落到 404。
+async fn render_tags(
+    st: &Arc<AppState>,
+    rc: &RenderCtx,
+    site: &crate::SiteOptions,
+    rt: &ThemeRuntime,
+    csp: &str,
+    base_ctx: &(dyn Fn(Value, Value) -> Value + Send + Sync),
+) -> Result<CachedResponse> {
+    if !rt.has_template("tags.html") {
+        return render_not_found(st, rc, site, rt, csp, base_ctx).await;
+    }
+    let rows = repo::meta_list(&st.db, "tag").await?;
+    let total = rows.iter().filter(|m| m.count > 0).count();
+    let mut tags: Vec<Value> = rows
+        .iter()
+        .filter(|m| m.count > 0)
+        .map(meta_json)
+        .collect();
+    // 默认按文章数降序（同数按名称升序），前端可切换为按名称排序。
+    tags.sort_by(|a, b| {
+        let ca = a.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+        let cb = b.get("count").and_then(|v| v.as_i64()).unwrap_or(0);
+        cb.cmp(&ca).then_with(|| {
+            let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            na.cmp(nb)
+        })
+    });
+    let ctx = base_ctx(
+        json!({"kind": "tags", "title": "标签", "page_no": 1, "base_url": "/tags/"}),
+        json!({
+            "tags": tags,
+            "tag_total": total,
+            "posts": [],
+            "archive_groups": [],
+            "pagination": json!({"page": 1, "total_pages": 1, "total": 0, "items": []}),
+            "metas": [],
+            "query": "",
+        }),
+    );
+    let html = rt.render("tags.html", &ctx)?;
+    Ok(CachedResponse::html(200, html, CC_PAGE, Some(csp), rc.br && st.cfg.cache.static_br))
+}
+
 async fn render_listing(
     st: &Arc<AppState>,
     route: &Route,
@@ -1665,10 +1757,11 @@ async fn render_listing(
     };
     let ids: Vec<i64> = posts.iter().map(|p| p.id).collect();
     let rels = repo::rels_for_contents(&st.db, &ids).await?;
-    let cards: Vec<Value> = posts
+    let mut cards: Vec<Value> = posts
         .iter()
         .map(|p| card(p, rels.get(&p.id).map(|v| v.as_slice()).unwrap_or(&[]), site))
         .collect();
+    attach_card_covers(st, &mut cards, &posts, site).await;
     // 归档类页面按年分组（当前页内），组内计数取全站该年真实篇数
     let archive_groups: Vec<Value> = match route {
         Route::Archives { .. } => {
@@ -1826,14 +1919,7 @@ async fn build_content_bundle(
         d.chars().take(300).collect()
     };
     let site_url = site.site_url_trimmed();
-    let cover_url = match c.cover_media_id {
-        Some(mid) if mid > 0 => repo::media_by_id(&st.db, mid)
-            .await
-            .ok()
-            .flatten()
-            .map(|m| format!("{site_url}/media/{}", m.path)),
-        _ => None,
-    };
+    let cover_url = crate::site_ext::content_cover(st, c.cover_media_id).await.1;
     let ld_type = match c.r#type.as_str() {
         "post" => "BlogPosting",
         "page" => "WebPage",
@@ -1942,6 +2028,7 @@ async fn render_content(
     let t_all = std::time::Instant::now();
     let t_bundle = std::time::Instant::now();
     let bundle = content_bundle(st, site, c, tz).await?;
+    let (cover_rel, cover_url) = crate::site_ext::content_cover(st, c.cover_media_id).await;
     let d_bundle = t_bundle.elapsed();
     let t_toc = std::time::Instant::now();
     // toc 从已入库 html 的锚点重建（按 (id, modified_at) 缓存，内容未变时不重复扫描整篇 HTML）
@@ -2052,6 +2139,9 @@ async fn render_content(
     pm.insert("fields".into(), fields_val.clone());
     pm.insert("toc".into(), Value::Array(toc));
     pm.insert("sticky".into(), json!(c.sticky != 0));
+    pm.insert("cover".into(), json!(cover_rel));
+    pm.insert("cover_url".into(), json!(cover_url));
+    pm.insert("word_count".into(), json!(crate::site_ext::count_words(&c.text)));
     pm.insert("lang".into(), json!(if c.lang.trim().is_empty() { site.get_or("locale", "zh-CN") } else { c.lang.clone() }));
     pm.insert("translation_key".into(), json!(c.translation_key));
     pm.insert("translations".into(), Value::Array(translations.clone()));

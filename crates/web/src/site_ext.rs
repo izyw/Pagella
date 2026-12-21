@@ -223,6 +223,29 @@ async fn theme_op(st: &Arc<AppState>, op: &str, a: &Value) -> Result<Value, Stri
             Ok(json!({"posts": posts, "total": total, "page": page, "per_page": per, "total_pages": ((total + per - 1) / per).max(1)}))
         }
         "get_post" => theme_get_post(st, a).await,
+        // 站点统计（侧栏作者卡）：已发布文章数、分类/标签数、总字符数（万字展示用）。
+        "site_stats" => {
+            let posts: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM contents WHERE status = 'publish' AND type = 'post'",
+            )
+            .fetch_one(&st.db.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let chars: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(SUM(LENGTH(text)), 0) FROM contents WHERE status = 'publish' AND type = 'post'",
+            )
+            .fetch_one(&st.db.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            let categories = repo::meta_list(&st.db, "category").await.map(|v| v.len()).unwrap_or(0);
+            let tags = repo::meta_list(&st.db, "tag").await.map(|v| v.len()).unwrap_or(0);
+            Ok(json!({
+                "posts": posts,
+                "categories": categories,
+                "tags": tags,
+                "chars": chars,
+            }))
+        }
         "query_terms" => theme_query_terms(st, a).await,
         "get_user" => theme_get_user(st, a).await,
         "menu" => {
@@ -318,6 +341,48 @@ fn str_list_arg(a: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// 内容 → `(cover, cover_url)`：封面相对路径（用于 `image()` 派生图）与绝对 URL。
+/// 未设置封面或媒体记录缺失时都返回 `(None, None)`，历史数据不会让页面报错。
+pub(crate) async fn content_cover(st: &Arc<AppState>, cover_media_id: Option<i64>) -> (Option<String>, Option<String>) {
+    match cover_media_id {
+        Some(mid) if mid > 0 => match repo::media_by_id(&st.db, mid).await {
+            Ok(Some(m)) => (
+                Some(format!("/media/{}", m.path)),
+                Some(format!("{}/media/{}", st.site_opts().site_url_trimmed(), m.path)),
+            ),
+            _ => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+/// 粗略字数：CJK 字符每个算 1，连续的拉丁字母/数字串算 1 个词。
+/// 只做展示用途（"约 N 千字"），不追求与编辑器字数统计逐字一致。
+pub(crate) fn count_words(text: &str) -> usize {
+    let mut n = 0usize;
+    let mut in_word = false;
+    for ch in text.chars() {
+        let c = ch as u32;
+        let cjk = (0x3400..=0x4DBF).contains(&c)
+            || (0x4E00..=0x9FFF).contains(&c)
+            || (0xF900..=0xFAFF).contains(&c)
+            || (0x3040..=0x30FF).contains(&c)
+            || (0xAC00..=0xD7AF).contains(&c);
+        if cjk {
+            n += 1;
+            in_word = false;
+        } else if ch.is_alphanumeric() {
+            if !in_word {
+                n += 1;
+                in_word = true;
+            }
+        } else {
+            in_word = false;
+        }
+    }
+    n
+}
+
 pub(crate) async fn theme_card(st: &Arc<AppState>, c: &Content, rels: &[Meta], fields: &[(String, String)]) -> Value {
     let site = st.site_opts();
     let url = render_public::permalink(c, &site, render_public::first_category_slug(rels));
@@ -325,6 +390,7 @@ pub(crate) async fn theme_card(st: &Arc<AppState>, c: &Content, rels: &[Meta], f
     for (k, v) in fields {
         fm.insert(k.clone(), Value::String(v.clone()));
     }
+    let (cover, cover_url) = content_cover(st, c.cover_media_id).await;
     json!({
         "id": c.id,
         "ID": c.id,
@@ -342,6 +408,9 @@ pub(crate) async fn theme_card(st: &Arc<AppState>, c: &Content, rels: &[Meta], f
         "comment_count": c.comments_num,
         "views": c.views,
         "sticky": c.sticky != 0,
+        "cover": cover,
+        "cover_url": cover_url,
+        "word_count": count_words(&c.text),
         "metas": rels.iter().map(render_public::meta_json_pub).collect::<Vec<_>>(),
         "categories": rels.iter().filter(|m| m.r#type == "category").map(render_public::meta_json_pub).collect::<Vec<_>>(),
         "tags": rels.iter().filter(|m| m.r#type == "tag").map(render_public::meta_json_pub).collect::<Vec<_>>(),

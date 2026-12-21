@@ -1512,6 +1512,27 @@ pub async fn media_list(db: &Db, limit: i64, offset: i64) -> Result<(Vec<Media>,
     Ok((rows, total))
 }
 
+/// 批量取媒体路径（id → path）；缺失的 id 不在结果里。列表卡片补封面用，避免逐条查询。
+pub async fn media_paths_by_ids(db: &Db, ids: &[i64]) -> Result<std::collections::HashMap<i64, String>> {
+    let mut out = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let mut qb = sqlx::QueryBuilder::new("SELECT id, path FROM media WHERE id IN (");
+    {
+        let mut sep = qb.separated(", ");
+        for id in ids {
+            sep.push_bind(*id);
+        }
+    }
+    qb.push(")");
+    let rows: Vec<(i64, String)> = qb.build_query_as().fetch_all(&db.pool).await?;
+    for (id, path) in rows {
+        out.insert(id, path);
+    }
+    Ok(out)
+}
+
 pub async fn media_by_id(db: &Db, id: i64) -> Result<Option<Media>> {
     Ok(sqlx::query_as::<_, Media>("SELECT * FROM media WHERE id = ?").bind(id).fetch_optional(&db.pool).await?)
 }

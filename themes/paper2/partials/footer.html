@@ -1,7 +1,14 @@
 <footer class="site-footer">
-  <div class="wrap">
-    <span>© {{ current_year }} {{ site.name }} · 由 <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Pagella {{ app_version }}</a> 驱动</span>
-    <span><a href="/feed/">RSS</a> · <a href="/feed/atom/">Atom</a> · <a href="/sitemap.xml">Sitemap</a></span>
+  <div class="site-footer-in">
+    <div class="foot-left">Copyright © {{ current_year }} <a href="/">{{ site.name }}</a></div>
+    <div class="foot-right">
+      <a href="/feed/">RSS</a>
+      <a href="/sitemap.xml">Sitemap</a>
+      <div class="foot-meta">
+        <span>Powered by <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Pagella</a></span>
+        <span>Theme <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Paper 2</a></span>
+      </div>
+    </div>
   </div>
 </footer>
 {% if plugin_footer %}{{ plugin_footer|safe }}{% endif %}

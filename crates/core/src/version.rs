@@ -6,7 +6,7 @@ include!(concat!(env!("OUT_DIR"), "/app_version.rs"));
 pub const RENDERER_VERSION: &str = "0.1.6";
 pub const THEME_API: u32 = 1;
 pub const PLUGIN_API: u32 = 1;
-pub const SCHEMA_VERSION: u32 = 9;
+pub const SCHEMA_VERSION: u32 = 10;
 
 /// `pagella --version` 固定输出（§6）。
 pub fn version_line() -> String {

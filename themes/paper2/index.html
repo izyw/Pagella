@@ -1,113 +1,131 @@
 {% extends "layout.html" %}
 {% block content %}
-{% set WD = ['一', '二', '三', '四', '五', '六', '日'] %}
 {% if page.kind == "home" %}
-  {% set w_top = widget_area('home_top') %}{% if w_top %}<div class="widgets-area widgets-top">{{ w_top|safe }}</div>{% endif %}
+  <h1 class="sr-only">{{ site.name }}</h1>
   {% if posts and posts|length > 0 %}
-  {% set w_side_top = widget_area('sidebar') %}
-  <div class="cols"><div class="col-main">
-  <ol class="post-list">
-  {% for post in posts %}
-    <li class="post-item{% if page.page_no == 1 and loop.first %} post-item--lead{% endif %}">
-      <time class="post-date" datetime="{{ post.created_at|date('%Y-%m-%d') }}"><span class="d-md">{{ post.created_at|date('%m-%d') }}</span><span>{{ post.created_at|date('%Y') }} · 周{{ WD[(post.created_at|date('%u')|int) - 1] }}</span></time>
-      <div>
-        {% if page.page_no == 1 and loop.first %}<p class="kicker"><span class="stamp stamp--pin" aria-hidden="true">顶</span><span class="sr-only">置顶：</span>本期头条</p>{% endif %}
-        <h2><a href="{{ post.url }}">{{ post.title }}</a></h2>
-        {% if post.excerpt %}<p class="post-excerpt">{{ post.excerpt }}</p>{% endif %}
-        {% if post.metas or post.comments_num > 0 %}
-        <p class="post-meta">
-          {% for m in post.metas %}<a href="{{ m.url }}">{% if m.type == 'tag' %}#{% endif %}{{ m.name }}</a>{% if m.type == 'category' %}<span class="dot" aria-hidden="true">·</span>{% endif %}{% endfor %}
-          {% if post.comments_num > 0 %}<a href="{{ post.url }}#comments">{{ post.comments_num }} 条评论</a>{% endif %}
-        </p>
-        {% endif %}
-      </div>
-    </li>
-  {% endfor %}
-  </ol>
+  <div class="post-list">
+    {% for post in posts %}
+      {% set eager = (page.page_no == 1 and loop.first) %}
+      {% include "partials/post_card.html" %}
+    {% endfor %}
+  </div>
   {% include "partials/pagination.html" %}
-  {% set w_bot = widget_area('home_bottom') %}{% if w_bot %}<div class="widgets-area widgets-bottom">{{ w_bot|safe }}</div>{% endif %}
-  </div>{% if w_side_top %}{% if settings('layout_mode') == 'double' %}<aside class="rail" aria-label="侧栏"><section class="widgets-area">{{ w_side_top|safe }}</section></aside>{% endif %}{% endif %}</div>
   {% else %}
-  <section class="empty-block">
+  <div class="empty-block">
     <h2>这里还没有文章</h2>
     <p>登录后台，写下第一篇吧。</p>
-    <a class="btn" href="/admin">进入后台</a>
-  </section>
-  {% endif %}
-{% elif page.kind == "search" %}
-  <div class="page-head">
-    <h1>搜索</h1>
-    <form class="search-form" action="/search" method="get" role="search">
-      <label class="sr-only" for="q">搜索关键词</label>
-      <input id="q" type="search" name="q" value="{{ query }}" placeholder="输入关键词">
-      <button class="btn btn--primary" type="submit">搜索</button>
-    </form>
   </div>
-  {% if too_short %}
-  <section class="empty-block">
-    <h2>至少输入 {{ min_len }} 个字</h2>
-    <p>范围太大，搜出来也不会是你想要的。</p>
-  </section>
-  {% elif query and posts and posts|length > 0 %}
-  <p class="search-summary" role="status">找到 <strong>{{ result_total }}</strong> 条关于「<strong>{{ query }}</strong>」的结果</p>
-  <ol class="post-list">
-  {% for post in posts %}
-    <li class="post-item">
-      <time class="post-date" datetime="{{ post.created_at|date('%Y-%m-%d') }}"><span class="d-md">{{ post.created_at|date('%m-%d') }}</span><span>{{ post.created_at|date('%Y') }} · 周{{ WD[(post.created_at|date('%u')|int) - 1] }}</span></time>
-      <div>
-        <h2><a href="{{ post.url }}">{{ post.title }}</a></h2>
-        {% if post.snippet_html %}<p class="post-excerpt">{{ post.snippet_html|safe }}</p>{% elif post.excerpt %}<p class="post-excerpt">{{ post.excerpt }}</p>{% endif %}
-        {% if post.comments_num > 0 %}
-        <p class="post-meta"><a href="{{ post.url }}#comments">{{ post.comments_num }} 条评论</a></p>
-        {% endif %}
-      </div>
-    </li>
-  {% endfor %}
-  </ol>
-  {% include "partials/pagination.html" %}
-  {% elif query %}
-  <section class="empty-block">
-    <h2>没有找到含「{{ query }}」的内容</h2>
-    <p>换一个更短的关键词试试，或者去归档里翻翻。</p>
-    <a class="btn" href="/archives/">浏览归档</a>
-  </section>
-  {% else %}
-  <section class="empty-block">
-    <h2>搜索文章</h2>
-    <p>输入关键词，回车即可。</p>
-  </section>
   {% endif %}
-{% else %}
+
+{% elif page.kind == "search" %}
+  <h1 class="sr-only">{{ site.name }} · 搜索</h1>
   <div class="page-head">
-    <h1>{% if page.kind == 'tag' %}#{{ page.title }}{% else %}{{ page.title }}{% endif %}</h1>
-    <p class="count">共 {{ pagination.total }} 篇{% if page.kind in ['archives', 'year', 'month'] %} · 按月份归档{% endif %}{% if page.meta and page.meta.description %} · {{ page.meta.description }}{% endif %}</p>
+    <h2 class="ph-title">搜索</h2>
+    <div class="ph-sub">大浪淘沙始见金</div>
+  </div>
+  <form class="search-form" role="search" action="/search" method="get">
+    <div class="sf-field">
+      <input class="sf-input" id="q" type="search" name="q" value="{{ query }}" placeholder="请输入关键字..." autocomplete="off" enterkeyhint="search" aria-label="搜索关键词">
+      <span class="sf-icon" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="m21 21-4.3-4.3"></path></svg></span>
+    </div>
+    <button class="btn-dark" type="submit">搜索</button>
+  </form>
+  {% if query %}
+    {% if too_short %}
+    <div class="search-empty">
+      <h2>至少输入 {{ min_len }} 个字</h2>
+      <p>范围太大，搜出来也不会是你想要的。</p>
+    </div>
+    {% elif posts and posts|length > 0 %}
+    <p class="search-summary" role="status">找到 <strong>{{ result_total }}</strong> 条关于「<strong>{{ query }}</strong>」的结果</p>
+    <div class="post-list search-results">
+      {% for post in posts %}
+      <article class="post-card">
+        <div class="pc-text">
+          <div class="pc-meta"><time datetime="{{ post.created_at|date('%Y-%m-%dT%H:%M:%S') }}">{{ post.created_at|date('%Y-%m-%d') }}</time></div>
+          <h2 class="pc-title"><a href="{{ post.url }}">{{ post.title }}</a></h2>
+          {% if post.snippet_html %}<p class="pc-excerpt">{{ post.snippet_html|safe }}</p>{% elif post.excerpt %}<p class="pc-excerpt">{{ post.excerpt }}</p>{% endif %}
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% include "partials/pagination.html" %}
+    {% else %}
+    <div class="search-empty">
+      <h2>没有找到含「{{ query }}」的内容</h2>
+      <p>换一个更短的关键词试试，或者去归档里翻翻。</p>
+      <a class="btn-line" href="/archives/">浏览归档</a>
+    </div>
+    {% endif %}
+  {% else %}
+  <div class="search-help">
+    <p>这是 {{ site.name }} 的站内搜索引擎。</p>
+    <p>搜索多个关键词时请用空格分隔，如「<a href="/search?q=渲染">渲染</a>」、「<a href="/search?q=性能 优化">性能 优化</a>」。</p>
+  </div>
+  {% set hots = settings('hot_searches') or 'DNS,Go,Rust,代理,网络,性能优化,前端,macOS' %}
+  {% if hots %}
+  <div class="search-block">
+    <h3 class="side-title side-title--gap">热搜词</h3>
+    <div class="hot-list">
+      {% for h in hots.split(',') %}{% set hh = h|trim %}{% if hh %}<a class="hot-chip" href="/search?q={{ hh|urlencode }}">{{ hh }}</a>{% endif %}{% endfor %}
+    </div>
+  </div>
+  {% endif %}
+  {% if widgets.tags and widgets.tags|length > 0 %}
+  <div class="search-block">
+    <h3 class="side-title side-title--gap">你也可以在下面的标签中试试运气</h3>
+    <div class="tag-cloud">
+      {% for t in widgets.tags %}{% if t.count > 0 %}<a class="tag-chip" href="{{ t.url }}"><span>{{ t.name }}</span><span class="n">{{ t.count }}</span></a>{% endif %}{% endfor %}
+    </div>
+  </div>
+  {% endif %}
+  {% endif %}
+
+{% elif page.kind in ["archives", "year", "month"] %}
+  <h1 class="sr-only">{{ site.name }} · {{ page.title }}</h1>
+  <div class="archive-head">
+    <h2 class="ph-title">{% if page.kind == "archives" %}归档{% else %}{{ page.title }}{% endif %}</h2>
+    <div class="ph-sub">{{ pagination.total }} 篇文章{% if archive_groups and archive_groups|length > 1 %} · {{ archive_groups[archive_groups|length - 1].year }} – {{ archive_groups[0].year }}{% endif %}</div>
+  </div>
+  {% for g in archive_groups %}
+  <section class="year-group">
+    <div class="yg-head">
+      <h2>{% if g.year %}{{ g.year }}{% else %}{{ g.title }}{% endif %}</h2>
+      <div class="yg-count">{{ g.count }} 篇</div>
+    </div>
+    <div class="yg-list">
+      {% for post in g.posts %}
+      <a class="yg-row{% if not post.cover %} yg-row--noimg{% endif %}" href="{{ post.url }}">
+        <time class="yg-date" datetime="{{ post.created_at|date('%Y-%m-%d') }}">{{ post.created_at|date('%m-%d') }}</time>
+        <span class="yg-title">{{ post.title }}</span>
+        {% if post.cover %}{% set im = image(post.cover, w=320, h=180, mode="fill", fm="webp", q=80) %}<span class="yg-thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}" alt="" width="320" height="180" loading="lazy" decoding="async"></span>{% endif %}
+      </a>
+      {% endfor %}
+    </div>
+  </section>
+  {% endfor %}
+  {% include "partials/pagination.html" %}
+
+{% else %}
+  <h1 class="sr-only">{{ site.name }} · {{ page.title }}</h1>
+  <div class="page-head">
+    {% if page.kind == "category" %}<div class="ph-kicker">分类</div>{% elif page.kind == "tag" %}<div class="ph-kicker">标签</div>{% elif page.kind == "author" %}<div class="ph-kicker">作者</div>{% endif %}
+    <h2 class="ph-title">{{ page.title }}</h2>
+    <div class="ph-sub">共 {{ pagination.total }} 篇文章</div>
   </div>
   {% if posts and posts|length > 0 %}
-    {% if archive_groups and archive_groups|length > 0 %}
-      {% for g in archive_groups %}
-      <section class="year-group">
-        <h2 class="year-title">{{ g.title }}（{{ g.count }} 篇）</h2>
-        <ol class="tight-list">
-        {% for post in g.posts %}
-          <li><a class="row" href="{{ post.url }}"><span class="d">{{ post.created_at|date('%m-%d') }}</span><span class="t">{{ post.title }}</span><span class="c">{% if post.comments_num > 0 %}{{ post.comments_num }} 条评论{% endif %}</span></a></li>
-        {% endfor %}
-        </ol>
-      </section>
-      {% endfor %}
-    {% else %}
-      <ol class="tight-list">
-      {% for post in posts %}
-        <li><a class="row" href="{{ post.url }}"><span class="d">{{ post.created_at|date('%m-%d') }}</span><span class="t">{{ post.title }}</span><span class="c">{% if post.comments_num > 0 %}{{ post.comments_num }} 条评论{% endif %}</span></a></li>
-      {% endfor %}
-      </ol>
-    {% endif %}
-    {% include "partials/pagination.html" %}
+  <div class="post-list">
+    {% for post in posts %}
+      {% set eager = false %}
+      {% include "partials/post_card.html" %}
+    {% endfor %}
+  </div>
+  {% include "partials/pagination.html" %}
   {% else %}
-  <section class="empty-block">
+  <div class="empty-block">
     <h2>这里还没有文章</h2>
     <p>换个分类或标签看看，或者去归档里翻翻。</p>
-    <a class="btn" href="/archives/">浏览归档</a>
-  </section>
+  </div>
   {% endif %}
 {% endif %}
 {% endblock %}

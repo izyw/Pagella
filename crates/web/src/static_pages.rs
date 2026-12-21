@@ -350,6 +350,7 @@ pub async fn rebuild_all(st: &Arc<AppState>) -> Result<usize> {
             routes.push(Route::Author { slug: u.slug, page: 1 });
         }
     }
+    routes.push(Route::Tags);
     routes.push(Route::Archives { page: 1 });
     for y in &years {
         routes.push(Route::Year { year: *y, page: 1 });
@@ -609,6 +610,7 @@ async fn rebuild_paths_deps(st: &Arc<AppState>, paths: &[String]) -> Result<(usi
                     | Route::TypeArchive { .. }
                     | Route::TaxTerm { .. }
                     | Route::Single { .. }
+                    | Route::Tags
                     | Route::Archives { .. }
                     | Route::Year { .. }
                     | Route::Month { .. }),

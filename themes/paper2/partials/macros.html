@@ -1,0 +1,14 @@
+{# 导航当前项判断：首页 / 归档（含年、月）/ 标签 / 搜索 / 其他路径精确匹配 #}
+{% macro is_cur(url, page) -%}
+{%- if (url == '/' and page.is_home) or (url == '/archives/' and page.kind in ['archives', 'year', 'month']) or (url == '/tags/' and page.kind == 'tags') or ((url == '/search/' or url == '/search') and page.kind == 'search') -%}1{%- elif not page.is_home and page.base_url and url == page.base_url -%}1{%- endif -%}
+{%- endmacro %}
+
+{% macro navlink(it, page) -%}
+<a href="{{ it.url }}"{% if is_cur(it.url, page) %} aria-current="page"{% endif %}>{{ it.label }}</a>
+{%- endmacro %}
+
+{# 约 N 千字（一位小数；整千不显示 .0） #}
+{% macro words_k(n) -%}
+{%- set t = ((n|default(0) + 50) // 100) -%}
+{%- if t >= 10 %}{{ t // 10 }}{% if t % 10 %}.{{ t % 10 }}{% endif %}{% else %}0.{{ t }}{% endif -%}
+{%- endmacro %}

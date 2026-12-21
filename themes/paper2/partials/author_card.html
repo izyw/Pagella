@@ -1,0 +1,29 @@
+{% set stats = site_stats() %}
+{% set an = settings('author_name') or site.name %}
+{% set avatar = settings('author_avatar') %}
+{% set aur = settings('author_url') %}
+{% set aurl = settings('author_url_label') %}
+{% set w = ((stats.chars|default(0) + 500) // 1000) %}
+<div class="author-card">
+  <div class="ac-head">
+    {% if avatar %}
+    <img class="ac-avatar" src="{{ avatar }}" width="44" height="44" alt="" loading="lazy" decoding="async">
+    {% else %}
+    <span class="ac-avatar ac-initial" aria-hidden="true">{{ an[:1] }}</span>
+    {% endif %}
+    <div>
+      <div class="ac-name">{{ an }}</div>
+      {% set bio = settings('author_bio') or '写点值得留下的东西。' %}{% if bio %}<div class="ac-bio">{{ bio }}</div>{% endif %}
+    </div>
+  </div>
+  <div class="ac-stats">
+    <a class="ac-stat" href="/archives/"><div class="ac-num">{{ stats.posts }}</div><div class="ac-lbl">文章</div></a>
+    <div class="ac-stat"><div class="ac-num">{{ stats.categories }}</div><div class="ac-lbl">分类</div></div>
+    <a class="ac-stat" href="/tags/"><div class="ac-num">{{ stats.tags }}</div><div class="ac-lbl">标签</div></a>
+    <div class="ac-stat"><div class="ac-num">{{ w // 10 }}.{{ w % 10 }}</div><div class="ac-lbl">万字</div></div>
+  </div>
+  <a class="btn-accent" href="/feed/">订阅 RSS <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"></path><path d="M4 4a16 16 0 0 1 16 16"></path><circle cx="5" cy="19" r="1"></circle></svg></a>
+  {% if aur and aurl %}
+  <a class="btn-line" href="{{ aur }}" target="_blank" rel="noopener nofollow"><span>{{ aurl }}</span><span><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h10v10"></path><path d="M7 17 17 7"></path></svg></span></a>
+  {% endif %}
+</div>

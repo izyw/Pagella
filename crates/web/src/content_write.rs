@@ -400,8 +400,8 @@ pub async fn content_write(
     let html_raw = sanitize(&pagella_plugin::filter_field(&content_out, "html").unwrap_or_else(|| rendered.html.clone()));
     // 分块必须在最终清洗之后做：sanitize 会剥掉 div.story（类名虽在白名单，二次清洗经插件后仍可能丢结构）。
     // 先拆掉可能残留的旧包裹再统一分块，避免嵌套。
-    let html_unwrapped = html_raw.replace("<div class=\"story\">", "").replace("</div>", "</div>");
-    let html = pagella_render::chunk_story(&html_unwrapped);
+    // chunk_story 幂等：入参若已带旧包裹会先按 div 嵌套配对拆包再分块，不会留下多余的 </div>。
+    let html = pagella_render::chunk_story(&html_raw);
     let excerpt_raw = excerpt_from_html(&html, 150);
     let excerpt_arg = json!({"post_id": id, "excerpt": excerpt_raw}).to_string();
     let excerpt_out = st.plugins.run_filter("filter.excerpt", &st.db, &excerpt_arg).await;
@@ -1063,6 +1063,7 @@ fn incremental_static_paths(
     if is_post {
         push(&mut out, "/");
         push(&mut out, "/archives/");
+        push(&mut out, "/tags/");
         if let Some((y, m)) = year_month {
             out.push(format!("/archives/{y}/"));
             out.push(format!("/archives/{y}/{m:02}/"));
@@ -1142,6 +1143,7 @@ mod incremental_paths_tests {
                 "/next/".to_string(),
                 "/prev/".to_string(),
                 "/tag/rust/".to_string(),
+                "/tags/".to_string(),
             ]
         );
     }
