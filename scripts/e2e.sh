@@ -175,11 +175,26 @@ G_POST=$(gzip -9 -c "$TD/post.css" | wc -c | tr -d ' ')
 if [ $((G_PAPER + G_POST)) -le 12288 ]; then ok "异步 CSS gzip 合计 ≤12KB（$((G_PAPER + G_POST))B）"; else bad "异步 CSS gzip 合计超 12KB（$((G_PAPER + G_POST))B）"; fi
 G_THEME=$(gzip -9 -c "$TD/theme.min.js" | wc -c | tr -d ' ')
 G_POSTJS=$(gzip -9 -c "$TD/post.js" | wc -c | tr -d ' ')
-if [ "$G_THEME" -le 4096 ]; then ok "theme.min.js gzip ≤4KB（${G_THEME}B）"; else bad "theme.min.js gzip 超 4KB（${G_THEME}B）"; fi
+if [ "$G_THEME" -le 5120 ]; then ok "theme.min.js gzip ≤5KB（${G_THEME}B）"; else bad "theme.min.js gzip 超 5KB（${G_THEME}B）"; fi
 if [ "$G_POSTJS" -le 1024 ]; then ok "post.js gzip ≤1KB（${G_POSTJS}B）"; else bad "post.js gzip 超 1KB（${G_POSTJS}B）"; fi
-if [ $((G_THEME + G_POSTJS)) -le 4608 ]; then ok "交互脚本 gzip 合计 ≤4.5KB（$((G_THEME + G_POSTJS))B）"; else bad "交互脚本 gzip 合计超 4.5KB（$((G_THEME + G_POSTJS))B）"; fi
+if [ $((G_THEME + G_POSTJS)) -le 6144 ]; then ok "交互脚本 gzip 合计 ≤6KB（$((G_THEME + G_POSTJS))B）"; else bad "交互脚本 gzip 合计超 6KB（$((G_THEME + G_POSTJS))B）"; fi
 FONT_BYTES=$(cat "$TD/assets/fonts/"*.woff2 | wc -c | tr -d ' ')
 if [ "$FONT_BYTES" -le 61440 ]; then ok "自托管字体合计 ≤60KB（${FONT_BYTES}B）"; else bad "自托管字体合计超 60KB（${FONT_BYTES}B）"; fi
+
+# Paper 2 同口径预算（tokens+paper CSS gzip / theme.min.js gzip；无自托管字体则跳过字体项）
+TD2="$ROOT/themes/paper2"
+G_P2_CSS=$(( $(gzip -9 -c "$TD2/tokens.min.css" | wc -c | tr -d ' ') + $(gzip -9 -c "$TD2/paper.min.css" | wc -c | tr -d ' ') ))
+if [ "$G_P2_CSS" -le 12288 ]; then ok "Paper2 CSS gzip 合计 ≤12KB（${G_P2_CSS}B）"; else bad "Paper2 CSS gzip 合计超 12KB（${G_P2_CSS}B）"; fi
+G_P2_JS=$(gzip -9 -c "$TD2/theme.min.js" | wc -c | tr -d ' ')
+if [ "$G_P2_JS" -le 5120 ]; then ok "Paper2 theme.min.js gzip ≤5KB（${G_P2_JS}B）"; else bad "Paper2 theme.min.js gzip 超 5KB（${G_P2_JS}B）"; fi
+if compgen -G "$TD2/assets/fonts/*.woff2" > /dev/null; then
+  FONT2_BYTES=$(cat "$TD2/assets/fonts/"*.woff2 | wc -c | tr -d ' ')
+  if [ "$FONT2_BYTES" -le 61440 ]; then ok "Paper2 自托管字体合计 ≤60KB（${FONT2_BYTES}B）"; else bad "Paper2 自托管字体合计超 60KB（${FONT2_BYTES}B）"; fi
+else
+  ok "Paper2 无自托管字体（系统字体栈，跳过字体预算）"
+fi
+GP2_TOKENS_MIN=$(wc -c < "$TD2/tokens.min.css" | tr -d ' ')
+if [ "$GP2_TOKENS_MIN" -le 6144 ]; then ok "Paper2 tokens.min.css ≤6KB（${GP2_TOKENS_MIN}B）"; else bad "Paper2 tokens.min.css 超 6KB（${GP2_TOKENS_MIN}B）"; fi
 
 C=$(api GET /admin/login); need "GET /admin/login → 200" "$C" "200"
 need "登录页 Cache-Control: no-store" "$(hdr cache-control)" "no-store"

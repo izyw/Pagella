@@ -32,11 +32,14 @@ pub struct RenderHooks<'a> {
     pub hook: Option<&'a dyn Fn(&str, &Map<String, Value>) -> Option<String>>,
     /// 内部引用解析：`raw`（`ref:` 之后的部分）→ `(目标内容 id, 目标规范 URL)`。
     pub resolve_ref: Option<&'a dyn Fn(&str) -> Option<(i64, String)>>,
+    /// 媒体尺寸查询：src → (宽, 高)。显式经 hooks 传递，不依赖 thread-local
+    ///（渲染跑在 async 请求协程里、跨 await 会换线程，thread-local 会取不到）。
+    pub media_size: Option<&'a dyn Fn(&str) -> Option<(i64, i64)>>,
 }
 
 impl<'a> Default for RenderHooks<'a> {
     fn default() -> Self {
-        RenderHooks { base: Value::Null, shortcode: None, hook: None, resolve_ref: None }
+        RenderHooks { base: Value::Null, shortcode: None, hook: None, resolve_ref: None, media_size: None }
     }
 }
 
@@ -805,7 +808,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
                 if let Some(rel) = raw[start..].find(&close) {
                     let inner = &raw[start..start + rel];
                     let mut sub_imgs = 0usize;
-                    let inner2 = crate::rewrite_imgs(inner, &mut sub_imgs);
+                    let inner2 = crate::rewrite_imgs_with(inner, &mut sub_imgs, hooks.media_size);
                     img_counts += sub_imgs;
                     let text = collapse_ws(&strip_tags(&inner2));
                     let base = slugify_anchor(&text);
@@ -845,7 +848,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
         if raw[i..].starts_with("<blockquote>") {
             if let Some((inner, after)) = find_balanced_block(raw, i, "<blockquote>", "</blockquote>") {
                 let mut sub_imgs = 0usize;
-                let inner_lazy = crate::rewrite_imgs(inner, &mut sub_imgs);
+                let inner_lazy = crate::rewrite_imgs_with(inner, &mut sub_imgs, hooks.media_size);
                 let default_html = format!("<blockquote>{inner_lazy}</blockquote>");
                 let html = {
                     let mut ctx = hook_map(hooks);
@@ -854,7 +857,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
                     ctx.insert("plain_text".into(), Value::String(collapse_ws(&strip_html(&inner_lazy))));
                     ctx.insert("html".into(), Value::String(default_html.clone()));
                     match call_hook(hooks, "blockquote", &ctx) {
-                        Some(h) => crate::rewrite_imgs(&h, &mut sub_imgs),
+                        Some(h) => crate::rewrite_imgs_with(&h, &mut sub_imgs, hooks.media_size),
                         None => default_html,
                     }
                 };
@@ -868,7 +871,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
         if raw[i..].starts_with("<table>") {
             if let Some((inner, after)) = find_balanced_block(raw, i, "<table>", "</table>") {
                 let mut sub_imgs = 0usize;
-                let inner_lazy = crate::rewrite_imgs(inner, &mut sub_imgs);
+                let inner_lazy = crate::rewrite_imgs_with(inner, &mut sub_imgs, hooks.media_size);
                 let default_html = format!("<table>{inner_lazy}</table>");
                 let html = {
                     let mut ctx = hook_map(hooks);
@@ -876,7 +879,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
                     ctx.insert("text".into(), Value::String(inner_lazy.clone()));
                     ctx.insert("html".into(), Value::String(default_html.clone()));
                     match call_hook(hooks, "table", &ctx) {
-                        Some(h) => crate::rewrite_imgs(&h, &mut sub_imgs),
+                        Some(h) => crate::rewrite_imgs_with(&h, &mut sub_imgs, hooks.media_size),
                         None => default_html,
                     }
                 };
@@ -890,7 +893,7 @@ pub(crate) fn post_process(raw: &str, hooks: &RenderHooks, _out: &mut HookOutcom
         if raw[i..].starts_with("<img ") {
             if let Some(rel) = raw[i..].find('>') {
                 let tag = &raw[i..i + rel + 1];
-                out_html.push_str(&crate::img_with_attrs(tag, &mut img_counts));
+                out_html.push_str(&crate::img_with_attrs_with(tag, &mut img_counts, hooks.media_size));
                 i += rel + 1;
                 continue;
             }

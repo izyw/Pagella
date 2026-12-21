@@ -368,10 +368,6 @@ fn has_attr(tag: &str, name: &str) -> bool {
     false
 }
 
-pub(crate) fn img_with_attrs(tag: &str, img_index: &mut usize) -> String {
-    img_with_attrs_with(tag, img_index, None)
-}
-
 pub(crate) fn img_with_attrs_with<'a>(
     tag: &'a str,
     img_index: &mut usize,
@@ -432,14 +428,18 @@ pub(crate) fn img_with_attrs_with<'a>(
     out
 }
 
-pub(crate) fn rewrite_imgs(html: &str, img_index: &mut usize) -> String {
+pub(crate) fn rewrite_imgs_with(html: &str, img_index: &mut usize, media_size: Option<&dyn Fn(&str) -> Option<(i64, i64)>>) -> String {
+    rewrite_imgs_inner(html, img_index, media_size)
+}
+
+fn rewrite_imgs_inner(html: &str, img_index: &mut usize, media_size: Option<&dyn Fn(&str) -> Option<(i64, i64)>>) -> String {
     let mut out = String::with_capacity(html.len());
     let mut i = 0usize;
     while i < html.len() {
         if html[i..].starts_with("<img ") {
             if let Some(rel) = html[i..].find('>') {
                 let tag = &html[i..i + rel + 1];
-                out.push_str(&img_with_attrs(tag, img_index));
+                out.push_str(&img_with_attrs_with(tag, img_index, media_size));
                 i += rel + 1;
                 continue;
             }
@@ -681,6 +681,17 @@ mod tests {
         set_media_size(None);
         assert!(r.html.contains("width=\"1200\" height=\"630\""), "{}", r.html);
         assert_eq!(r.html.matches("width=").count(), 1, "{}", r.html);
+    }
+
+    #[test]
+    fn media_dims_via_hooks_not_threadlocal() {
+        // 显式 hooks 传递尺寸：无需 set_media_size 也应带 width/height
+        let hooks = RenderHooks {
+            media_size: Some(&|src: &str| if src == "/media/a.png" { Some((800, 450)) } else { None }),
+            ..Default::default()
+        };
+        let (rendered, _, _) = render_markdown_hooked("![a](/media/a.png)\n", &hooks);
+        assert!(rendered.html.contains("width=\"800\" height=\"450\""), "{}", rendered.html);
     }
 
     #[test]

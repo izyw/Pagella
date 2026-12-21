@@ -945,6 +945,7 @@ let hooks = RenderHooks {
     shortcode: Some(&shortcode_cb),
     hook: Some(&hook_cb),
     resolve_ref: Some(&resolve_cb),
+    media_size: Some(&*media_size_arc),
 };
 pagella_render::set_media_size(Some(media_size_arc.clone()));
 let rendered_inner = render_markdown_hooked(text, &hooks);
