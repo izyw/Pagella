@@ -1318,22 +1318,58 @@ async fn cmd_theme(cfg: &Config, op: ThemeCmd) -> Result<()> {
             copy_dir(&src, &dst)?;
             let manifest = dst.join("theme.toml");
             if let Ok(txt) = std::fs::read_to_string(&manifest) {
-                let mut out = String::new();
-                for line in txt.lines() {
-                    if line.trim_start().starts_with("name") && line.contains('=') {
-                        out.push_str(&format!("name = \"{slug}\"\n"));
-                    } else if line.trim_start().starts_with("description") && line.contains('=') {
-                        out.push_str("description = \"基于默认主题创建的自定义主题\"\n");
-                    } else {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                let _ = std::fs::write(&manifest, out);
+                let _ = std::fs::write(&manifest, rewrite_new_theme_manifest(&txt, &slug));
             }
             println!("✓ 已创建主题 {slug}：{}（复制自默认主题；修改后用 `pagella theme check {slug}` / `pagella theme activate {slug}`）", dst.display());
             Ok(())
         }
+    }
+}
+
+/// `theme new` 用：把复制来的默认主题清单改写为新主题的
+/// `slug` / `name` / `description`（只改顶层这三个键，其余行原样保留，
+/// 包括设置区里形如 `key = "slug"` 的行）。
+fn rewrite_new_theme_manifest(txt: &str, slug: &str) -> String {
+    let mut out = String::new();
+    for line in txt.lines() {
+        let t = line.trim_start();
+        let head = if t.contains('=') {
+            t.split('=').next().unwrap_or("").trim()
+        } else {
+            ""
+        };
+        if head == "slug" {
+            out.push_str(&format!("slug = \"{slug}\"\n"));
+        } else if head == "name" {
+            out.push_str(&format!("name = \"{slug}\"\n"));
+        } else if head == "description" {
+            out.push_str("description = \"基于默认主题创建的自定义主题\"\n");
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod theme_new_tests {
+    use super::rewrite_new_theme_manifest;
+
+    #[test]
+    fn rewrites_top_level_slug_name_and_description_only() {
+        let src = "slug = \"default\"\nname = \"纸墨\"\nversion = \"1.1.0\"\napi = 1\ndescription = \"旧描述\"\n\n[[settings]]\nkey = \"slug\"\nlabel = \"name = 保留\"\ntype = \"text\"\ndefault = \"slug = 原样\"\n";
+        let out = rewrite_new_theme_manifest(src, "my-skin");
+        assert!(out.contains("slug = \"my-skin\"\n"), "{out}");
+        assert!(out.contains("name = \"my-skin\"\n"), "{out}");
+        assert!(out.contains("description = \"基于默认主题创建的自定义主题\"\n"), "{out}");
+        assert!(!out.contains("slug = \"default\""), "{out}");
+        assert!(!out.contains("name = \"纸墨\""), "{out}");
+        // 设置区里的 key / label / default 行不被误改
+        assert!(out.contains("key = \"slug\"\n"), "{out}");
+        assert!(out.contains("label = \"name = 保留\"\n"), "{out}");
+        assert!(out.contains("default = \"slug = 原样\"\n"), "{out}");
+        assert!(out.contains("version = \"1.1.0\"\n"), "{out}");
     }
 }
 

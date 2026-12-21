@@ -623,7 +623,12 @@ async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &HeaderMap, qu
         };
         (format!("plugins/{id}/assets/{f}"), p)
     } else if let Some(rest) = rel_raw.strip_prefix("themes/") {
-        let Some(p) = pagella_core::util::safe_join(&st.themes_dir, rest) else {
+        // <slug>/<文件>：先在主题自身目录找，找不到再沿父主题目录链
+        // （子主题继承父主题的 CSS / JS / 字体 / 图标等，无需复制）
+        let Some((slug, file)) = rest.split_once('/') else {
+            return text_response(StatusCode::NOT_FOUND, "404");
+        };
+        let Some(p) = pagella_theme::resolve_theme_asset(&st.themes_dir, slug, file) else {
             return text_response(StatusCode::NOT_FOUND, "404");
         };
         (format!("themes/{rest}"), p)

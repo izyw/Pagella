@@ -2024,9 +2024,11 @@ pub(super) async fn theme_settings_page(a: &Actx, slug: &str) -> Response {
         Err(e) => return a.message_page("无法读取主题", &format!("{e:#}")),
     };
     let site = a.st.site_opts();
-    let defaults = manifest.setting_defaults();
+    // 设置项沿目录链合并（父主题全部 + 子主题新增 / 同名覆盖）：子主题激活后也能调父主题的设置
+    let defaults = a.st.themes.merged_setting_defaults(slug);
+    let merged = a.st.themes.merged_settings(slug);
     let mut fields = String::new();
-    for s in &manifest.settings {
+    for s in &merged {
         let opt_key = format!("theme.{slug}.{}", s.key);
         let val = site.map.get(&opt_key).cloned().unwrap_or_else(|| defaults.get(&s.key).cloned().unwrap_or_default());
         fields.push_str(&theme_setting_input(&s.key, s, &val));
@@ -2059,13 +2061,14 @@ pub(super) async fn theme_settings_save(a: &mut Actx, slug: &str) -> Response {
     if !a.can("themes") {
         return a.forbidden("当前角色无权管理主题");
     }
-    let manifest = match a.st.themes.read_manifest(slug) {
+    let _manifest = match a.st.themes.read_manifest(slug) {
         Ok(m) => m,
         Err(e) => return a.message_page("保存失败", &format!("{e:#}")),
     };
     let form = a.form();
+    let merged = a.st.themes.merged_settings(slug);
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for s in &manifest.settings {
+    for s in &merged {
         let key = format!("s_{}", s.key);
         let val = form.get(&key).cloned().unwrap_or_else(|| {
             if s.kind == "bool" { "0".to_string() } else { String::new() }

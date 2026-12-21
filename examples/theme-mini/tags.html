@@ -1,0 +1,9 @@
+{% extends "layout.html" %}
+{% block content %}
+<h1>标签</h1>
+<p class="muted">{{ tag_total }} 个标签</p>
+<div class="post-list">
+  {% for t in tags %}<div class="post-item"><a href="{{ t.url }}">{{ t.name }}</a> <span class="meta">({{ t.count }})</span></div>
+  {% endfor %}
+</div>
+{% endblock %}

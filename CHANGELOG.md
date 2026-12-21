@@ -2,6 +2,18 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.17] - 2026-12-21
+
+**主题开发生态完善：子主题资源沿父主题目录链查找、`[[settings]]` 沿目录链合并、`theme new` 修复、`slug` 必须与主题目录名一致（无数据库迁移：schema 仍为 10）**
+
+- **子主题资源继承**：`/assets/themes/<slug>/…` 现在先在子主题目录找，找不到再沿父主题目录链查找（`crates/theme/src/lib.rs` 新增 `resolve_theme_asset()`，拒绝 `..`、绝对路径、空段与非法 slug）。子主题无需复制父主题的 CSS / JS / 字体 / 图标，在子主题目录放同名文件即覆盖（`?v=` 版本哈希随子主题文件变化）。
+- **子主题设置合并**：新增 `ThemeEngine::merged_settings(slug)` / `merged_setting_defaults(slug)`——沿目录链「先父后子」合并 `[[settings]]`，同名 `key` 由子主题定义覆盖（留在父主题原位置），子主题新增项追加在后。`build_runtime` 的默认值、后台「主题设置」页与保存 handler、模板里的 `settings()` / `has_setting()`、设置 API（`GET/POST /api/v1/themes/{slug}/settings`）全部改用合并结果：激活子主题后父主题的设置项正常展示与保存（值存各自命名空间 `theme.<slug>.<key>`，继承的是声明与默认值，父主题已保存的覆盖值不自动带入）。
+- **`theme new` 修复**：生成的 `theme.toml` 之前漏改顶层 `slug`（新建主题仍写 `slug = "default"`，与默认主题在 `theme list` / 后台里撞名）；现在同时改写 `slug` / `name` / `description`，并按等号前的键名精确匹配，不会误改 `settings` 区里 `key = "slug"` 之类的行。
+- **`slug` 校验**：`theme check` / `theme activate` 新增「`theme.toml` 的顶层 `slug` 必须等于主题目录名」校验，不一致直接报错并提示改法；`theme list`、`discover()` 与 `GET /api/v1/themes/{slug}` 的 `slug` 一律取目录名，清单写错也不会撞名或指向错误主题。
+- **主题文档补全（`docs/theme-dev.md`）**：新增「从脚手架开始（推荐）」小节（`theme new` / `theme check` / `theme activate` 三步）；子主题段落补「资源继承」「`slug` 规则」「设置合并」；新增**可选模板 `tags.html`** 说明（提供它 `/tags/` 才渲染标签云页，写明 `tags[]` / `tag_total` / `page.kind="tags"` 等完整上下文，未提供时 `/tags/` 返回 404）；`order` 设置类型补模板循环示例；第 5/6 节明确 `examples/theme-mini` 是独立最小样板（`parent = ""`、不依赖内置主题），照文档从零写 11 个必需模板也可行、`parent` 非必填。
+- **`examples/theme-mini`**：新增最小 `tags.html`（标签云），示例主题在 `/tags/` 不再 404。
+- **测试**：新增 4 个单元测试——`pagella-theme` 的子主题资产沿父链解析与越界拒绝、`slug` 不一致校验 + `discover` 按目录名、子主题设置合并顺序/覆盖/默认值与模板渲染；`pagella-cli` 的 `theme new` 清单改写。
+
 ## [0.9.16] - 2026-12-21
 
 **两个内置主题统一上「预取 + 客户端路由（PJAX）」；Paper 2 图片与配色收尾；主题设置新增勾选 + 拖拽排序控件（无数据库迁移：schema 仍为 10）**

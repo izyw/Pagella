@@ -514,6 +514,39 @@ impl ThemeEngine {
             .ok_or_else(|| anyhow!("主题 {slug} 的 theme.toml 缺失或非法"))
     }
 
+    /// 沿目录链合并后的 `[[settings]]` 列表（先父主题、后子主题）：同名 `key` 由子主题定义
+    /// 覆盖且保持父主题里的位置，子主题新增项追加在后。无父主题时即自身清单的 settings。
+    pub fn merged_settings(&self, slug: &str) -> Vec<SettingDef> {
+        let dirs = self.dirs_for(slug);
+        let mut out: Vec<SettingDef> = Vec::new();
+        for d in dirs.iter().rev() {
+            let p = d.join("theme.toml");
+            let Ok(text) = fs::read_to_string(&p) else { continue };
+            let Ok(m) = ThemeManifest::parse(&text) else { continue };
+            for s in m.settings {
+                if let Some(existing) = out.iter_mut().find(|x| x.key == s.key) {
+                    *existing = s;
+                } else {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
+    /// 合并后的设置默认值（bool → "1"/"0"），键集合与 `merged_settings` 一致。
+    pub fn merged_setting_defaults(&self, slug: &str) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for s in self.merged_settings(slug) {
+            let v = match &s.default {
+                Some(v) => toml_value_to_string(v),
+                None => String::new(),
+            };
+            out.insert(s.key, v);
+        }
+        out
+    }
+
     /// 随程序发布的默认主题（`default`）。
     pub fn is_builtin(&self, slug: &str) -> bool {
         slug == "default" && self.themes_dir.join("default").is_dir()
@@ -539,8 +572,11 @@ impl ThemeEngine {
             }
             let Ok(text) = fs::read_to_string(dir.join("theme.toml")) else { continue };
             let Ok(m) = ThemeManifest::parse(&text) else { continue };
+            // 列表里的 slug 一律取目录名（而非 theme.toml 里的 slug 字段）：
+            // 若清单写错 slug，也不会与别的主题撞名，check/activate 会明确报错。
+            let active = slug == active_slug;
             out.push(ThemeInfo {
-                slug: m.slug.clone(),
+                slug: slug.clone(),
                 name: m.name,
                 version: m.version,
                 api: m.api,
@@ -548,7 +584,7 @@ impl ThemeEngine {
                 description: m.description,
                 parent: m.parent,
                 builtin: slug == "default",
-                active: m.slug == active_slug,
+                active,
                 editable: true,
             });
         }
@@ -562,6 +598,12 @@ impl ThemeEngine {
             bail!("主题不存在: {slug}");
         }
         let manifest = self.read_manifest(slug)?;
+        if manifest.slug.trim() != slug {
+            bail!(
+                "主题 {slug} 的 theme.toml 中 slug = \"{}\" 与主题目录名不一致，请改为 slug = \"{slug}\"",
+                manifest.slug.trim()
+            );
+        }
         if manifest.api != THEME_API {
             bail!("主题 api 不为 {THEME_API}");
         }
@@ -634,7 +676,7 @@ impl ThemeEngine {
         if dirs.is_empty() {
             bail!("主题 {slug} 目录缺失");
         }
-        let mut settings = manifest.setting_defaults();
+        let mut settings = self.merged_setting_defaults(slug);
         for (k, v) in overrides {
             settings.insert(k.clone(), v.clone());
         }
@@ -1451,6 +1493,38 @@ pub fn theme_slug_from_name(name: &str) -> String {
     }
 }
 
+/// 解析主题静态资源的实际文件路径（`/assets/themes/<slug>/<rel>` 的落盘位置）：
+/// 先在主题自身目录 `themes/<slug>/<rel>` 找；找不到再沿父主题目录（子主题继承父主题的
+/// CSS / JS / 字体 / 图标等，仅一层）查找，子主题目录放同名文件即可覆盖。
+/// `slug` 必须是合法 slug；`rel` 必须是相对路径且不含空段、`.`、`..`，越界一律返回 None。
+pub fn resolve_theme_asset(themes_dir: &Path, slug: &str, rel: &str) -> Option<PathBuf> {
+    if !is_valid_slug(slug) || rel.is_empty() || rel.starts_with('/') {
+        return None;
+    }
+    if rel.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return None;
+    }
+    let own = themes_dir.join(slug);
+    let mut dirs = vec![own.clone()];
+    // 父主题（仅一层）：读自身 theme.toml 的 parent
+    if let Ok(text) = fs::read_to_string(own.join("theme.toml")) {
+        if let Ok(m) = ThemeManifest::parse(&text) {
+            if let Some(parent) = m.parent.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+                if parent != slug && is_valid_slug(parent) {
+                    dirs.push(themes_dir.join(parent));
+                }
+            }
+        }
+    }
+    for d in dirs {
+        let p = d.join(rel);
+        if fs::metadata(&p).map(|meta| meta.is_file()).unwrap_or(false) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1480,6 +1554,94 @@ mod tests {
         assert!(m.is_err());
         let ok = ThemeManifest::parse("slug=\"x\"\napi=1\nsettings=[{key=\"a\",type=\"bool\",default=true}]").unwrap();
         assert_eq!(ok.setting_defaults().get("a").unwrap(), "1");
+    }
+
+    #[test]
+    fn child_theme_assets_resolve_through_parent_chain() {
+        let root = tmp_dir("assets");
+        let themes = root.join("themes");
+        write_min_theme(&themes.join("default"), "default");
+        let parent = themes.join("parent");
+        write_min_theme(&parent, "parent");
+        fs::write(parent.join("style.css"), "body{}").unwrap();
+        let child = themes.join("child");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(
+            child.join("theme.toml"),
+            "slug = \"child\"\nname = \"C\"\nversion = \"1.0.0\"\napi = 1\nparent = \"parent\"\n",
+        )
+        .unwrap();
+        fs::write(child.join("own.css"), "x{}").unwrap();
+        // 子主题自己的资源优先
+        assert_eq!(resolve_theme_asset(&themes, "child", "own.css").unwrap(), child.join("own.css"));
+        // 子主题没有的资源沿父主题目录链找到
+        assert_eq!(resolve_theme_asset(&themes, "child", "style.css").unwrap(), parent.join("style.css"));
+        // 子主题同名文件覆盖父主题
+        fs::write(child.join("style.css"), "child{}").unwrap();
+        assert_eq!(resolve_theme_asset(&themes, "child", "style.css").unwrap(), child.join("style.css"));
+        // 越界 / 非法 slug / 不存在 → None
+        assert!(resolve_theme_asset(&themes, "child", "../default/index.html").is_none());
+        assert!(resolve_theme_asset(&themes, "child", "/etc/passwd").is_none());
+        assert!(resolve_theme_asset(&themes, "child", "a//b").is_none());
+        assert!(resolve_theme_asset(&themes, "Bad_Slug", "x").is_none());
+        assert!(resolve_theme_asset(&themes, "child", "nope.css").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn validate_rejects_slug_mismatch_and_discover_uses_dir_slug() {
+        let root = tmp_dir("slugmismatch");
+        let themes = root.join("themes");
+        let backups = root.join("backups");
+        write_min_theme(&themes.join("default"), "default");
+        // 清单里的 slug 写成 default，但目录叫 demo-skin
+        write_min_theme(&themes.join("demo-skin"), "default");
+        let eng = ThemeEngine::load(themes.clone(), backups, "default", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        let err = eng.validate_for_activation("demo-skin").unwrap_err().to_string();
+        assert!(err.contains("不一致"), "err={err}");
+        // 列表按目录名展示，不再与管理清单里的 slug 撞名
+        let list = eng.discover("default");
+        assert!(list.iter().any(|t| t.slug == "demo-skin"), "应按目录名列出 demo-skin");
+        assert_eq!(list.iter().filter(|t| t.slug == "default").count(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn child_theme_inherits_parent_settings_definitions() {
+        let root = tmp_dir("childsettings");
+        let themes = root.join("themes");
+        let backups = root.join("backups");
+        write_min_theme(&themes.join("default"), "default");
+        let parent = themes.join("parent");
+        write_min_theme(&parent, "parent");
+        fs::write(
+            parent.join("theme.toml"),
+            "slug=\"parent\"\nname=\"P\"\nversion=\"1.0.0\"\napi=1\nsettings=[\n{key=\"a\",type=\"text\",default=\"pa\"},\n{key=\"b\",type=\"bool\",default=true},\n]\n",
+        )
+        .unwrap();
+        let child = themes.join("child");
+        write_min_theme(&child, "child");
+        fs::write(
+            child.join("theme.toml"),
+            "slug=\"child\"\nname=\"C\"\nversion=\"1.0.0\"\napi=1\nparent=\"parent\"\nsettings=[\n{key=\"b\",type=\"bool\",default=false},\n{key=\"c\",type=\"text\",default=\"cc\"},\n]\n",
+        )
+        .unwrap();
+        fs::write(
+            child.join("index.html"),
+            "{% extends \"layout.html\" %}{% block content %}{{ settings(\"a\") }}|{{ settings(\"b\") }}|{{ settings(\"c\") }}|{% if has_setting(\"a\") %}Y{% else %}N{% endif %}{% endblock %}",
+        )
+        .unwrap();
+        let eng = ThemeEngine::load(themes, backups, "child", "https://e.com", "UTC", &HashMap::new()).unwrap();
+        let keys: Vec<String> = eng.merged_settings("child").into_iter().map(|s| s.key).collect();
+        assert_eq!(keys, vec!["a", "b", "c"], "父顺序 + 子新增追加，同名不留重复");
+        let d = eng.merged_setting_defaults("child");
+        assert_eq!(d.get("a").unwrap(), "pa");
+        assert_eq!(d.get("b").unwrap(), "0", "子主题同名声明覆盖父默认");
+        assert_eq!(d.get("c").unwrap(), "cc");
+        // 运行时（模板里的 settings()/has_setting()）同样能看到合并后的键：a 来自父、b 被子的 false 覆盖、c 是子新增
+        let out = eng.runtime().render("index.html", &minijinja::context! {}).unwrap();
+        assert!(out.contains("pa|0|cc|Y"), "out={out}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

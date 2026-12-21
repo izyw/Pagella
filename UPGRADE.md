@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.16 → 0.9.17：主题开发生态完善（子主题资源继承 / 设置合并 / `theme new` 与 `slug` 校验，无数据库迁移）
+
+本节对应 0.9.17（schema 仍为 **10**）。**无数据库迁移**；替换二进制或拉取新镜像并重启后，请**重建一次静态页**（`pagella cache rebuild`）。
+
+- **子主题**：资源请求自动沿父主题目录链查找，不必再复制父主题的 CSS / JS / 字体 / 图标；`[[settings]]` 沿目录链合并，子主题激活后后台「主题设置」按合并后的完整列表展示与保存（设置值存在子主题自己的 `theme.<slug>.<key>` 命名空间，父主题下已保存的覆盖值不会自动带入）。升级后可删掉之前为绕过 404 而复制进子主题的父主题资源文件。
+- **自己写的独立主题**：`theme.toml` 顶层 `slug` 必须与主题目录名一致（`theme check` / `theme activate` 会报错提示改法）；之前用 `pagella theme new` 建的主题请检查清单首行 `slug` 是否仍是 `default`，改成目录名即可（`theme list` 现在按目录名显示，`theme new` 也已修好）。
+- **`/tags/` 页**：需要主题提供可选模板 `tags.html`（内置两主题已带；`docs/theme-dev.md` 已补齐其触发条件与上下文说明）。
+- 验收：`pagella theme check paper2` / `pagella theme check default` 通过；公网首页 / 搜索 / 标签 / 归档 200。
+
 ## 0.9.15 → 0.9.16：两内置主题 PJAX 预取换页 + Paper 2 2.1.0 / 纸墨 1.1.0（无数据库迁移）
 
 本节对应 0.9.16（schema 仍为 **10**）。**无数据库迁移**；替换二进制或拉取新镜像并重启后，请**重建一次静态页**（`pagella cache rebuild`）。

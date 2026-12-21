@@ -38,11 +38,33 @@ default = "#bc2823"
 description = "说明（可选）"
 ```
 
-**`order` 类型（勾选 + 拖拽排序）**：设置 `type = "order"` 并列出 `options = [{ value = "a", label = "A" }, …]`，`default` 为逗号分隔的已选值（顺序即显示顺序）。后台渲染成可勾选的列表，按住「⋮⋮」拖动排序；保存的值形如 `"a,c"`，模板里用 `settings('key')|split(',')` 逐个判断即可。
+**`order` 类型（勾选 + 拖拽排序）**：设置 `type = "order"` 并列出 `options = [{ value = "a", label = "A" }, …]`，`default` 为逗号分隔的已选值（顺序即显示顺序）。后台渲染成可勾选的列表，按住「⋮⋮」拖动排序；保存的值形如 `"a,c"`，模板里用 `settings('key')|split(',')` 逐个判断即可。例如：
+
+```jinja
+{% for raw in (settings('nav_items') or 'home,search')|split(',') %}{% set id = raw|trim %}
+  {% if id == 'home' %}<a href="/">首页</a>{% elif id == 'search' %}<a href="/search/">搜索</a>{% endif %}
+{% endfor %}
+```
 
 必需模板（11 个）：`layout.html`、`index.html`、`post.html`、`page.html`、`404.html`、`partials/{head,header,footer,pagination,comment_form,comment_list}.html`。
 
+**可选模板**：`tags.html`——主题提供它时，`/tags/` 渲染为标签云页（未提供则 `/tags/` 返回 404）。上下文：`page.kind = "tags"`、`page.title = "标签"`、`page.base_url = "/tags/"`；`tags[]` 每项含 `id`、`name`、`slug`、`count`（文章数）、`description`、`url`，按文章数降序（同数按名称升序）；`tag_total` 为有文章的标签数；`posts` / `archive_groups` / `metas` 均为空数组，`query` 为空串，`pagination` 为 `page=1, total_pages=1` 的占位对象。
+
 **子主题**：只写 `parent = "父主题 slug"`，可以只放差异模板（例如只改 `index.html` 与 `partials/header.html`），校验时沿「子主题目录 → 父主题目录」的目录链检查必需模板；父主题必须已安装、`api = 1`、不能再指定 `parent`（只允许一层）。
+
+- **资源继承**：子主题无需复制父主题的 CSS / JS / 字体 / 图标——模板里 `theme_asset` 输出的 `/assets/themes/<子主题 slug>/<文件>` 会先找子主题目录，找不到再沿父主题目录链查找；子主题目录放同名文件即覆盖（`?v=` 哈希也随之变为子主题文件的哈希）。
+- `theme.toml` 的顶层 `slug` 必须与主题目录名完全一致，`theme check` / `theme activate` 会校验（不一致直接报错）；用下方脚手架创建会自动写好。
+- **设置合并**：`[[settings]]` 沿目录链合并——先父主题、后子主题，同名 `key` 由子主题定义覆盖（留在父主题原位置），子主题新增项追加在后；后台「主题设置」页、模板里的 `settings('key')` / `has_setting('key')`、设置 API 都按合并结果工作。设置值按主题 slug 分命名空间存放（`theme.<slug>.<key>`），子主题继承的是父主题的声明与默认值，父主题下已保存的覆盖值不会自动带到子主题。
+
+### 从脚手架开始（推荐）
+
+```bash
+pagella theme new my-skin        # 复制默认主题到 resources/themes/my-skin，并改写 theme.toml 的 slug / name / description
+pagella theme check my-skin      # 校验必需模板、api、slug 与目录名一致、设置项类型等
+pagella theme activate my-skin   # 激活；重启服务或执行 pagella cache rebuild 后生效
+```
+
+也可以不动默认主题，直接新建 `resources/themes/<slug>/theme.toml` 写 `parent = "paper2"`（或 `default`）搭子主题，只放想改的模板/样式/脚本。
 
 ## 2. 模板输出
 
@@ -172,7 +194,7 @@ description = "说明（可选）"
 ## 5. 移植步骤（建议顺序）
 
 1. 新建 `my-theme/`，写 `theme.toml`（`slug`、`api = 1`）。
-2. 复制 `examples/theme-mini/` 作为骨架（它已包含全部必需模板与可用的评论表单字段）。
+2. 复制 `examples/theme-mini/` 作为骨架（独立最小主题：`parent = ""`、不依赖任何内置主题，含全部 11 个必需模板、可选 `tags.html` 与可用的评论表单字段）。不想基于任何现成骨架的话，照本文档的「必需模板 + 模板上下文」从零写这 11 个模板也可以——`theme check` 只要求它们齐备且可预编译，`parent` 不是必填项。
 3. 先把静态外壳（`layout.html` + `partials/head.html`）改好，CSS/JS 放 `assets/`，引用统一走 `theme_asset`。
 4. 逐个替换内容区：列表 → `index.html`（循环 `posts`），文章/页面 → `post.html` / `page.html`；按上表把 WP/Typecho 字段名替换为别名（多数可直接保留原字段名）。
 5. 条件判断改用 `page.is_*`；站点信息改用 `site.*`。
@@ -184,7 +206,7 @@ description = "说明（可选）"
 
 ## 6. 参考
 
-- 完整示例主题：`examples/theme-mini/`（演示别名、条件标签、`widgets`、`theme_version` 注入点）。
+- 完整示例主题：`examples/theme-mini/`（独立最小样板：约 13 个文件、无 `parent`；演示别名、条件标签、`widgets`、可选 `tags.html`、`theme_version` 注入点）。
 - 内置主题：`resources/themes/default/`（纸墨，展示样式与脚本接入方式）。
 - 插件注入点与钩子见 `docs/plugin-dev.md`。
 

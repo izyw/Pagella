@@ -533,10 +533,10 @@ async fn theme_get(c: &Ctx, slug: &str) -> Response {
     };
     let active = c.st.site_opts().theme();
     let files = c.st.themes.list_files(slug).unwrap_or_default();
-    let defaults = m.setting_defaults();
+    let defaults = c.st.themes.merged_setting_defaults(slug);
+    let merged = c.st.themes.merged_settings(slug);
     let site = c.st.site_opts();
-    let settings: Vec<Value> = m
-        .settings
+    let settings: Vec<Value> = merged
         .iter()
         .map(|s| {
             let key = format!("theme.{slug}.{}", s.key);
@@ -551,7 +551,7 @@ async fn theme_get(c: &Ctx, slug: &str) -> Response {
     json_response(
         StatusCode::OK,
         &json!({
-            "slug": m.slug, "name": m.name, "version": m.version, "api": m.api,
+            "slug": slug, "name": m.name, "version": m.version, "api": m.api,
             "author": m.author, "description": m.description, "parent": m.parent,
             "active": active.as_ref() == slug, "settings": settings,
             "files": files.iter().map(|f| json!({"path": f.path, "size": f.size, "editable": f.editable})).collect::<Vec<_>>(),
@@ -684,16 +684,16 @@ async fn theme_settings_save(c: &Ctx, slug: &str) -> Response {
     if let Err(r) = ensure_themes(c) {
         return r;
     }
-    let manifest = match c.st.themes.read_manifest(slug) {
-        Ok(m) => m,
-        Err(e) => return api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("{e:#}")),
-    };
+    if let Err(e) = c.st.themes.read_manifest(slug) {
+        return api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("{e:#}"));
+    }
     let body = match json_body(c) {
         Ok(v) => v,
         Err(r) => return r,
     };
+    let merged = c.st.themes.merged_settings(slug);
     let mut pairs: Vec<(String, String)> = Vec::new();
-    for s in &manifest.settings {
+    for s in &merged {
         let key = format!("theme.{slug}.{}", s.key);
         let val = match body.get(&s.key) {
             Some(Value::String(x)) => x.clone(),
