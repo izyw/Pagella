@@ -1,6 +1,6 @@
 slug = "paper2"
 name = "Paper 2"
-version = "2.1.0"
+version = "2.2.0"
 api = 1
 author = "Pagella"
 description = "Paper 2：双栏文章流与悬浮侧栏、系统字体零外部请求、容器查询响应式；两枚小体积 CSS + 渐进增强脚本，首图预加载、图片骨架与懒加载、三态外观切换。"

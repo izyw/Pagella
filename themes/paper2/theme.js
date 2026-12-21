@@ -340,7 +340,8 @@
   var pageCacheOrder = [];
   var pagePending = {};      // pathname -> Promise
   var prefetchSeen = {};
-  var prefetchBudget = 30;
+  var prefetchBudget = 6;   // 自动（视口内）预取预算：只预取正文区里真正进入视口的链接
+  var prefetchGen = 0;      // 延迟启动代号：换页后作废还没跑的旧回调
   var prefetchIO = null;
   var PJAX_EXCLUDE = /^\/(admin|comment|search|feed|api|assets|media)(\/|$)/;
 
@@ -383,39 +384,50 @@
     return p;
   }
 
-  function prefetchHref(rawHref) {
-    if (prefetchBudget <= 0 || !rawHref || rawHref.charAt(0) === '#') return;
+  function prefetchHref(rawHref, auto) {
+    if (auto && prefetchBudget <= 0) return;
+    if (!rawHref || rawHref.charAt(0) === '#') return;
     var u;
     try { u = new URL(rawHref, location.href); } catch (e) { return; }
     if (!pjaxUsable(u) || u.search) return;
     if (u.pathname === location.pathname) return;
     if (prefetchSeen[u.pathname]) return;
     prefetchSeen[u.pathname] = 1;
-    prefetchBudget--;
+    if (auto) prefetchBudget--;
     fetchPage(u.pathname).catch(function () {});
   }
 
-  function prefetchFromAnchor(a) {
+  function prefetchFromAnchor(a, auto) {
     if (!a || a.target === '_blank' || a.hasAttribute('download')) return;
-    prefetchHref(a.getAttribute('href'));
+    prefetchHref(a.getAttribute('href'), auto);
   }
 
   function observeLinksForPrefetch() {
+    prefetchGen++;
+    var gen = prefetchGen;
     if (prefetchIO) { try { prefetchIO.disconnect(); } catch (e) { /* 忽略 */ } prefetchIO = null; }
-    if (!pjaxActive || !('IntersectionObserver' in window) || prefetchBudget <= 0) return;
-    prefetchIO = new IntersectionObserver(function (entries) {
-      for (var i = 0; i < entries.length; i++) {
-        var en = entries[i];
-        if (!en.isIntersecting) continue;
-        try { prefetchIO.unobserve(en.target); } catch (e) { /* 忽略 */ }
-        prefetchFromAnchor(en.target);
+    prefetchBudget = 6;
+    if (!pjaxActive || !('IntersectionObserver' in window)) return;
+    // 空档后再启动自动预取：不与首屏 CSS / LCP 抢带宽；只观察正文区（main）内真正进入视口的链接，预算 6 个。
+    // 鼠标悬停/聚焦/触摸触发的按需预取（prefetchFromAnchor 不带 auto）不受预算限制。
+    var begin = function () {
+      if (gen !== prefetchGen || !pjaxActive || prefetchBudget <= 0) return;
+      prefetchIO = new IntersectionObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+          var en = entries[i];
+          if (!en.isIntersecting) continue;
+          try { prefetchIO.unobserve(en.target); } catch (e) { /* 忽略 */ }
+          prefetchFromAnchor(en.target, true);
+        }
+      }, { rootMargin: '0px' });
+      var anchors = document.querySelectorAll('main#main a[href]');
+      for (var j = 0; j < anchors.length; j++) {
+        var ah = anchors[j].getAttribute('href') || '';
+        if (ah.charAt(0) === '/' && ah.charAt(1) !== '/' && !anchors[j].target) prefetchIO.observe(anchors[j]);
       }
-    }, { rootMargin: '180px 0px' });
-    var anchors = document.querySelectorAll('a[href]');
-    for (var j = 0; j < anchors.length; j++) {
-      var ah = anchors[j].getAttribute('href') || '';
-      if (ah.charAt(0) === '/' && ah.charAt(1) !== '/' && !anchors[j].target) prefetchIO.observe(anchors[j]);
-    }
+    };
+    if (window.requestIdleCallback) window.requestIdleCallback(begin, { timeout: 2000 });
+    else setTimeout(begin, 1200);
   }
 
   function swapPage(htmlText) {
