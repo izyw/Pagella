@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.18 → 0.9.19：后台批量操作与列表每页条数、主题预取节流、代码结构整理（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.19（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 均无破坏性变更）。启动日志若出现例行「✓ 迁移完成：schema 11」与迁移前留底，是幂等校验，并非发生了结构迁移。
+
+- **后台新功能**：文章 / 页面 / 自定义类型列表加复选框与批量操作（发布 / 改为草稿 / 隐藏 / 待审 / 定时 / 置顶 / 取消置顶 / 删除；页面仅支持发布 / 草稿 / 隐藏）；评论列表加批量通过 / 待审 / 垃圾 / 删除；两处列表工具栏加「每页显示 X 条」下拉（文章类 10/20/50/100，评论 10/30/50/100）。单次批量上限 200 项，作者角色只能操作自己的内容。
+- **主题**：Paper 2 2.2.0 / 纸墨 1.2.0——PJAX 自动预取节流（只预取视口内正文链接、预算 6、`requestIdleCallback` 启动）+ CSS 二次压缩。若曾在线上卷热改主题，升级前先把本仓 `themes/paper2`、`themes/default` 全量同步到卷（属主 `1000:1000`），避免启动时内嵌副本与热改文件哈希不一致而保留旧文件。
+- **代码结构**：纯移动拆分超大源文件（`repo.rs`、`admin/content.rs`、`admin/mod.rs`、`render_public.rs`、`web/lib.rs`、`api.rs`、`api_admin.rs`、`import.rs`、`theme/lib.rs`、`cli/main.rs`）与 `content_write()` / `build_runtime()` 两个大函数；行为不变。
+- 升级步骤：① 备份 `docker compose exec -T app pagella backup`；② `.env` 改 `PAGELLA_IMAGE=izyw/pagella:0.9.19` 后 `docker compose pull app && docker compose up -d app`；③ 验证 `curl -fsS http://127.0.0.1:8787/healthz` 的 `version` 为 `0.9.19`、`schema` 仍为 `11`；④ `docker compose exec -T app pagella cache rebuild` 重建静态页，并确认首页 / 文章页 / 搜索 / 标签页 200。
+
 ## 0.9.17 → 0.9.18：工程化与主题生态收尾（数据库迁移 schema 10 → 11：新增 search_stats 表）
 
 本节对应 0.9.18（schema **10 → 11**）。启动时自动迁移：新增 `search_stats` 表（搜索热词统计）与索引；迁移前照常自动留底 `var/backups/pre-migrate-10-*.db`。升级后请**重建一次静态页**（`pagella cache rebuild`）。

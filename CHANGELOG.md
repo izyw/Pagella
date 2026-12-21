@@ -2,9 +2,19 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.19] - 2026-12-21
 
-- **全自动发版**：`scripts/release.sh <版本> --ci`（本地只做版本 bump + CHANGELOG 检查 + commit + tag，然后 `git push origin HEAD v<版本>`；测试、构建、打包、GitHub Release 与镜像全部由 GitHub Actions `release.yml` 完成）。`release.yml` 增强：镜像构建后推 **GHCR**（`ghcr.io/izyw/pagella:<版本>` 与 `latest`，用内置 `GITHUB_TOKEN`，零配置）；配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets 时同时推 Docker Hub（版本 + `latest`）；`scripts/docker-build.sh` 推送时同步 `latest`；`ci.yml` 支持手动 `workflow_dispatch`。
+**后台批量操作与列表每页条数、主题预取节流、代码结构整理（无数据库迁移：schema 保持 11）**
+
+- **后台批量操作**：文章 / 页面 / 自定义类型列表新增多选复选框与批量操作（发布 / 改为草稿 / 隐藏 / 待审 / 定时 / 置顶 / 取消置顶 / 删除；页面仅支持发布 / 草稿 / 隐藏），评论列表新增批量通过 / 待审 / 垃圾 / 删除。`Actx::form_multi()` + `parse_pairs_multi()` 支持同名多值字段；`admin.js` 增加全选与未选拦截；服务端校验权限（作者仅可操作自己的内容）、单次上限 200 项、CSRF、审计（`content.batch` / `comment.batch`）、缓存 epoch 与静态页轮换/重建；e2e 新增 27 项断言。
+
+- **后台列表「每页显示 X 条」**：文章 / 页面 / 自定义类型列表（10/20/50/100，默认 20）与评论列表（10/30/50/100，默认 30）工具栏新增 `per_page` 下拉（`data-auto-submit` 改变即提交，保留「应用」按钮兜底）；翻页与状态标签链接自动保留 `per_page`，非法值回退默认值。
+
+- **主题预取节流（Paper 2 2.2.0 / 纸墨 1.2.0）**：PJAX 自动预取改为「只观察正文区 `main` 内进入视口的链接 + 预算 6 个 + `requestIdleCallback` 延迟启动（空档后再预取）」，不再在页面加载后立刻并发预取 13 个链接（约 65 KB）；悬停 / 聚焦 / 触摸的按需预取不变。主题 CSS 再用 clean-css `-O2` 压一道（paper.min.css 28,949 → 28,856 B、tokens.min.css 4,383 → 4,364 B）。
+
+- **全自动发版与 CI 增强**：`scripts/release.sh <版本> --ci`（本地只做版本 bump + CHANGELOG 检查 + commit + tag，然后 `git push origin HEAD v<版本>`；测试、构建、打包、GitHub Release 与镜像全部由 GitHub Actions `release.yml` 完成）。`release.yml` 镜像构建后推 **GHCR**（`ghcr.io/izyw/pagella:<版本>` 与 `latest`，用内置 `GITHUB_TOKEN`，零配置）；配置 `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN` secrets 时同时推 Docker Hub（版本 + `latest`）；`scripts/docker-build.sh` 推送时同步 `latest`；`ci.yml` 支持手动 `workflow_dispatch`。
+
+- **代码结构整理（纯移动重构，行为不变）**：把历史超大单文件按职责拆成子模块——`repo.rs`（3,821 行）、`admin/content.rs`（3,222 行）、`admin/mod.rs`、`render_public.rs`、`web/lib.rs`、`api.rs`、`api_admin.rs`、`import.rs`、`theme/lib.rs`、`cli/main.rs` 等；并抽取 `content_write()`（611 → 367 行）与 `ThemeEngine::build_runtime()`（537 → 49 行）的阶段助手。公开 API / 数据库 / 主题接口均无变化；`cargo clippy --all-targets -- -D warnings` 保持 0 警告，e2e 基线 395 项全过。
 
 ## [0.9.18] - 2026-12-21
 
