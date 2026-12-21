@@ -50,7 +50,6 @@
   flex-direction: column;
   min-height: var(--viewport-height, 100vh);
   background: var(--bg);
-  container-type: inline-size;
 }
 
 /* 布局用 Grid 而不是 flex-grow 弹性列：列宽在 CSS 里是定值，浏览器在
@@ -67,6 +66,7 @@
   max-width: 1120px;
   margin-inline: auto;
   padding: 32px clamp(16px, 3cqi, 24px);
+  container-type: inline-size;
 }
 
 .main {
@@ -92,7 +92,8 @@
 }
 
 .side-blocks,
-.side-sticky {
+.side-sticky,
+.sb-author {
   display: contents;
 }
 
@@ -102,6 +103,7 @@
     column-gap: 56px;
     row-gap: 0;
   }
+  .main { padding-right: 16px; }
 
   .sb-hold {
     display: block;
@@ -117,14 +119,24 @@
     grid-column: 2;
     grid-row: 1;
     grid-template-columns: minmax(0, 1fr);
-    align-self: start;
+    align-self: stretch;
+    min-width: 0;
+    overflow: visible;
+  }
+  /* 两段式吸顶：作者卡静态随滚消失，下方模块整段 sticky（top:72）停住；
+     段内过高时内部滚动（隐藏滚动条）。只吸 .side-sticky 一层，勿双层嵌套。 */
+  .sb-author { display: block; }
+  .side-sticky {
     position: sticky;
+    align-self: start;
     top: 72px;
     max-height: calc(100vh - 96px);
+    overflow-x: hidden;
     overflow-y: auto;
     overscroll-behavior: contain;
     scrollbar-width: none;
   }
+  .side-sticky::-webkit-scrollbar { display: none; }
   .sidebar::-webkit-scrollbar { display: none; }
 
   .side-blocks {
@@ -342,12 +354,13 @@
   display: flex;
   align-items: flex-start;
   gap: 28px;
+  max-width: 100%;
   padding: 24px 0;
   border-bottom: 1px solid var(--line);
 }
 .post-card:first-child { padding-top: 0; }
 
-.pc-text { flex: 1 1 0%; min-width: 0; }
+.pc-text { flex: 1 1 0%; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
 
 .pc-meta {
   display: flex;
@@ -382,6 +395,7 @@
 .pc-cover {
   display: block;
   flex: 0 0 40%;
+  max-width: 100%;
   min-width: 120px;
   max-width: 300px;
   order: 1;
@@ -451,6 +465,7 @@
     max-width: none;
     width: 100%;
   }
+  .main { padding-right: 0; }
   .pc-cover .thumb { aspect-ratio: 2.2; }
   .pc-text { padding: 12px 0 22px; }
   .pc-title { margin-top: 6px; font-size: 1rem; line-height: 1.45; }
@@ -689,7 +704,6 @@ a.ac-stat:hover { background: var(--surface2); }
   align-items: center;
   justify-content: space-between;
   height: 30px;
-  margin-inline: -8px;
   padding: 0 8px;
   font-size: 13px;
   line-height: 1.5;
@@ -713,12 +727,12 @@ a.ac-stat:hover { background: var(--surface2); }
   line-height: 1.5;
   color: var(--muted);
 }
-.toc-box { margin-left: -4px; }
+.toc-box { min-width: 0; }
 .toc-list {
   margin: 0;
   padding: 0;
   list-style: none;
-  border-left: 2px solid var(--line2);
+  border-left: 2px solid var(--line);
 }
 .toc-link {
   display: block;
@@ -731,9 +745,13 @@ a.ac-stat:hover { background: var(--surface2); }
   text-decoration: none;
 }
 .toc-link:hover { color: var(--fg); }
+/* 当前小节：链接自带左边框以负边距盖住轨道线，强调色 + 文字转深；
+   与 aria-current=location 同一路径切换（JS 负责属性）。 */
 .toc-link.is-active { color: var(--fg); border-left-color: var(--accent); }
+.toc-list .toc-link[aria-current="location"] { color: var(--fg); border-left-color: var(--accent); }
 .toc-sub { border-left: 0; padding-left: 12px; }
 .toc-sub .toc-link { margin-left: 0; border-left: 0; }
+.toc-sub .toc-link.is-active { color: var(--fg); }
 
 /* ------------------------------------------------------------ page heads */
 
@@ -1002,20 +1020,24 @@ a.ac-stat:hover { background: var(--surface2); }
 .light .tok-c { color: var(--hl-com); }
 
 .prose table {
-  display: block;
-  max-width: 100%;
+  display: table;
+  table-layout: fixed;
+  width: 100%;
   margin: 12px 0 24px;
-  overflow-x: auto;
   border-collapse: collapse;
   border: 1px solid var(--line);
 }
+.prose .table-wrap { overflow-x: auto; max-width: 100%; }
+.prose .table-wrap table { margin-block: 0; }
 .prose th,
 .prose td {
   padding: 8px 12px;
   border: 1px solid var(--line);
   text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
 }
-.prose th { font-weight: 600; background: var(--surface2); }
+.prose th { font-weight: 600; background: var(--accent-soft); }
 
 .prose img { display: block; max-width: 100%; height: auto; }
 .prose figure { margin: 12px 0 24px; }
