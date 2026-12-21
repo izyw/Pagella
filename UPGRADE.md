@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.19 → 0.9.20：Paper 2 侧栏两段式吸顶与双套排序、正文图宽高修复（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.20（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 均无破坏性变更）。
+
+- **行为变化（Paper 2）**：侧边栏改为两段式——作者卡随滚动离开、其余模块吸顶停住（`top: 72px`）；模块顺序拆为首页（`home_sidebar_blocks`）与文章页（`post_sidebar_blocks`）两套独立设置，旧的合并设置 `sidebar_blocks` 仍兼容读取（新键为空时回退）；正文表格改为满宽固定布局，超宽横滚由外层容器负责；目录当前项竖条与 `aria-current` 同步切换。
+- **正文图宽高**：渲染层改为显式传媒体尺寸（不再依赖线程本地），新发布/重渲的站内图会带 `width`/`height`；存量文章在下次保存或全站重建时补上。
+- 升级步骤：① 备份 `docker compose exec -T app pagella backup`；② `.env` 改 `PAGELLA_IMAGE=izyw/pagella:0.9.20` 后 `docker compose pull app && docker compose up -d app`；③ 验证 `curl -fsS http://127.0.0.1:8787/healthz` 的 `version` 为 `0.9.20`、`schema` 仍为 `11`；④ `docker compose exec -T app pagella cache rebuild` 重建静态页，并确认首页 / 文章页 / 搜索 / 标签页 200。
+- 回退：`.env` 改回 `izyw/pagella:0.9.19` 后 `docker compose up -d app`（主题设置新键 `home_sidebar_blocks` / `post_sidebar_blocks` 对旧版无影响，旧版仍按 `sidebar_blocks` 渲染）。
+
 ## 0.9.18 → 0.9.19：后台批量操作与列表每页条数、主题预取节流、代码结构整理（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.19（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 均无破坏性变更）。启动日志若出现例行「✓ 迁移完成：schema 11」与迁移前留底，是幂等校验，并非发生了结构迁移。

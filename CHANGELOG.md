@@ -2,6 +2,18 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [0.9.20] - 2026-12-21
+
+**Paper 2 侧栏两段式吸顶与双套排序、正文图宽高修复（无数据库迁移：schema 保持 11）**
+
+- **正文图宽高修复（渲染层）**：媒体尺寸此前经 thread-local 传入渲染，而渲染跑在 async 请求协程上、跨 await 会换线程，导致查表落空——已发布的站内图没有 `width`/`height`。改为显式经 `RenderHooks.media_size` 传入 `post_process` / `rewrite_imgs`（thread-local 仅作兜底），写入路径（`content_write.rs`、`import.rs`）统一注入；新增渲染层单测 `media_dims_via_hooks_not_threadlocal`。
+- **Paper 2 侧栏两段式吸顶**：作者卡静态随滚消失，下方模块整段 `sticky`（top 72px）停住、段内超高内部滚动（隐藏滚动条）；吸顶段用 `overflow-x: hidden` 防横向裁剪。容器查询移到 `.page-main`（`.page` 开 inline-size 容器会困住 sticky），侧栏网格项恢复满行高给 sticky 留滑行程。
+- **侧栏排序拆两套（设置页）**：新增 `home_sidebar_blocks`（首页：作者卡、最近文章、分类）与 `post_sidebar_blocks`（文章页：作者卡、目录、相关文章、分类）两个 `order` 控件（勾选 + 拖拽），与旧 `sidebar_blocks` 兼容读取（新键为空时回退旧值）；首页与文章页模块顺序按各自语义渲染，不再共用一套顺序。目录当前项与 `aria-current="location"` 在同一路径切换。
+- **目录轨道与竖条**：轨道线用 `--line`，当前项用链接自带左边框 + 负边距盖住轨道（强调色竖条），与属性同步；分类条目去掉负边距外扩，避免撑出吸顶段横向滚动。
+- **表格满宽**：`.prose table` 改为 `display: table; table-layout: fixed; width: 100%`（此前块级表格按内容收缩靠左留白）；超宽横滚由 `.table-wrap` 负责；表头用强调色淡底与数据行区分；单元格允许任意位置换行防溢出。
+- **首页卡片间隙**：双栏时 `.main` 加 16px 右内边距，封面右缘与侧栏左缘之间留可见间隙（不再 0px 贴死）；卡片与文字区加 `max-width: 100%` 防撑出列宽压侧栏；移动端内边距归零。
+- **E2E 预算**：交互 JS gzip 上限 4KB → 5KB（合计 6KB）；新增 Paper 2 同口径断言（CSS gzip 合计、theme.min.js、tokens、字体跳过说明），双主题参数化护栏（`scripts/e2e.sh`，现行 PASS 399 项）。
+
 ## [0.9.19] - 2026-12-21
 
 **后台批量操作与列表每页条数、主题预取节流、代码结构整理（无数据库迁移：schema 保持 11）**
