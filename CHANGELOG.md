@@ -2,7 +2,7 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.23] - 2026-12-22
 
 **微损压缩（WebP q=80）与派生图缓存落盘修复**
 

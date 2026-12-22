@@ -30,6 +30,18 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.22 → 0.9.23：微损压缩开关、派生缓存修复、SVG 上传与 Paper 2 设置扩展（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.23（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容，新增站点选项 `media_micro_lossy`）。
+
+- **微损压缩（可选，默认关）**：站点设置新增「设置 → 媒体与图片 → 微损压缩（WebP q80）」（option `media_micro_lossy`，默认 **关**；`/api/v1/options` PUT 白名单）。开启后 `fm=webp` 派生图改走有损 q80（URL 的 `q` 生效）、正文 / Feed 站内图片自动改写为 q80 派生 URL（原尺寸 fit）、上传尺寸档位用 `media.webp_quality`（默认 75 → 80）有损编码；关闭时全部保持旧的无损行为。
+- **派生图缓存落盘修复**：`render_derived` 改为直接 `atomic_write(cache_path, …)`（此前只写 `.tmp-*` 临时文件、正式缓存永不落盘）；升级后可清 `var/derived/*.tmp-*` 垃圾。
+- **SVG 上传**：媒体库支持 `image/svg+xml`（静态安全校验 + `/media/*.svg` 沙箱 CSP），原文件存储、不重编码、不生成位图档位。
+- **Paper 2 2.4.0**：顶栏 / 侧栏 / 页脚更多可选项与自定义链接（`nav_custom_links` 等），页面壳断点改用视口媒体查询修复双栏 / 吸顶。
+- **Nginx 模板**：四份模板补齐 `location ^~ /media/derived/` 反代到应用。
+- 升级步骤：① 备份 `docker compose exec -T app pagella backup`；② 部署前把仓库 `themes/paper2`、`themes/default` 全量同步到主题卷（`chown -R 1000:1000`）；③ `.env` 改 `PAGELLA_IMAGE=izyw/pagella:0.9.23` 后 `docker compose pull app && docker compose up -d app`；④ 验证 `curl -fsS http://127.0.0.1:8787/healthz` 的 `version` 为 `0.9.23`、`schema` 仍为 `11`；⑤ `docker compose exec -T app pagella cache rebuild` 重建静态页，确认首页 / 文章页 / 搜索 / 标签页 200。
+- 回退：`.env` 改回 `izyw/pagella:0.9.22` 后 `docker compose up -d app`。
+
 ## 0.9.21 → 0.9.22：后台管理界面全面打磨与主题健壮性（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.22（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 无破坏性变更）。
