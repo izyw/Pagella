@@ -13,20 +13,26 @@ pub(crate) async fn users_page(a: &Actx) -> Response {
     let mut trs = String::new();
     let mut del_forms = String::new();
     for u in &users {
+        let sn_line = if u.screen_name.trim().is_empty() {
+            String::new()
+        } else {
+            format!("<br><span class=\"muted small\">{}</span>", esc(&u.screen_name))
+        };
+        let del = if u.id != a.uid() {
+            format!("<button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"udel-{id}\" data-confirm=\"确认删除用户 {name}？\">删除</button>", id = u.id, name = esc(&u.name))
+        } else {
+            "<button class=\"btn btn--ghost btn--sm\" type=\"button\" disabled title=\"不能删除当前登录账号\">删除</button>".to_string()
+        };
         trs.push_str(&format!(
-            "<tr><td class=\"mono\">{id}</td><td><b>{name}</b><br><span class=\"muted small\">{sn}</span></td><td>{mail}</td><td><span class=\"tag\">{role}</span></td><td>{act}</td><td class=\"mono\">{created}</td><td class=\"ops\"><a href=\"/admin/users/{id}\">编辑</a>{del}</td></tr>",
+            "<tr><td class=\"mono\">{id}</td><td><strong class=\"user-name\">{name}</strong>{sn_line}</td><td class=\"user-mail\">{mail}</td><td><span class=\"tag\">{role}</span></td><td>{act}</td><td class=\"col-date mono\">{created}</td><td class=\"col-ops\"><div class=\"ops\"><a class=\"btn btn--sm\" href=\"/admin/users/{id}\">编辑</a>{del}</div></td></tr>",
             id = u.id,
             name = esc(&u.name),
-            sn = esc(&u.screen_name),
+            sn_line = sn_line,
             mail = esc(&u.mail),
             role = esc(&u.role),
             act = if u.activated != 0 { "正常" } else { "停用" },
             created = esc(&fmt_dt(u.created_at, &tz, "%Y-%m-%d")),
-            del = if u.id != a.uid() {
-                format!("<button class=\"link danger\" type=\"submit\" form=\"udel-{id}\" data-confirm=\"确认删除用户 {name}？\">删除</button>", id = u.id, name = esc(&u.name))
-            } else {
-                String::new()
-            }
+            del = del,
         ));
         if u.id != a.uid() {
             del_forms.push_str(&format!(
@@ -37,7 +43,7 @@ pub(crate) async fn users_page(a: &Actx) -> Response {
         }
     }
     let body = format!(
-        "<div class=\"toolbar\"><p class=\"muted small\">角色：admin 全部权限；editor 内容与评论；author 仅自己的文章；visitor 不可登录后台。</p><span class=\"result-meta\"><a class=\"btn btn--primary btn--sm\" href=\"/admin/users/new\">新建用户</a></span></div><div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>ID</th><th>登录名 / 显示名</th><th>邮箱</th><th>角色</th><th>状态</th><th>创建</th><th></th></tr></thead><tbody>{trs}</tbody></table></div></div>{del_forms}",
+        "<div class=\"toolbar\"><p class=\"hint toolbar-note\">角色：admin 全部权限；editor 内容与评论；author 仅自己的文章；visitor 不可登录后台。</p><span class=\"result-meta\"><a class=\"btn btn--primary btn--sm\" href=\"/admin/users/new\">＋ 新建用户</a></span></div><div class=\"panel\"><div class=\"table-wrap\"><table class=\"table users-table\"><thead><tr><th>ID</th><th>登录名 / 显示名</th><th>邮箱</th><th>角色</th><th>状态</th><th class=\"col-date\">创建</th><th class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div></div>{del_forms}",
         trs = trs,
         del_forms = del_forms
     );
@@ -74,17 +80,19 @@ pub(crate) async fn user_edit(a: &Actx, id: i64) -> Response {
         .collect::<String>();
     let heading = if id > 0 { format!("编辑用户：{}", name) } else { "新建用户".to_string() };
     let body = format!(
-        "<div class=\"set-single\"><form method=\"post\" action=\"/admin/users/save\" class=\"form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><div class=\"field-grid\"><label class=\"field\"><span class=\"fl\">登录名（字母数字，不可改）</span><input name=\"name\" value=\"{name}\" {dis} required></label><label class=\"field\"><span class=\"fl\">显示名</span><input name=\"screen_name\" value=\"{sn}\"></label><label class=\"field\"><span class=\"fl\">邮箱</span><input type=\"email\" name=\"mail\" value=\"{mail}\" required></label><label class=\"field\"><span class=\"fl\">个人网址</span><input name=\"url\" value=\"{url}\"></label><label class=\"field\"><span class=\"fl\">角色</span><select name=\"role\">{roles}</select></label><label class=\"field\"><span class=\"fl\">时区（IANA）</span><input name=\"timezone\" value=\"{utz}\"></label><label class=\"field span2\"><span class=\"fl\">{pwd_label}</span><input type=\"password\" name=\"password\" autocomplete=\"new-password\" {pwd_req}></label><label class=\"check span2\"><input type=\"checkbox\" name=\"activated\" value=\"1\"{act}><span>启用账号</span></label></div><div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\">保存</button><a class=\"btn btn--ghost\" href=\"/admin/users\">返回列表</a></div></form></div>",
+        "<div class=\"set-single\"><form method=\"post\" action=\"/admin/users/save\" class=\"form\">{csrf}<input type=\"hidden\" name=\"id\" value=\"{id}\"><div class=\"field-grid\"><label class=\"field\"><span class=\"fl\">登录名</span><input name=\"name\" value=\"{name}\" autocomplete=\"username\" placeholder=\"字母数字\" {dis} required><span class=\"hint\">{name_note}</span></label><label class=\"field\"><span class=\"fl\">显示名</span><input name=\"screen_name\" value=\"{sn}\" autocomplete=\"name\"></label><label class=\"field\"><span class=\"fl\">邮箱</span><input type=\"email\" name=\"mail\" value=\"{mail}\" autocomplete=\"email\" required></label><label class=\"field\"><span class=\"fl\">个人网址</span><input type=\"url\" name=\"url\" value=\"{url}\" autocomplete=\"url\" placeholder=\"https://\"></label><label class=\"field\"><span class=\"fl\">角色</span><select name=\"role\">{roles}</select></label><label class=\"field\"><span class=\"fl\">时区（IANA）</span><input name=\"timezone\" value=\"{utz}\" placeholder=\"Asia/Shanghai\"></label><label class=\"field span2\"><span class=\"fl\">{pwd_label}</span><input type=\"password\" name=\"password\" autocomplete=\"new-password\" placeholder=\"{pwd_ph}\" {pwd_req}></label><label class=\"check span2\"><input type=\"checkbox\" name=\"activated\" value=\"1\"{act}><span>启用账号</span></label></div><div class=\"form-actions\"><button class=\"btn btn--primary\" type=\"submit\">保存</button><a class=\"btn btn--ghost\" href=\"/admin/users\">返回列表</a></div></form></div>",
         csrf = a.form_hidden(),
         id = id,
         name = esc(&name),
+        name_note = if id > 0 { "登录名创建后不可修改" } else { "字母、数字、下划线或连字符；创建后不可修改" },
         dis = if id > 0 { "disabled" } else { "" },
         sn = esc(&sn),
         mail = esc(&mail),
         url = esc(&url),
         roles = roles,
         utz = esc(&tz_user),
-        pwd_label = if id > 0 { "重置密码（留空则不修改）" } else { "初始密码（至少 10 位）" },
+        pwd_label = if id > 0 { "重置密码" } else { "初始密码" },
+        pwd_ph = if id > 0 { "留空则不修改当前密码" } else { "至少 10 位" },
         pwd_req = if id > 0 { "" } else { "required minlength=\"10\"" },
         act = if activated { " checked" } else { "" },
     );

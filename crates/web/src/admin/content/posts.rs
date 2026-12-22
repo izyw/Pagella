@@ -455,7 +455,7 @@ pub(crate) async fn post_edit(a: &Actx, kind: &str, id: i64) -> Response {
     };
     let klabel = kind_label(kind);
     let heading = if id_val > 0 {
-        format!("编辑{klabel}：{}", title)
+        format!("编辑{klabel}")
     } else {
         format!("新建{klabel}")
     };

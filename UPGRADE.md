@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.21 → 0.9.22：后台管理界面全面打磨与主题健壮性（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.22（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 无破坏性变更）。
+
+- **后台管理界面**：逐页统一控件高度、表格列宽与操作列、段落/标签折行与标题层级；编辑页去掉双分割线并缩短页头标题，顶栏「＋ 新建」仅在文章 / 页面列表显示且区分文章与页面；修订历史表格合并列，用户表当前账号删除按钮为禁用态，个人资料分节重排为 01–05 并调整密码表单布局，登录页底部入口分层，仪表盘与工具栏对齐修正。
+- **主题同步（Paper 2 2.3.1 / 纸墨 1.3.0）**：Paper 2 归档页去掉每条缩略图，改为「日期 + 标题」紧凑列表；PJAX 增加 8 秒超时回退、顶部加载条、连点后点优先、saveData/2G 跳过自动预取；Paper 2 页脚署名带程序版本号，侧栏作者头像改为圆角方形。
+- 升级步骤：① 备份 `docker compose exec -T app pagella backup`；② 部署前把仓库 `themes/paper2`、`themes/default` 全量同步到主题卷（`chown -R 1000:1000`），避免旧热改文件被 `keep_user` 保留；③ `.env` 改 `PAGELLA_IMAGE=izyw/pagella:0.9.22` 后 `docker compose pull app && docker compose up -d app`；④ 验证 `curl -fsS http://127.0.0.1:8787/healthz` 的 `version` 为 `0.9.22`、`schema` 仍为 `11`；⑤ `docker compose exec -T app pagella cache rebuild` 重建静态页，确认首页 / 文章页 / 归档页 / 搜索 / 标签页 200。
+- 回退：`.env` 改回 `izyw/pagella:0.9.21` 后 `docker compose up -d app`；若已重建静态页，回退后再执行一次 `pagella cache rebuild`。
+
 ## 0.9.20 → 0.9.21：超大文件纯移动拆分（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.21（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 均无破坏性变更；运行时行为与 0.9.20 完全一致）。

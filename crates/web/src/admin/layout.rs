@@ -285,8 +285,14 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
             if s.is_empty() { u.name.clone() } else { s.to_string() }
         })
         .unwrap_or_default();
-    let new_post = if can(role, "posts") {
+    // 顶栏快捷新建只出现在内容列表页；编辑页/修订历史/设置页/独立模块不再重复主操作
+    let is_editor = body.contains("class=\"editor-form\"") || body.contains("rev-table");
+    let new_post = if is_editor {
+        ""
+    } else if active == "posts" && can(role, "posts") {
         "<a class=\"btn btn--primary btn--sm\" href=\"/admin/posts/new\">＋ 新建文章</a>"
+    } else if active == "pages" && can(role, "pages") {
+        "<a class=\"btn btn--primary btn--sm\" href=\"/admin/pages/new\">＋ 新建页面</a>"
     } else {
         ""
     };

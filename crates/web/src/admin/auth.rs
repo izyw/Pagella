@@ -23,7 +23,7 @@ pub(crate) fn login_page(a: &Actx) -> Response {
         _ => "",
     };
     let body = format!(
-        "{err}<form method=\"post\" action=\"/admin/login\" class=\"form stack\">{csrf}<label>用户名或邮箱<input name=\"username\" autocomplete=\"username\" required autofocus></label><label>密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn primary\" type=\"submit\">登录</button></form><p class=\"muted small\"><a href=\"/admin/forgot\">忘记密码？</a> · <a href=\"/admin/webauthn\">用安全密钥登录</a>（无密码，仅已绑定账号）</p>"
+        "{err}<form method=\"post\" action=\"/admin/login\" class=\"form stack\">{csrf}<label>用户名或邮箱<input name=\"username\" autocomplete=\"username\" placeholder=\"用户名或邮箱\" required autofocus></label><label>密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" placeholder=\"密码\" required></label><button class=\"btn primary\" type=\"submit\">登录</button></form><div class=\"auth-alt\"><a href=\"/admin/forgot\">忘记密码？</a><a href=\"/admin/webauthn\">使用安全密钥登录</a></div><p class=\"auth-note\">安全密钥登录无需密码，仅适用于已绑定安全密钥的账号。</p>"
     ,
         err = err,
         csrf = a.form_hidden(),

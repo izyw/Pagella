@@ -45,7 +45,7 @@ pub(crate) async fn tools_page(a: &Actx) -> Response {
     for (idx, (name, size, mtime)) in backups.iter().enumerate() {
         let dl = percent_encoding::utf8_percent_encode(name, percent_encoding::NON_ALPHANUMERIC).to_string();
         rows.push_str(&format!(
-            "<tr><td class=\"mono\">{name}</td><td class=\"mono\">{kb:.0} KB</td><td class=\"mono\">{time}</td><td class=\"col-ops\"><div class=\"actions\"><a class=\"btn btn--ghost btn--sm\" href=\"/admin/tools/backup/{dl}\">下载</a><button class=\"link\" type=\"submit\" form=\"rs-{idx}\">恢复此备份</button></div></td></tr>",
+            "<tr><td class=\"mono\">{name}</td><td class=\"mono\">{kb:.0} KB</td><td class=\"mono\">{time}</td><td class=\"col-ops\"><div class=\"ops\"><a class=\"btn btn--ghost btn--sm\" href=\"/admin/tools/backup/{dl}\">下载</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"rs-{idx}\">恢复此备份</button></div></td></tr>",
             name = esc(name),
             kb = *size as f64 / 1024.0,
             time = esc(&fmt_dt(*mtime, &tz, "%Y-%m-%d %H:%M:%S")),
@@ -92,7 +92,7 @@ pub(crate) async fn tools_page(a: &Actx) -> Response {
             "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">仅清缓存</p><p class=\"task-desc\">只清空内存缓存，不重建静态页。</p></div><form method=\"post\" action=\"/admin/tools/flush\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">仅清缓存</button></form></div>",
             "<div class=\"task\"><div class=\"task-info\"><p class=\"task-name\">检查更新</p><p class=\"task-desc\">查询最新发布版本并与当前版本对比。</p></div><form method=\"post\" action=\"/admin/tools/check-update\">{csrf}<button class=\"btn btn--sm\" type=\"submit\">检查更新</button></form></div>",
             "</div>",
-            "<div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{bc}</span>现有备份</h2></div></div>",
+            "<div class=\"sec-head subsec\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{bc}</span>现有备份</h2></div></div>",
             "<div class=\"panel\"><div class=\"table-wrap\"><table class=\"table\"><thead><tr><th>文件名</th><th>大小</th><th>时间</th><th class=\"col-ops\">操作</th></tr></thead><tbody>{rows}</tbody></table></div></div>",
             "<p class=\"hint\">数据目录下的 static 相关目录：{si}</p></section>",
             "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">02</span>导入内容</h2>",
