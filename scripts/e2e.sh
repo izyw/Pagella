@@ -959,12 +959,16 @@ else
   C=$(api GET "/admin/media?view=list&batch=1" -b "$JAR")
   need "后台媒体列表批量模式 → 200" "$C" "200"
   BODY_ML=$(body)
-  need "媒体列表容器含 is-batch" "$BODY_ML" 'class="media-list is-batch"'
+  need "媒体列表为账本式表格" "$BODY_ML" 'class="table media-table"'
+  need "媒体列表表头含图标/文件/类型/尺寸/大小/操作列" "$BODY_ML" '<th scope="col" class="col-icon">图标</th><th scope="col" class="col-file">文件</th><th scope="col" class="col-kind">类型</th><th scope="col" class="col-dims">尺寸</th><th scope="col" class="col-size num">大小</th><th scope="col" class="col-ops">操作</th>'
   need "媒体列表行" "$BODY_ML" 'class="media-row"'
-  need "媒体列表缩略图" "$BODY_ML" 'class="media-thumb"'
-  need "媒体列表类型/尺寸行" "$BODY_ML" 'class="media-sub"'
+  need "媒体列表左侧小图标" "$BODY_ML" 'class="media-icon"'
+  need "媒体列表文件列" "$BODY_ML" 'class="media-file"'
+  need "媒体列表展开元数据行" "$BODY_ML" 'class="media-meta-row"'
   need "媒体列表含元数据编辑表单" "$BODY_ML" 'class="media-meta-form"'
   need "媒体列表批量复选框" "$BODY_ML" 'form="batch-form"'
+  need "媒体列表表头全选" "$BODY_ML" 'data-batch-all="batch-form"'
+  need "媒体列表编辑按钮" "$BODY_ML" 'data-media-meta='
   need "媒体工具栏含视图切换" "$BODY_ML" 'aria-label="媒体显示方式"'
   need "媒体列表编辑表单保留列表视图" "$BODY_ML" 'name="view" value="list"'
   need "批量表单含清空元数据动作" "$BODY_ML" 'value="clear_meta"'
@@ -1175,8 +1179,8 @@ need "搜索结果含命中文章" "$(body)" "Hugo 能力文章"
 C=$(api GET "/search/?q=%E9%BE%99%E7%8C%AB&year=$YEAR_NOW"); need "搜索年份分面 → 200" "$C" "200"
 C=$(api GET "/search/?q=%E9%BE%99%E7%8C%AB&cat=%E6%8A%80%E6%9C%AF"); need "搜索分类过滤 → 200" "$C" "200"
 # 5) 静态产物：llms.txt / llms-full.txt / index.md / index.json（等待异步重建落盘）
-for _ in $(seq 1 40); do
-  if [ -f "$TMP/data/static/llms.txt" ] && [ -f "$TMP/data/static/hugo-e2e-new/index.json" ]; then break; fi
+for _ in $(seq 1 80); do
+  if [ -f "$TMP/data/static/hugo-e2e-new/index.json" ] && grep -q "/hugo-e2e-new/" "$TMP/data/static/llms.txt" 2>/dev/null; then break; fi
   sleep 0.25
 done
 for f in "$TMP/data/static/llms.txt" "$TMP/data/static/llms-full.txt" "$TMP/data/static/hugo-e2e-new/index.md" "$TMP/data/static/hugo-e2e-new/index.json"; do

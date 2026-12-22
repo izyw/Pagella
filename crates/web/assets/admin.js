@@ -705,6 +705,23 @@
     );
   })();
 
+  /* ---------- N.5 媒体库列表：展开 / 收起行内元数据表单 ---------- */
+
+  (function () {
+    document.addEventListener("click", function (e) {
+      var btn = e.target && e.target.closest ? e.target.closest("[data-media-meta]") : null;
+      if (!btn) return;
+      var id = btn.getAttribute("data-media-meta");
+      var row = document.getElementById("media-meta-" + id);
+      if (!row) return;
+      var open = row.hasAttribute("hidden");
+      if (open) row.removeAttribute("hidden");
+      else row.setAttribute("hidden", "");
+      btn.setAttribute("aria-expanded", open ? "true" : "false");
+      btn.textContent = open ? "收起元数据" : "编辑元数据";
+    });
+  })();
+
   /* ---------- N+1. 下拉筛选自动提交（每页条数等 data-auto-submit） ---------- */
 
   document.addEventListener("change", function (e) {

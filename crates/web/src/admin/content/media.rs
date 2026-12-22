@@ -181,37 +181,71 @@ fn media_card_html(
     )
 }
 
-fn media_row_html(
+fn media_table_ops_html(url: &str, path: &str, id: i64) -> String {
+    format!(
+        "<span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link\" type=\"button\" data-media-meta=\"{id}\" aria-expanded=\"false\" aria-controls=\"media-meta-{id}\">编辑元数据</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span>",
+        url = esc(url),
+        path = esc(path),
+        id = id,
+    )
+}
+
+fn media_table_html(
     a: &Actx,
-    m: &pagella_core::models::Media,
+    rows: &[pagella_core::models::Media],
     batch_mode: bool,
+    page: i64,
+    total: i64,
     nav: &str,
 ) -> String {
-    let url = format!("/media/{}", m.path);
-    let img_alt = if m.alt.trim().is_empty() {
-        pagella_core::util::take_chars(&m.path, 24)
+    let colspan = if batch_mode { 7 } else { 6 };
+    let check_th = if batch_mode {
+        "<th scope=\"col\" class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></label></th>"
     } else {
-        m.alt.clone()
+        ""
     };
-    let kind = media_kind(&m.mime);
-    let dims = if m.width > 0 && m.height > 0 {
-        format!("{}×{} · ", m.width, m.height)
-    } else {
-        String::new()
-    };
-    let kb = m.bytes as f64 / 1024.0;
+    let mut trs = String::new();
+    for m in rows {
+        let url = format!("/media/{}", m.path);
+        let img_alt = if m.alt.trim().is_empty() {
+            pagella_core::util::take_chars(&m.path, 24)
+        } else {
+            m.alt.clone()
+        };
+        let kind = media_kind(&m.mime);
+        let dims = if m.width > 0 && m.height > 0 {
+            format!("{}×{}", m.width, m.height)
+        } else {
+            "—".to_string()
+        };
+        let kb = m.bytes as f64 / 1024.0;
+        let check_td = if batch_mode {
+            format!("<td class=\"col-check\">{}</td>", media_check_html(m, true))
+        } else {
+            String::new()
+        };
+        trs.push_str(&format!(
+            "<tr class=\"media-row\">{check_td}<td class=\"col-icon\"><a class=\"media-icon\" href=\"{url}\" target=\"_blank\" rel=\"noopener\" title=\"打开原文件\">{preview}</a></td><td class=\"col-file\"><a class=\"media-file\" href=\"{url}\" target=\"_blank\" rel=\"noopener\" title=\"{path_attr}\">{path}</a></td><td class=\"col-kind\">{kind}</td><td class=\"col-dims\">{dims}</td><td class=\"col-size num\">{kb:.0} KB</td><td class=\"col-ops\">{ops}</td></tr><tr class=\"media-meta-row\" id=\"media-meta-{id}\" hidden><td colspan=\"{colspan}\">{form}</td></tr>",
+            check_td = check_td,
+            url = esc(&url),
+            preview = media_preview(&url, &img_alt, &kind, m),
+            path_attr = esc(&m.path),
+            path = media_path_html(&m.path),
+            kind = esc(&kind),
+            dims = dims,
+            kb = kb,
+            ops = media_table_ops_html(&url, &m.path, m.id),
+            id = m.id,
+            colspan = colspan,
+            form = media_meta_form_html(&a.csrf, nav, m.id, m),
+        ));
+    }
     format!(
-        "<article class=\"media-row\">{check}<a class=\"media-thumb\" href=\"{url}\" target=\"_blank\" rel=\"noopener\">{preview}</a><div class=\"media-info\"><a class=\"media-title\" href=\"{url}\" target=\"_blank\" rel=\"noopener\" title=\"{path_attr}\">{path}</a><div class=\"media-sub\"><span class=\"media-kind\">{kind}</span><span aria-hidden=\"true\">·</span><span>{dims}{kb:.0} KB</span></div><details class=\"media-edit\"><summary>标题 / 替代文本 / 说明</summary>{form}</details></div><div class=\"media-ops\">{ops}</div></article>",
-        check = media_check_html(m, batch_mode),
-        url = esc(&url),
-        preview = media_preview(&url, &img_alt, &kind, m),
-        path_attr = esc(&m.path),
-        path = media_path_html(&m.path),
-        kind = esc(&kind),
-        dims = dims,
-        kb = kb,
-        form = media_meta_form_html(&a.csrf, nav, m.id, m),
-        ops = media_ops_html(&url, &m.path, m.id),
+        "<div class=\"table-wrap\"><table class=\"table media-table\"><caption class=\"sr\">媒体库列表，共 {total} 项，当前第 {page} 页</caption><thead><tr>{check_th}<th scope=\"col\" class=\"col-icon\">图标</th><th scope=\"col\" class=\"col-file\">文件</th><th scope=\"col\" class=\"col-kind\">类型</th><th scope=\"col\" class=\"col-dims\">尺寸</th><th scope=\"col\" class=\"col-size num\">大小</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>",
+        total = total,
+        page = page,
+        check_th = check_th,
+        trs = trs,
     )
 }
 
@@ -233,30 +267,16 @@ pub(crate) async fn media_page(a: &Actx) -> Response {
     let total_pages = ((total + MEDIA_LIMIT - 1) / MEDIA_LIMIT).max(1);
     let nav = media_nav_inputs(view, page);
 
-    let mut items = String::new();
-    for m in &rows {
-        if view == "list" {
-            items.push_str(&media_row_html(a, m, batch_mode, &nav));
-        } else {
-            items.push_str(&media_card_html(a, m, batch_mode, &nav));
-        }
-    }
-    if items.is_empty() {
-        items = "<div class=\"empty\"><p class=\"empty-title\">还没有上传任何媒体</p><p class=\"empty-hint\">选择图片上传后会在这里展示。</p></div>".to_string();
-    }
-    let list_cls = if batch_mode {
-        "media-list is-batch"
+    let view_block = if rows.is_empty() {
+        "<div class=\"empty\"><p class=\"empty-title\">还没有上传任何媒体</p><p class=\"empty-hint\">选择图片上传后会在这里展示。</p></div>".to_string()
+    } else if view == "list" {
+        media_table_html(a, &rows, batch_mode, page, total, &nav)
     } else {
-        "media-list"
-    };
-    let view_block = if view == "list" {
-        if rows.is_empty() {
-            format!("<div class=\"{} is-empty\">{}</div>", list_cls, items)
-        } else {
-            format!("<div class=\"{}\">{}</div>", list_cls, items)
+        let mut cards = String::new();
+        for m in &rows {
+            cards.push_str(&media_card_html(a, m, batch_mode, &nav));
         }
-    } else {
-        format!("<div class=\"media-grid\">{}</div>", items)
+        format!("<div class=\"media-grid\">{}</div>", cards)
     };
 
     let mut del_forms = String::new();
@@ -301,11 +321,17 @@ pub(crate) async fn media_page(a: &Actx) -> Response {
             "批量操作"
         }
     );
+    let batch_all = if view == "list" {
+        String::new()
+    } else {
+        "<label class=\"batch-all\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label>".to_string()
+    };
     let batch_form = if batch_mode {
         format!(
-            "<form id=\"batch-form\" method=\"post\" action=\"/admin/media/batch\" class=\"batch-form\" data-batch>{csrf}{nav}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选复选框后可批量操作\">勾选复选框后可批量操作</span><label class=\"batch-all\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option><optgroup label=\"元数据\"><option value=\"clear_meta\">清空元数据</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup></select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的媒体执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
+            "<form id=\"batch-form\" method=\"post\" action=\"/admin/media/batch\" class=\"batch-form\" data-batch>{csrf}{nav}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选复选框后可批量操作\">勾选复选框后可批量操作</span>{batch_all}<div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option><optgroup label=\"元数据\"><option value=\"clear_meta\">清空元数据</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup></select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的媒体执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
             csrf = a.form_hidden(),
             nav = nav,
+            batch_all = batch_all,
         )
     } else {
         String::new()
