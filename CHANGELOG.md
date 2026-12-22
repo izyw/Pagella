@@ -2,6 +2,10 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+- **Paper 2 2.4.2：站点图标改为朱砂底 + 墨黑底条**：`themes/paper2/favicon.svg` 的黑底（`#1d1914`）换成主题强调色朱砂 `#bc2823`（纸白 P `#f8f5f0`、内孔随底色、P 下底条改为墨黑 `#1d1914`）；`partials/head.html` 的默认 favicon 链接由 `theme_url()/favicon.svg` 改为 `{{ 'favicon.svg'|theme_asset }}`（输出 `?v=<sha8>` 内容哈希，换图即换 URL，避免一年 `immutable` 缓存与子主题继承路径问题）。
+
 ## [0.9.25] - 2026-12-22
 
 **后台媒体库：新增列表视图与批量管理**

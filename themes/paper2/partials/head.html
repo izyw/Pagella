@@ -29,7 +29,7 @@
 {% endif %}<link rel="alternate" type="application/rss+xml" title="{{ site.name }}" href="{{ site_url('/feed/') }}">
 <link rel="alternate" type="application/atom+xml" title="{{ site.name }}" href="{{ site_url('/feed/atom/') }}">
 {% set _fav = settings('favicon') %}{% if _fav %}<link rel="icon" href="{{ _fav }}">
-{% else %}<link rel="icon" type="image/svg+xml" href="{{ theme_url() }}/favicon.svg">
+{% else %}<link rel="icon" type="image/svg+xml" href="{{ 'favicon.svg'|theme_asset }}">
 {% endif %}
 <link rel="preload" as="script" href="{{ 'theme.min.js'|theme_asset }}">
 {% if plugin_head %}{{ plugin_head|safe }}{% endif %}
