@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- **后台批量操作改为按需进入（文章 / 评论）**：默认列表恢复干净布局——不再显示勾选列与批量操作条；工具栏右侧仅留一个低调的文字链接「批量操作」，点击进入 `?batch=1` 批量模式（保留当前 `status`/`q`/`per_page` 筛选），此时才出现勾选列、批量条与「退出批量」链接；退出、翻页、切换标签或提交后回到普通列表。评论列表默认保持原两列作者+正文栅格，仅 `.cm-list.is-batch` 启用三列批量栅格。e2e 断言同步改为「默认干净 + 批量模式可用」并新增筛选保留校验。
+
 - **Paper 2 2.3.1 归档页精简**：归档（`/archives/`、年/月归档）去掉每条文章右侧的缩略图/生成占位封面，`.yg-row` 改为「日期 + 标题」两列紧凑列表（模板、CSS 与图片骨架脚本清理 `yg-thumb`/`yg-gen`），页面明显变短。e2e 新增 2 项断言。
 
 - **PJAX 健壮性（Paper 2 2.3.0 / 纸墨 1.3.0）**：① 点击未命中缓存时页面顶部显示 2px 加载指示条（`html.pjax-loading`，`prefers-reduced-motion` 下静态显示）；② `fetchPage` 加 `AbortController` + 8s 超时（超时/中止自动回退整页导航）；③ 导航代次 `navSeq`：快速连点多个链接时后点优先，旧请求晚到/失败不再改页或跳转（含 `popstate` 后退）；④ 自动预取在 `navigator.connection.saveData` 或 `2g` / `slow-2g` 时跳过（悬停/聚焦/触摸按需预取保留）；⑤ Paper 2 页脚「Powered by Pagella」带上程序版本号（与纸墨主题一致的 `app_version`）；⑥ Paper 2 侧栏作者卡头像由圆形改为 10px 圆角方形。两主题 `theme.min.js` gzip 仍在 ≤5KB 预算内；e2e 新增 10 项断言。

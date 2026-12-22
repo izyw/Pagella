@@ -22,6 +22,7 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
         .filter(|n| per_page_choices.contains(n))
         .unwrap_or(30);
     let limit = per_page;
+    let batch_mode = a.query.get("batch").map(|v| v == "1").unwrap_or(false);
     let (rows, total) = repo::comments_admin(&a.st.db, status.as_deref(), None, None, limit, (page - 1) * limit)
         .await
         .unwrap_or_default();
@@ -72,10 +73,18 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
             id = c.id,
             csrf = a.form_hidden()
         ));
+        let check = if batch_mode {
+            format!(
+                "<label class=\"cm-check\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择评论 #{id}\"></label>",
+                id = c.id
+            )
+        } else {
+            String::new()
+        };
         items.push_str(&format!(
             concat!(
                 "<article class=\"cm-item is-{st_cls}\">",
-                "<label class=\"cm-check\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择评论 #{id}\"></label>",
+                "{check}",
                 "<div class=\"cm-who\"><strong class=\"cm-author\">{author}</strong>",
                 "<span class=\"line mono\">{mail}</span>{url_line}",
                 "<div class=\"cm-tagrow\"><span class=\"tag st-{st}\">{st_label}</span><span class=\"mono\">#{id}</span><span class=\"mono\">{time}</span><span class=\"mono\">{ip}</span></div>",
@@ -87,6 +96,7 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
                 "</div></article>",
             ),
             id = c.id,
+            check = check,
             st = esc(&c.status),
             st_cls = if c.status == "waiting" { "waiting" } else if c.status == "spam" { "spam" } else { "ok" },
             st_label = esc(status_label(&c.status)),
@@ -145,16 +155,47 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
     let perpage_form = format!(
         "<form method=\"get\" action=\"/admin/comments\" class=\"inline-form perpage-form\">{hidden_status2}<label class=\"small\" for=\"per-page\">每页</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>"
     );
-    let batch_form = format!(
-        "<form id=\"batch-form\" method=\"post\" action=\"/admin/comments/batch\" class=\"batch-form\" data-batch>{csrf}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选左侧复选框后可批量操作\">勾选左侧复选框后可批量操作</span><label class=\"batch-all\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option><optgroup label=\"状态\"><option value=\"approved\">通过</option><option value=\"waiting\">待审</option><option value=\"spam\">垃圾</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup></select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的评论执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
-        csrf = a.form_hidden()
+    let mut filter_parts: Vec<String> = Vec::new();
+    if let Some(s) = status.as_deref() {
+        filter_parts.push(format!("status={s}"));
+    }
+    if per_page != 30 {
+        filter_parts.push(format!("per_page={per_page}"));
+    }
+    let batch_href = {
+        let mut parts = filter_parts;
+        if !batch_mode {
+            parts.push("batch=1".to_string());
+        }
+        if parts.is_empty() {
+            "/admin/comments".to_string()
+        } else {
+            format!("/admin/comments?{}", parts.join("&"))
+        }
+    };
+    let batch_toggle = format!(
+        "<a class=\"batch-toggle{}\" href=\"{}\">{}</a>",
+        if batch_mode { " is-on" } else { "" },
+        batch_href,
+        if batch_mode { "退出批量" } else { "批量操作" }
     );
+    let batch_form = if batch_mode {
+        format!(
+            "<form id=\"batch-form\" method=\"post\" action=\"/admin/comments/batch\" class=\"batch-form\" data-batch>{csrf}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选左侧复选框后可批量操作\">勾选左侧复选框后可批量操作</span><label class=\"batch-all\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option><optgroup label=\"状态\"><option value=\"approved\">通过</option><option value=\"waiting\">待审</option><option value=\"spam\">垃圾</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup></select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的评论执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
+            csrf = a.form_hidden()
+        )
+    } else {
+        String::new()
+    };
+    let cm_list_cls = if batch_mode { "cm-list is-batch" } else { "cm-list" };
     let body = format!(
-        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><div class=\"toolbar-tools\"><span class=\"result-meta muted small\">共 {total} 条</span>{perpage_form}</div></div>{batch_form}<div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><div class=\"toolbar-tools\">{batch_toggle}<span class=\"result-meta muted small\">共 {total} 条</span>{perpage_form}</div></div>{batch_form}<div class=\"panel\"><div class=\"{cm_list_cls}\">{items}</div></div>{pager}{del_forms}",
         tabs = tabs,
+        batch_toggle = batch_toggle,
         total = total,
         perpage_form = perpage_form,
         batch_form = batch_form,
+        cm_list_cls = cm_list_cls,
         items = items,
         pager = pager,
         del_forms = del_forms

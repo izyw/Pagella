@@ -20,6 +20,7 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         .filter(|n| per_page_choices.contains(n))
         .unwrap_or(20);
     let limit = per_page;
+    let batch_mode = a.query.get("batch").map(|v| v == "1").unwrap_or(false);
     let (rows, total) = repo::admin_list_contents(&a.st.db, kind, status.as_deref(), q.as_deref(), limit, (page - 1) * limit)
         .await
         .unwrap_or_default();
@@ -38,11 +39,21 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         } else {
             String::new()
         };
+        let check_td = if batch_mode {
+            format!(
+                "<td class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择《{title}》\"></label></td>",
+                id = c.id,
+                title = esc(&c.title)
+            )
+        } else {
+            String::new()
+        };
         trs.push_str(&format!(
-            "<tr><td class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择《{title}》\"></label></td><td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
+            "<tr>{check_td}<td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
             base = base,
             id = c.id,
             title = esc(&c.title),
+            check_td = check_td,
             url = esc(&url),
             badge = badge_cls(&c.status),
             label = esc(status_label(&c.status)),
@@ -53,7 +64,10 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         ));
     }
     if trs.is_empty() {
-        trs.push_str("<tr><td colspan=\"7\" class=\"muted\">暂无内容</td></tr>");
+        let colspan = if batch_mode { 7 } else { 6 };
+        trs.push_str(&format!(
+            "<tr><td colspan=\"{colspan}\" class=\"muted\">暂无内容</td></tr>"
+        ));
     }
     // 外部删除表单
     let mut del_forms = String::new();
@@ -76,6 +90,33 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
     }
     let pager = pager_html(&base, page, total_pages, extra);
     let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let mut filter_parts: Vec<String> = Vec::new();
+    if let Some(s) = status.as_deref() {
+        filter_parts.push(format!("status={s}"));
+    }
+    if let Some(qv) = q.as_deref() {
+        filter_parts.push(format!("q={}", enc(qv)));
+    }
+    if per_page != 20 {
+        filter_parts.push(format!("per_page={per_page}"));
+    }
+    let batch_href = {
+        let mut parts = filter_parts.clone();
+        if !batch_mode {
+            parts.push("batch=1".to_string());
+        }
+        if parts.is_empty() {
+            base.to_string()
+        } else {
+            format!("{}?{}", base, parts.join("&"))
+        }
+    };
+    let batch_toggle = format!(
+        "<a class=\"batch-toggle{}\" href=\"{}\">{}</a>",
+        if batch_mode { " is-on" } else { "" },
+        esc(&batch_href),
+        if batch_mode { "退出批量" } else { "批量操作" }
+    );
     let tab = |label: &str, st: &str, n: i64| -> String {
         let mut href = if st.is_empty() {
             base.to_string()
@@ -145,21 +186,32 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
     let batch_opts = format!(
         "{batch_opts}<optgroup label=\"排序\"><option value=\"sticky\">置顶</option><option value=\"unsticky\">取消置顶</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup>"
     );
-    let batch_form = format!(
-        "<form id=\"batch-form\" method=\"post\" action=\"{base}/batch\" class=\"batch-form\" data-batch>{csrf}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选左侧复选框后可批量操作\">勾选左侧复选框后可批量操作</span><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option>{batch_opts}</select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的内容执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
-        base = base,
-        csrf = a.form_hidden(),
-        batch_opts = batch_opts,
-    );
+    let batch_form = if batch_mode {
+        format!(
+            "<form id=\"batch-form\" method=\"post\" action=\"{base}/batch\" class=\"batch-form\" data-batch>{csrf}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选左侧复选框后可批量操作\">勾选左侧复选框后可批量操作</span><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option>{batch_opts}</select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的内容执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
+            base = base,
+            csrf = a.form_hidden(),
+            batch_opts = batch_opts,
+        )
+    } else {
+        String::new()
+    };
+    let check_th = if batch_mode {
+        "<th scope=\"col\" class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></label></th>"
+    } else {
+        ""
+    };
     let body = format!(
-        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div><div class=\"toolbar-tools\">{search}{perpage_form}</div></div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\" class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></label></th><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div><div class=\"toolbar-tools\">{batch_toggle}{search}{perpage_form}</div></div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr>{check_th}<th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
         tabs = tabs,
+        batch_toggle = batch_toggle,
         search = search,
         perpage_form = perpage_form,
         batch_form = batch_form,
         title = esc(&title),
         total = total,
         page = page,
+        check_th = check_th,
         trs = trs,
         pager = pager,
         del_forms = del_forms,

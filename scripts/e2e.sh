@@ -1005,23 +1005,37 @@ OUT=$("$BIN" --config "$TMP/config.toml" cache rebuild --stats 2>&1)
 need "cache rebuild --stats 输出页数" "$OUT" "静态文件"
 
 echo
-echo "[3/3++++] 后台批量操作（文章 / 评论）"
+echo "[3/3++++] 后台批量操作（文章 / 评论，按需批量模式）"
+# 默认列表保持干净：无勾选列/批量条，只在工具栏留一个低调的「批量操作」入口
 C=$(api GET /admin/posts -b "$JAR")
-need "文章列表含批量表单" "$(body)" 'id="batch-form"'
-need "文章列表含多选 ids 复选框" "$(body)" 'name="ids"'
-need "文章列表含全选控件" "$(body)" 'data-batch-all="batch-form"'
-need "文章列表批量条（计数/分组下拉/按钮）" "$(body)" 'class="batch-bar"'
-need "文章列表批量下拉默认占位" "$(body)" '<option value="">批量操作…</option>'
-need "文章列表批量下拉分组" "$(body)" '<optgroup label="状态">'
-need "文章列表批量执行按钮" "$(body)" 'data-batch-submit'
-need "文章列表批量取消选择按钮" "$(body)" 'data-batch-clear'
-need "文章列表工具栏右侧分组" "$(body)" 'class="toolbar-tools"'
+H=$(body)
+need "文章列表默认含工具栏右侧分组" "$H" 'class="toolbar-tools"'
+need "文章列表默认含批量操作入口" "$H" 'class="batch-toggle"'
+if printf '%s' "$H" | grep -q 'id="batch-form"\|name="ids"\|class="batch-bar"\|col-check'; then bad "文章列表默认不应出现批量条/勾选列"; else ok "文章列表默认干净（无批量条/勾选列）"; fi
+C=$(api GET "/admin/posts?status=publish&per_page=50" -b "$JAR")
+need "批量入口保留筛选参数" "$(body)" 'status=publish&amp;per_page=50&amp;batch=1'
+C=$(api GET "/admin/posts?batch=1" -b "$JAR")
+need "文章批量模式含批量表单" "$(body)" 'id="batch-form"'
+need "文章批量模式含多选 ids 复选框" "$(body)" 'name="ids"'
+need "文章批量模式含全选控件" "$(body)" 'data-batch-all="batch-form"'
+need "文章批量模式含批量条" "$(body)" 'class="batch-bar"'
+need "文章批量模式批量下拉默认占位" "$(body)" '<option value="">批量操作…</option>'
+need "文章批量模式批量下拉分组" "$(body)" '<optgroup label="状态">'
+need "文章批量模式批量执行按钮" "$(body)" 'data-batch-submit'
+need "文章批量模式批量取消选择按钮" "$(body)" 'data-batch-clear'
+need "文章批量模式含退出链接" "$(body)" '退出批量'
 C=$(api GET /admin/comments -b "$JAR")
-need "评论列表含批量表单" "$(body)" 'action="/admin/comments/batch"'
-need "评论列表含多选 ids 复选框" "$(body)" 'name="ids"'
-need "评论列表批量条" "$(body)" 'class="batch-bar"'
-need "评论列表批量下拉分组" "$(body)" '<optgroup label="危险">'
-need "评论列表批量取消选择按钮" "$(body)" 'data-batch-clear'
+H=$(body)
+need "评论列表默认含批量操作入口" "$H" 'class="batch-toggle"'
+if printf '%s' "$H" | grep -q 'action="/admin/comments/batch"\|name="ids"\|class="batch-bar"\|cm-check\|is-batch'; then bad "评论列表默认不应出现批量条/勾选列"; else ok "评论列表默认干净（无批量条/勾选列）"; fi
+C=$(api GET "/admin/comments?batch=1" -b "$JAR")
+need "评论批量模式含批量表单" "$(body)" 'action="/admin/comments/batch"'
+need "评论批量模式含多选 ids 复选框" "$(body)" 'name="ids"'
+need "评论批量模式含 batch 栅格" "$(body)" 'class="cm-list is-batch"'
+need "评论批量模式含批量条" "$(body)" 'class="batch-bar"'
+need "评论批量模式批量下拉分组" "$(body)" '<optgroup label="危险">'
+need "评论批量模式批量取消选择按钮" "$(body)" 'data-batch-clear'
+need "评论批量模式含退出链接" "$(body)" '退出批量'
 
 # 新建两篇草稿文章后批量发布 / 改草稿 / 置顶 / 删除
 C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" --data-urlencode "title=批量操作甲" --data-urlencode "slug=batch-a" --data-urlencode "text=批量测试正文甲" --data-urlencode "status=draft" --data-urlencode "allow_comment=1")
