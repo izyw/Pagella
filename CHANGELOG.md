@@ -2,7 +2,7 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.25] - 2026-12-22
 
 **后台媒体库：新增列表视图与批量管理**
 

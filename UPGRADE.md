@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.24 → 0.9.25：后台媒体库列表视图与批量管理、PJAX `.html` 固定链接修复（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.25（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；内含 Paper 2 2.4.1 / 纸墨 1.3.1）。
+
+- **后台媒体库列表视图**：`/admin/media` 支持卡片 / 列表切换（默认卡片，`?view=list` 列表）；列表每行显示缩略图、类型 / 尺寸 / 大小、完整路径、复制 URL / Markdown、删除及可展开的元数据编辑表单；非图片媒体采用类型占位。上传、保存元数据、删除与批量操作的重定向保留 `view` / `page`。
+- **后台媒体库批量管理**：工具栏「批量操作」进入 `?batch=1`，卡片与列表均可多选、全选本页、取消选择并显示计数；`clear_meta` 清空标题 / 替代文本 / 说明，`delete` 删除媒体记录、原图与全部派生尺寸并清空内容封面引用（触发 `action.media.deleted`）。单次上限 200 项，CSRF 校验，作者仅能操作自己上传的媒体，记录 `media.batch` 审计；删除后页码自动夹回有效页。
+- **PJAX 固定链接**：Paper 2 2.4.1 / 纸墨 1.3.1 的 `pjaxUsable()` 放行 `.html` / `.htm`，修复默认 `.html` 固定链接下文章与页面不预取、点击整页刷新；静态文件仍走整页导航。
+- 升级步骤：① 备份 `docker compose exec -T app pagella backup`；② 部署前把仓库 `themes/paper2`、`themes/default` 全量同步到主题卷（`chown -R 1000:1000`）；③ `.env` 的 `PAGELLA_IMAGE` 改为 `izyw/pagella:0.9.25` 后 `docker compose pull app && docker compose up -d app`；④ 验证 `/healthz` 的 `version` 为 `0.9.25`、`schema` 仍为 `11`；⑤ 执行 `pagella cache rebuild` 重建静态页；⑥ 验 `/admin/media` 默认卡片与 `?view=list` 列表、`?batch=1` 批量条，以及 `.html` 文章点击是否走 PJAX（无整页刷新）。
+- 回退：`.env` 改回 `izyw/pagella:0.9.24` 后 `docker compose up -d app`。
+
 ## 0.9.23 → 0.9.24：微损压缩编码模式纳入派生图签名与缓存键（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.24（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容）。
