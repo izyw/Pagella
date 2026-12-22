@@ -180,6 +180,7 @@ C=$(api GET /assets/themes/default/theme.min.js)
 need "theme.min.js 含 PJAX 加载指示钩子" "$(body)" "pjax-loading"
 need "theme.min.js 含 fetch 超时中止" "$(body)" "AbortController"
 need "theme.min.js 含 saveData 预取降级" "$(body)" "saveData"
+need "theme.min.js PJAX 放行 .html/.htm 固定链接" "$(body)" "html?$/i.test"
 need "默认主题 paper.css 含 PJAX 加载指示条" "$(cat "$TD/paper.css")" "pjax-loading"
 G_PAPER=$(gzip -9 -c "$TD/paper.css" | wc -c | tr -d ' ')
 G_POST=$(gzip -9 -c "$TD/post.css" | wc -c | tr -d ' ')
@@ -211,6 +212,7 @@ C=$(api GET /assets/themes/paper2/theme.min.js)
 need "Paper2 theme.min.js 含 PJAX 加载指示钩子" "$(body)" "pjax-loading"
 need "Paper2 theme.min.js 含 fetch 超时中止" "$(body)" "AbortController"
 need "Paper2 theme.min.js 含 saveData 预取降级" "$(body)" "saveData"
+need "Paper2 theme.min.js PJAX 放行 .html/.htm 固定链接" "$(body)" "html?$/i.test"
 G_P2_CSS=$(( $(gzip -9 -c "$TD2/tokens.min.css" | wc -c | tr -d ' ') + $(gzip -9 -c "$TD2/paper.min.css" | wc -c | tr -d ' ') ))
 if [ "$G_P2_CSS" -le 12288 ]; then ok "Paper2 CSS gzip 合计 ≤12KB（${G_P2_CSS}B）"; else bad "Paper2 CSS gzip 合计超 12KB（${G_P2_CSS}B）"; fi
 G_P2_JS=$(gzip -9 -c "$TD2/theme.min.js" | wc -c | tr -d ' ')

@@ -167,7 +167,9 @@
   function pjaxUsable(u) {
     if (!u || u.origin !== location.origin) return false;
     if (PJAX_EXCLUDE.test(u.pathname)) return false;
-    if (/\.[a-z0-9]+$/i.test(u.pathname)) return false;
+    // 固定链接可能以 .html / .htm 结尾（如 /{year}/{month}/{slug}.html），属于页面而非静态资源；
+    // 其余带扩展名的路径仍交给浏览器整页导航。
+    if (/\.[a-z0-9]+$/i.test(u.pathname) && !/\.html?$/i.test(u.pathname)) return false;
     return true;
   }
 
