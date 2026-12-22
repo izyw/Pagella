@@ -170,6 +170,11 @@ need "theme.js → 200" "$C" "200"
 C=$(api GET /assets/themes/default/theme.min.js -H "Accept-Encoding: br")
 need "theme.min.js → 200" "$C" "200"
 need "theme.min.js br 压缩" "$(hdr content-encoding)" "br"
+C=$(api GET /assets/themes/default/theme.min.js)
+need "theme.min.js 含 PJAX 加载指示钩子" "$(body)" "pjax-loading"
+need "theme.min.js 含 fetch 超时中止" "$(body)" "AbortController"
+need "theme.min.js 含 saveData 预取降级" "$(body)" "saveData"
+need "默认主题 paper.css 含 PJAX 加载指示条" "$(cat "$TD/paper.css")" "pjax-loading"
 G_PAPER=$(gzip -9 -c "$TD/paper.css" | wc -c | tr -d ' ')
 G_POST=$(gzip -9 -c "$TD/post.css" | wc -c | tr -d ' ')
 if [ $((G_PAPER + G_POST)) -le 12288 ]; then ok "异步 CSS gzip 合计 ≤12KB（$((G_PAPER + G_POST))B）"; else bad "异步 CSS gzip 合计超 12KB（$((G_PAPER + G_POST))B）"; fi
@@ -183,6 +188,14 @@ if [ "$FONT_BYTES" -le 61440 ]; then ok "自托管字体合计 ≤60KB（${FONT_
 
 # Paper 2 同口径预算（tokens+paper CSS gzip / theme.min.js gzip；无自托管字体则跳过字体项）
 TD2="$ROOT/themes/paper2"
+need "Paper2 paper.min.css 含 PJAX 加载指示条" "$(cat "$TD2/paper.min.css")" "pjax-loading"
+need "Paper2 页脚含 app_version（版本号署名）" "$(cat "$TD2/partials/footer.html")" "Pagella {{ app_version }}"
+C=$(api GET /assets/themes/paper2/theme.min.js -H "Accept-Encoding: br")
+need "Paper2 theme.min.js → 200" "$C" "200"
+C=$(api GET /assets/themes/paper2/theme.min.js)
+need "Paper2 theme.min.js 含 PJAX 加载指示钩子" "$(body)" "pjax-loading"
+need "Paper2 theme.min.js 含 fetch 超时中止" "$(body)" "AbortController"
+need "Paper2 theme.min.js 含 saveData 预取降级" "$(body)" "saveData"
 G_P2_CSS=$(( $(gzip -9 -c "$TD2/tokens.min.css" | wc -c | tr -d ' ') + $(gzip -9 -c "$TD2/paper.min.css" | wc -c | tr -d ' ') ))
 if [ "$G_P2_CSS" -le 12288 ]; then ok "Paper2 CSS gzip 合计 ≤12KB（${G_P2_CSS}B）"; else bad "Paper2 CSS gzip 合计超 12KB（${G_P2_CSS}B）"; fi
 G_P2_JS=$(gzip -9 -c "$TD2/theme.min.js" | wc -c | tr -d ' ')
@@ -995,9 +1008,18 @@ C=$(api GET /admin/posts -b "$JAR")
 need "文章列表含批量表单" "$(body)" 'id="batch-form"'
 need "文章列表含多选 ids 复选框" "$(body)" 'name="ids"'
 need "文章列表含全选控件" "$(body)" 'data-batch-all="batch-form"'
+need "文章列表批量条（计数/分组下拉/按钮）" "$(body)" 'class="batch-bar"'
+need "文章列表批量下拉默认占位" "$(body)" '<option value="">批量操作…</option>'
+need "文章列表批量下拉分组" "$(body)" '<optgroup label="状态">'
+need "文章列表批量执行按钮" "$(body)" 'data-batch-submit'
+need "文章列表批量取消选择按钮" "$(body)" 'data-batch-clear'
+need "文章列表工具栏右侧分组" "$(body)" 'class="toolbar-tools"'
 C=$(api GET /admin/comments -b "$JAR")
 need "评论列表含批量表单" "$(body)" 'action="/admin/comments/batch"'
 need "评论列表含多选 ids 复选框" "$(body)" 'name="ids"'
+need "评论列表批量条" "$(body)" 'class="batch-bar"'
+need "评论列表批量下拉分组" "$(body)" '<optgroup label="危险">'
+need "评论列表批量取消选择按钮" "$(body)" 'data-batch-clear'
 
 # 新建两篇草稿文章后批量发布 / 改草稿 / 置顶 / 删除
 C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" --data-urlencode "title=批量操作甲" --data-urlencode "slug=batch-a" --data-urlencode "text=批量测试正文甲" --data-urlencode "status=draft" --data-urlencode "allow_comment=1")
@@ -1005,6 +1027,9 @@ BID1=$(hdr location | sed 's#.*/posts/##; s#?.*##')
 C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" --data-urlencode "title=批量操作乙" --data-urlencode "slug=batch-b" --data-urlencode "text=批量测试正文乙" --data-urlencode "status=draft" --data-urlencode "allow_comment=1")
 BID2=$(hdr location | sed 's#.*/posts/##; s#?.*##')
 if [ -n "$BID1" ] && [ -n "$BID2" ]; then ok "创建两篇批量测试文章（$BID1,$BID2）"; else bad "批量测试文章创建失败（$BID1,$BID2）"; fi
+C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "ids=$BID1")
+need "批量未选动作 → 200 提示页" "$C" "200"
+need "批量未选动作提示文案" "$(body)" "请先选择要执行的批量操作。"
 C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=publish" --data-urlencode "ids=$BID1" --data-urlencode "ids=$BID2")
 need "POST /admin/posts/batch（publish）→ 303" "$C" "303"
 need "批量发布跳转列表 batch_done" "$(hdr location)" "/admin/posts?m=batch_done"

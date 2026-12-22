@@ -64,6 +64,8 @@
       var btn = e.submitter || null;
       var msg = (btn && btn.getAttribute("data-confirm")) || form.getAttribute("data-confirm");
       if (!msg) return;
+      // 批量操作表单由批量脚本在“已勾选 + 已选动作”校验后再确认，避免先确认后报错
+      if (form.hasAttribute("data-batch")) return;
       if (!window.confirm(msg)) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -554,12 +556,11 @@
       }
     }
   }
-})();
 
-/* 主题设置 · 多选可拖拽排序（theme.toml type="order"）：勾选即同步隐藏域，拖动「⋮⋮」调顺序 */
-(function () {
-  var lists = document.querySelectorAll('[data-order-list]');
-  if (!lists.length) return;
+  /* 主题设置 · 多选可拖拽排序（theme.toml type="order"）：勾选即同步隐藏域，拖动「⋮⋮」调顺序 */
+  (function () {
+    var lists = document.querySelectorAll('[data-order-list]');
+    if (!lists.length) return;
   function sync(list) {
     var input = list.querySelector('[data-order-input]');
     if (!input) return;
@@ -605,26 +606,42 @@
       });
     })(lists[li]);
   }
-  /* ---------- N. 批量操作：全选 / 未选拦截 ---------- */
+  })();
+
+  /* ---------- N. 批量操作：全选 / 计数 / 提交校验 ---------- */
 
   (function () {
-    var all = $$("input[data-batch-all]");
-    if (!all.length) return;
+    var forms = $$("form[data-batch]");
+    if (!forms.length) return;
     var boxesOf = function (formId) {
       return $$('input[type="checkbox"][name="ids"][form="' + formId + '"]');
     };
-    var syncAll = function (formId) {
+    var sync = function (form) {
+      var formId = form.id;
       var boxes = boxesOf(formId);
       var n = 0;
       boxes.forEach(function (b) {
         if (b.checked) n++;
+        var row = b.closest ? b.closest("tr, .cm-item") : null;
+        if (row) row.classList.toggle("is-selected", !!b.checked);
       });
-      all.forEach(function (a) {
-        if (a.getAttribute("data-batch-all") !== formId) return;
+      $$('input[data-batch-all="' + formId + '"]').forEach(function (a) {
         a.checked = boxes.length > 0 && n === boxes.length;
         a.indeterminate = n > 0 && n < boxes.length;
       });
+      var info = form.querySelector("[data-batch-count]");
+      if (info) {
+        var idle = info.getAttribute("data-batch-idle") || "已选 0 项";
+        info.textContent = n > 0 ? "已选 " + n + " 项" : idle;
+        info.classList.toggle("is-active", n > 0);
+      }
+      var sub = form.querySelector("[data-batch-submit]");
+      if (sub) sub.disabled = n === 0;
+      var clear = form.querySelector("[data-batch-clear]");
+      if (clear) clear.hidden = n === 0;
+      form.classList.toggle("is-active", n > 0);
     };
+    forms.forEach(sync);
     document.addEventListener("change", function (e) {
       var t = e.target;
       if (!(t instanceof HTMLInputElement) || t.type !== "checkbox") return;
@@ -634,11 +651,24 @@
         boxesOf(fid).forEach(function (b) {
           b.checked = on;
         });
-        syncAll(fid);
-      } else if (t.name === "ids") {
-        var f = t.form || document.getElementById(t.getAttribute("form") || "");
-        if (f && f.id) syncAll(f.id);
+        var f = document.getElementById(fid);
+        if (f) sync(f);
+        return;
       }
+      if (t.name === "ids") {
+        var form = t.form || document.getElementById(t.getAttribute("form") || "");
+        if (form && form.hasAttribute("data-batch")) sync(form);
+      }
+    });
+    document.addEventListener("click", function (e) {
+      var clear = e.target && e.target.closest ? e.target.closest("[data-batch-clear]") : null;
+      if (!clear) return;
+      var form = clear.closest("form[data-batch]");
+      if (!form) return;
+      boxesOf(form.id).forEach(function (b) {
+        b.checked = false;
+      });
+      sync(form);
     });
     document.addEventListener(
       "submit",
@@ -650,15 +680,31 @@
         boxes.forEach(function (b) {
           if (b.checked) n++;
         });
+        var sel = f.querySelector('select[name="action"]');
         if (!n) {
           e.preventDefault();
           e.stopImmediatePropagation();
-          window.alert("请先勾选至少一项。");
+          window.alert("请先勾选要操作的项目。");
+          return;
+        }
+        if (sel && !sel.value) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          window.alert("请先选择要执行的批量操作。");
+          sel.focus();
+          return;
+        }
+        var btn = e.submitter || null;
+        var msg = (btn && btn.getAttribute("data-confirm")) || f.getAttribute("data-confirm");
+        if (msg && !window.confirm(msg)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
         }
       },
       true
     );
   })();
+
   /* ---------- N+1. 下拉筛选自动提交（每页条数等 data-auto-submit） ---------- */
 
   document.addEventListener("change", function (e) {

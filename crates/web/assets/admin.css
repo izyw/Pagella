@@ -4414,3 +4414,173 @@ body.admin.auth {
 .order-item label { display: flex; align-items: center; gap: 8px; flex: 1; cursor: pointer; font-size: 13px; }
 .order-item input[type="checkbox"] { margin: 0; }
 .order-grip { color: var(--ink-3); user-select: none; font-size: 12px; letter-spacing: -2px; flex: none; }
+
+/* ------------------------------------------------------------ 工具栏右侧分组（搜索 / 每页条数） */
+.toolbar-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+.toolbar-tools form {
+  flex-wrap: nowrap;
+  margin: 0;
+}
+.toolbar-tools .result-meta {
+  margin-left: 0;
+}
+.perpage-form label {
+  white-space: nowrap;
+}
+.perpage-form select {
+  width: auto;
+  flex: 0 0 auto;
+  min-height: 32px;
+  height: 32px;
+  padding-block: 3px;
+}
+.perpage-form .btn {
+  flex: none;
+}
+
+/* ------------------------------------------------------------ 批量操作选择条 */
+.batch-form {
+  margin: 0 0 var(--s-3, 12px);
+}
+.batch-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+  min-height: 44px;
+  padding: 6px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--rule);
+  border-radius: var(--r-3);
+}
+.batch-form.is-active .batch-bar {
+  background: color-mix(in oklch, var(--accent) 4%, var(--surface));
+  border-color: color-mix(in oklch, var(--accent) 40%, var(--rule));
+}
+.batch-actions [hidden] {
+  display: none !important;
+}
+.batch-info {
+  font-size: var(--t-xs);
+  color: var(--ink-3);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.batch-info.is-active {
+  color: var(--accent);
+  font-weight: 600;
+}
+.batch-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--t-xs);
+  color: var(--ink-3);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.batch-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: nowrap;
+  margin-left: auto;
+}
+.batch-actions .batch-select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 156px;
+  max-width: 220px;
+  min-height: 32px;
+  height: 32px;
+  padding: 3px 26px 3px 10px;
+  font-size: var(--t-sm);
+}
+.batch-actions .btn {
+  flex: none;
+}
+.btn:disabled,
+.btn[disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 行勾选反馈与更大的点击热区 */
+.table th.col-check,
+.table td.col-check {
+  width: 46px;
+  padding-inline: 10px;
+}
+.chk {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-2);
+  cursor: pointer;
+  vertical-align: middle;
+}
+.chk:hover {
+  background: var(--surface-2);
+}
+.chk input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+.table tbody tr.is-selected {
+  background: color-mix(in oklch, var(--accent) 7%, var(--paper));
+}
+.table tbody tr.is-selected:hover {
+  background: color-mix(in oklch, var(--accent) 10%, var(--paper));
+}
+
+/* 评论列表：勾选列纳入栅格（否则三列内容会被挤到下一行） */
+.cm-item {
+  grid-template-columns: 26px 160px minmax(0, 1fr);
+  gap: 6px 16px;
+  padding: 16px 20px 16px 12px;
+}
+.cm-check {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 2px;
+  cursor: pointer;
+}
+.cm-check input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  cursor: pointer;
+}
+.cm-item.is-selected {
+  background: color-mix(in oklch, var(--accent) 7%, var(--surface));
+}
+@media (max-width: 899px) {
+  .cm-item {
+    grid-template-columns: 26px minmax(0, 1fr);
+    gap: 8px;
+  }
+  .cm-check {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 1px;
+  }
+  .cm-who {
+    grid-column: 2;
+  }
+  .cm-body {
+    grid-column: 2;
+  }
+  .batch-actions {
+    flex-wrap: wrap;
+  }
+}

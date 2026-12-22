@@ -39,7 +39,7 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
             String::new()
         };
         trs.push_str(&format!(
-            "<tr><td class=\"col-check\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择《{title}》\"></td><td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
+            "<tr><td class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" name=\"ids\" value=\"{id}\" form=\"batch-form\" aria-label=\"选择《{title}》\"></label></td><td><a class=\"ttl\" href=\"{base}/{id}\">{title}</a><span class=\"sub\">{url}</span></td><td><span class=\"badge badge--{badge}\">{label}</span></td><td class=\"num\">{cm}</td><td class=\"col-date\">{cat}</td><td class=\"col-date\">{mod}</td><td class=\"col-ops\"><span class=\"ops\">{view}<a class=\"btn btn--ghost btn--sm\" href=\"{base}/{id}\">编辑</a><button class=\"btn btn--ghost btn--sm del\" type=\"submit\" form=\"del-{id}\" data-confirm=\"确认删除《{title}》？\">删除</button></span></td></tr>",
             base = base,
             id = c.id,
             title = esc(&c.title),
@@ -131,25 +131,28 @@ pub(crate) async fn render_editor_list(a: &Actx, kind: &str) -> Response {
         .map(|n| format!("<option value=\"{n}\"{}>{n} 条/页</option>", if *n == per_page { " selected" } else { "" }))
         .collect::<String>();
     let perpage_form = format!(
-        "<form method=\"get\" action=\"{base}\" class=\"inline-form perpage-form\">{hidden_status}{hidden_q}<label class=\"small\" for=\"per-page\">每页显示</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>",
+        "<form method=\"get\" action=\"{base}\" class=\"inline-form perpage-form\">{hidden_status}{hidden_q}<label class=\"small\" for=\"per-page\">每页</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>",
         base = base,
         hidden_status = hidden_status,
         hidden_q = hidden_q,
         perpage_options = perpage_options,
     );
     let batch_opts = if kind == "page" {
-        "<option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option>"
+        "<optgroup label=\"状态\"><option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option></optgroup>"
     } else {
-        "<option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option><option value=\"waiting\">待审</option><option value=\"scheduled\">定时</option>"
+        "<optgroup label=\"状态\"><option value=\"publish\">发布</option><option value=\"draft\">改为草稿</option><option value=\"hidden\">隐藏</option><option value=\"waiting\">待审</option><option value=\"scheduled\">定时</option></optgroup>"
     };
+    let batch_opts = format!(
+        "{batch_opts}<optgroup label=\"排序\"><option value=\"sticky\">置顶</option><option value=\"unsticky\">取消置顶</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup>"
+    );
     let batch_form = format!(
-        "<form id=\"batch-form\" method=\"post\" action=\"{base}/batch\" class=\"inline-form batch-form\" data-batch>{csrf}<label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\">{batch_opts}<option value=\"sticky\">置顶</option><option value=\"unsticky\">取消置顶</option><option value=\"delete\">删除</option></select><button class=\"btn btn--sm\" type=\"submit\" data-confirm=\"确认对选中的内容执行该批量操作？\">批量操作</button><span class=\"muted small\">勾选列表左侧复选框后批量处理</span></form>",
+        "<form id=\"batch-form\" method=\"post\" action=\"{base}/batch\" class=\"batch-form\" data-batch>{csrf}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选左侧复选框后可批量操作\">勾选左侧复选框后可批量操作</span><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option>{batch_opts}</select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的内容执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
         base = base,
         csrf = a.form_hidden(),
         batch_opts = batch_opts,
     );
     let body = format!(
-        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div>{search}{perpage_form}</div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\" class=\"col-check\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></th><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><div class=\"tabs\" role=\"tablist\" aria-label=\"按状态筛选\">{tabs}</div><div class=\"toolbar-tools\">{search}{perpage_form}</div></div>{batch_form}<div class=\"table-wrap\"><table class=\"table\"><caption class=\"sr\">{title}列表，共 {total} 条，当前第 {page} 页</caption><thead><tr><th scope=\"col\" class=\"col-check\"><label class=\"chk\"><input type=\"checkbox\" data-batch-all=\"batch-form\" aria-label=\"全选本页\"></label></th><th scope=\"col\">标题</th><th scope=\"col\">状态</th><th scope=\"col\" class=\"num\">评论</th><th scope=\"col\">发布时间</th><th scope=\"col\">修改</th><th scope=\"col\" class=\"col-ops\">操作</th></tr></thead><tbody>{trs}</tbody></table></div>{pager}{del_forms}",
         tabs = tabs,
         search = search,
         perpage_form = perpage_form,
@@ -706,6 +709,9 @@ pub(crate) async fn post_batch(a: &mut Actx, kind: &str) -> Response {
             "批量操作",
             &format!("一次最多批量操作 {MAX_BATCH} 项，请缩小选择范围后重试。"),
         );
+    }
+    if action.is_empty() {
+        return a.message_page("批量操作", "请先选择要执行的批量操作。");
     }
     if !["publish", "draft", "hidden", "waiting", "scheduled", "sticky", "unsticky", "delete"]
         .contains(&action.as_str())

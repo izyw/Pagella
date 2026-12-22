@@ -143,14 +143,14 @@ pub(crate) async fn comments_page(a: &Actx) -> Response {
         .map(|n| format!("<option value=\"{n}\"{}>{n} 条/页</option>", if *n == per_page { " selected" } else { "" }))
         .collect::<String>();
     let perpage_form = format!(
-        "<form method=\"get\" action=\"/admin/comments\" class=\"inline-form perpage-form\">{hidden_status2}<label class=\"small\" for=\"per-page\">每页显示</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>"
+        "<form method=\"get\" action=\"/admin/comments\" class=\"inline-form perpage-form\">{hidden_status2}<label class=\"small\" for=\"per-page\">每页</label><select id=\"per-page\" name=\"per_page\" data-auto-submit>{perpage_options}</select><button class=\"btn btn--sm\" type=\"submit\">应用</button></form>"
     );
     let batch_form = format!(
-        "<form id=\"batch-form\" method=\"post\" action=\"/admin/comments/batch\" class=\"inline-form batch-form\" data-batch>{csrf}<label class=\"small\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><select name=\"action\" aria-label=\"批量操作\"><option value=\"approved\">通过</option><option value=\"waiting\">待审</option><option value=\"spam\">垃圾</option><option value=\"delete\">删除</option></select><button class=\"btn btn--sm\" type=\"submit\" data-confirm=\"确认对选中的评论执行该批量操作？\">批量操作</button></form>",
+        "<form id=\"batch-form\" method=\"post\" action=\"/admin/comments/batch\" class=\"batch-form\" data-batch>{csrf}<div class=\"batch-bar\"><span class=\"batch-info\" data-batch-count data-batch-idle=\"勾选左侧复选框后可批量操作\">勾选左侧复选框后可批量操作</span><label class=\"batch-all\"><input type=\"checkbox\" data-batch-all=\"batch-form\"> 全选本页</label><div class=\"batch-actions\"><label class=\"sr\" for=\"batch-action\">批量操作</label><select id=\"batch-action\" name=\"action\" class=\"batch-select\"><option value=\"\">批量操作…</option><optgroup label=\"状态\"><option value=\"approved\">通过</option><option value=\"waiting\">待审</option><option value=\"spam\">垃圾</option></optgroup><optgroup label=\"危险\"><option value=\"delete\">删除</option></optgroup></select><button class=\"btn btn--sm\" type=\"submit\" data-batch-submit data-confirm=\"确认对选中的评论执行该批量操作？\">执行</button><button class=\"btn btn--ghost btn--sm\" type=\"button\" data-batch-clear>取消选择</button></div></div></form>",
         csrf = a.form_hidden()
     );
     let body = format!(
-        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><span class=\"result-meta muted small\">共 {total} 条</span>{perpage_form}</div>{batch_form}<div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
+        "<div class=\"toolbar\"><nav class=\"tabs\" aria-label=\"按状态筛选\">{tabs}</nav><div class=\"toolbar-tools\"><span class=\"result-meta muted small\">共 {total} 条</span>{perpage_form}</div></div>{batch_form}<div class=\"panel\"><div class=\"cm-list\">{items}</div></div>{pager}{del_forms}",
         tabs = tabs,
         total = total,
         perpage_form = perpage_form,
@@ -333,6 +333,9 @@ pub(crate) async fn comment_batch(a: &mut Actx) -> Response {
         );
     }
     let is_delete = action == "delete";
+    if action.is_empty() {
+        return a.message_page("批量操作", "请先选择要执行的批量操作。");
+    }
     if !is_delete && !["approved", "waiting", "spam"].contains(&action.as_str()) {
         return a.message_page("批量操作", "不支持的批量操作类型。");
     }
