@@ -6,7 +6,7 @@
 
 **媒体库支持 SVG 上传（静态安全校验 + 沙箱 CSP）**
 
-- **SVG 上传**：媒体库 / 上传 API 新增支持 `image/svg+xml`（按根元素 `<svg>` 识别，兼容 BOM、XML 声明、注释与 DOCTYPE，不依赖扩展名）；原文件存储、不重编码、不生成位图档位。尺寸优先取 `width`/`height`（支持无单位与 `px`），缺失时按 `viewBox` 补齐，供正文 `img` 宽高预留与后台媒体库展示；主题 `image()` 遇到 SVG 直接返回原图 URL（不走派生管线）。上传时拒绝 `<script>`、`<foreignObject>`、事件属性（`on*`）、`javascript:`/`vbscript:` URL（含数字字符引用混淆）、`<!ENTITY>` 与 `<?xml-stylesheet?>` 等主动内容；`/media/*.svg` 响应追加 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox`（应用、四份 Nginx 模板与 nginx.conf.example 同步），后台文件选择器与上传说明已更新。e2e 新增 10 项断言。
+- **SVG 上传**：媒体库 / 上传 API 新增支持 `image/svg+xml`（按根元素 `<svg>` 识别，兼容 BOM、XML 声明、注释与 DOCTYPE，不依赖扩展名）；原文件存储、不重编码、不生成位图档位。尺寸优先取 `width`/`height`（支持无单位与 `px`），缺失时按 `viewBox` 补齐，供正文 `img` 宽高预留与后台媒体库展示；主题 `image()` 遇到 SVG 直接返回原图 URL（不走派生管线）。上传时拒绝 `<script>`、`<foreignObject>`、事件属性（`on*`）、`javascript:`/`vbscript:` URL（含数字字符引用混淆）、`<!ENTITY>` 与 `<?xml-stylesheet?>` 等主动内容；`/media/*.svg` 响应追加 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox`（应用、四份 Nginx 模板与 nginx.conf.example 同步），后台文件选择器与上传说明已更新。e2e 新增 10 项断言，并修复 `need()` 断言辅助函数在 `pipefail` 下因 `grep -q` 提前退出触发 SIGPIPE 的偶发误报（改用 Bash 原生子串比较）。
 
 **Paper 2 主题设置扩展（顶栏 / 侧栏 / 页脚可选项）与页面壳断点修复**
 

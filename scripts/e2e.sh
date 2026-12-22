@@ -31,7 +31,13 @@ ok()   { PASS=$((PASS + 1)); printf '  \033[32mPASS\033[0m %s\n' "$1"; }
 bad()  { FAIL=$((FAIL + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$1"; }
 skip() { SKIP=$((SKIP + 1)); printf '  \033[33mSKIP\033[0m %s\n' "$1"; }
 need() { # need <描述> <实际值> <子串>
-  if printf '%s' "$2" | grep -qF -- "$3"; then ok "$1"; else bad "$1（期望含「$3」，实际：$(printf '%s' "$2" | head -c 240 | tr '\n' ' ')）"; fi
+  # 用 Bash 原生子串比较：避免 printf | grep -q 在 pipefail 下因 grep 提前退出触发 SIGPIPE 误报
+  if [[ "$2" == *"$3"* ]]; then
+    ok "$1"
+  else
+    local got="${2:0:240}"
+    bad "$1（期望含「$3」，实际：${got//$'\n'/ }）"
+  fi
 }
 
 VER=$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' "$ROOT/Cargo.toml")
