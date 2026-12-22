@@ -20,13 +20,17 @@ pub(crate) async fn media_page(a: &Actx) -> Response {
         } else {
             m.alt.clone()
         };
+        let dims = if m.width > 0 && m.height > 0 {
+            format!("{}×{} · ", m.width, m.height)
+        } else {
+            String::new()
+        };
         cards.push_str(&format!(
-            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{w}×{h} · {kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span><details><summary class=\"small\">标题 / 替代文本 / 说明</summary><form method=\"post\" action=\"/admin/media/{id}/meta\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><label>标题<input name=\"title\" value=\"{title}\"></label><label>替代文本<input name=\"alt\" value=\"{altv}\"></label><label>说明<input name=\"caption\" value=\"{caption}\"></label><button class=\"btn btn--sm\" type=\"submit\">保存元数据</button></form></details></figcaption></figure>",
+            "<figure class=\"media-item\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\"><img src=\"{url}\" alt=\"{alt}\" loading=\"lazy\"></a><figcaption><span class=\"mono small break\">{path}</span><span class=\"muted small\">{dims}{kb:.0} KB</span><span class=\"ops\"><button class=\"link\" type=\"button\" data-copy=\"{url}\">复制 URL</button><button class=\"link\" type=\"button\" data-copy=\"![](/media/{path})\">复制 Markdown</button><button class=\"link danger\" type=\"submit\" form=\"mdel-{id}\" data-confirm=\"确认删除该媒体及其所有尺寸变体？\">删除</button></span><details><summary class=\"small\">标题 / 替代文本 / 说明</summary><form method=\"post\" action=\"/admin/media/{id}/meta\"><input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\"><label>标题<input name=\"title\" value=\"{title}\"></label><label>替代文本<input name=\"alt\" value=\"{altv}\"></label><label>说明<input name=\"caption\" value=\"{caption}\"></label><button class=\"btn btn--sm\" type=\"submit\">保存元数据</button></form></details></figcaption></figure>",
             url = esc(&url),
             alt = esc(&img_alt),
             path = esc(&m.path),
-            w = m.width,
-            h = m.height,
+            dims = dims,
             kb = m.bytes as f64 / 1024.0,
             id = m.id,
             csrf = a.csrf.as_str(),
@@ -49,7 +53,7 @@ pub(crate) async fn media_page(a: &Actx) -> Response {
     let total_pages = ((total + limit - 1) / limit).max(1);
     let pager = pager_html("/admin/media", page, total_pages, vec![]);
     let body = format!(
-        "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传图片</p><p class=\"d\">允许 JPEG / PNG / WebP / GIF，单张不超过 {maxmb}MB；非 GIF 会重编码以剥离 EXIF；自动生成 320/640/960/1280/1920 档位（小于原宽的档位）。当前版本不产出 AVIF。</p></div><form method=\"post\" action=\"/admin/media/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\"image/jpeg,image/png,image/webp,image/gif\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传</button></form></div><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>媒体库</h2></div></div><div class=\"media-grid\">{cards}</div>{pager}{del_forms}",
+        "<div class=\"upload-bar\"><div class=\"upload-copy\"><p class=\"t\">上传图片</p><p class=\"d\">允许 JPEG / PNG / WebP / GIF / SVG，单张不超过 {maxmb}MB。位图会重编码以剥离 EXIF 并自动生成 320/640/960/1280/1920 档位（小于原宽的档位）；GIF 与 SVG 保留原文件、不生成档位，SVG 仅支持静态内容（拒绝脚本、事件属性与 foreignObject）。当前版本不产出 AVIF。</p></div><form method=\"post\" action=\"/admin/media/upload\" enctype=\"multipart/form-data\">{csrf}<input type=\"file\" name=\"file\" accept=\"image/jpeg,image/png,image/webp,image/gif,image/svg+xml\" required><button class=\"btn btn--primary btn--sm\" type=\"submit\">上传</button></form></div><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">{total}</span>媒体库</h2></div></div><div class=\"media-grid\">{cards}</div>{pager}{del_forms}",
         maxmb = a.st.cfg.media.max_upload_mb,
         csrf = a.form_hidden(),
         total = total,

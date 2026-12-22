@@ -322,7 +322,8 @@ async fn theme_op(st: &Arc<AppState>, op: &str, a: &Value) -> Result<Value, Stri
             };
             let q = a.get("q").and_then(|x| x.as_u64()).unwrap_or(80).clamp(1, 100) as u32;
             let src_url = format!("/media/{rel}");
-            if w == 0 && h == 0 {
+            // SVG 为矢量图：直接返回原图 URL，不走位图派生管线（派生解码会失败）。
+            if (w == 0 && h == 0) || crate::media::is_svg_path(&rel) {
                 return Ok(json!({"url": src_url, "src": src_url, "derived": false}));
             }
             let w = w.min(crate::media::DERIVED_MAX_DIM);

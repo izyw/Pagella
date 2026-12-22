@@ -912,6 +912,26 @@ else
   IMID_P=$(db_one "select max(id) from media")
   C=$(api POST "/admin/media/$IMID_P/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
   need "删除探针媒体 → 303" "$C" "303"
+  # SVG：上传（viewBox 尺寸解析 / CSP 沙箱头）→ 拒绝主动内容 → 删除
+  printf '%s\n' '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 80"><rect width="120" height="80" fill="#123456"/></svg>' > "$TMP/probe.svg"
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe.svg;type=image/svg+xml")
+  need "上传探针 SVG → 303" "$C" "303"
+  IMID_S=$(db_one "select max(id) from media where mime='image/svg+xml'")
+  need "SVG 尺寸从 viewBox 解析" "$(db_one "select width||'x'||height from media where id=$IMID_S")" "120x80"
+  SVGPATH=$(db_one "select path from media where id=$IMID_S")
+  C=$(api GET "/media/$SVGPATH")
+  need "SVG 媒体直出 → 200" "$C" "200"
+  need "SVG Content-Type → image/svg+xml" "$(hdr content-type)" "image/svg+xml"
+  need "SVG 响应带沙箱 CSP" "$(hdr content-security-policy)" "sandbox"
+  printf '%s\n' '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>' > "$TMP/probe-bad.svg"
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe-bad.svg;type=image/svg+xml")
+  need "含事件属性 SVG 被拒（错误页）" "$C" "200"
+  need "拒绝原因提到静态 SVG" "$(body)" "静态 SVG"
+  C=$(api POST "/admin/media/$IMID_S/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除探针 SVG → 303" "$C" "303"
+  C=$(api GET /admin/media -b "$JAR")
+  need "后台媒体页说明含 SVG" "$(body)" "JPEG / PNG / WebP / GIF / SVG"
+  need "后台文件选择器接受 SVG" "$(body)" 'accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml"'
   # 主题（安装 → 删除）
   if pack_zip "$TMP/theme-probe.zip" "$ROOT/examples/theme-mini"; then
     C=$(api POST /admin/themes/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/theme-probe.zip")

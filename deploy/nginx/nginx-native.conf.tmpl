@@ -143,6 +143,7 @@ server {
         alias /opt/pagella/var/media/;
         add_header Cache-Control "public, max-age=2592000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox" always;
     }
 
     # v11 Tier 0 静态页：只能由内部 rewrite 进入

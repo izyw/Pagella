@@ -1,5 +1,16 @@
 use super::*;
 
+/// SVG 响应追加沙箱 CSP（允许内联样式；禁止脚本、外链资源与脚本执行）。
+fn add_svg_csp(mut resp: Response, ctype: &str) -> Response {
+    if ctype == "image/svg+xml" {
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(crate::media::SVG_CSP),
+        );
+    }
+    resp
+}
+
 fn mime_by_ext(path: &str) -> &'static str {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -470,7 +481,7 @@ pub(crate) async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &He
                     .unwrap_or_else(|_| Response::new(Body::empty()))
             };
             b.extensions_mut().insert(CacheStatus("bypass"));
-            return b;
+            return add_svg_csp(b, ctype);
         }
     }
 
@@ -492,7 +503,7 @@ pub(crate) async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &He
                     .body(Body::from(buf))
                     .unwrap_or_else(|_| Response::new(Body::empty()));
                 resp.extensions_mut().insert(CacheStatus("bypass"));
-                return resp;
+                return add_svg_csp(resp, ctype);
             }
         }
     }
@@ -508,6 +519,6 @@ pub(crate) async fn serve_media_file(st: &Arc<AppState>, rel: &str, headers: &He
         .body(Body::from(bytes))
         .unwrap_or_else(|_| Response::new(Body::empty()));
     resp.extensions_mut().insert(CacheStatus("bypass"));
-    resp
+    add_svg_csp(resp, ctype)
 }
 

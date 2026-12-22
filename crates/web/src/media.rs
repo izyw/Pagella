@@ -1,7 +1,7 @@
-//! 媒体处理（§16）：魔数判定、上限校验、非 GIF 重编码剥元数据、尺寸档位与 variants JSON。
+//! 媒体处理（§16）：魔数判定、上限校验、非 GIF 重编码剥元数据、SVG 静态安全检查、尺寸档位与 variants JSON。
 //!
 //! 实现说明：用 `image` crate 替代 libvips；不产出 AVIF（未链接 ravif），
-//! 档位统一输出 WebP（`image` 无损编码器）或 JPEG。
+//! 档位统一输出 WebP（`image` 无损编码器）或 JPEG。SVG 原样存储（不重编码）、不生成位图档位。
 
 use std::fs;
 use std::io::Cursor;
@@ -55,8 +55,407 @@ pub fn sniff_mime(data: &[u8]) -> Option<&'static str> {
             return Some("image/avif");
         }
     }
+    if svg_root_tag(data).is_some() {
+        return Some("image/svg+xml");
+    }
     None
 }
+
+/// 跳过 BOM、XML 声明、注释与 DOCTYPE 后，若根元素是 `<svg` 则返回其开始标签。
+/// 只看头部 16KB：根元素必须出现在文件开头，避免对超大文件做全文解码。
+fn svg_root_tag(data: &[u8]) -> Option<String> {
+    const HEAD_LIMIT: usize = 16 * 1024;
+    let head = &data[..data.len().min(HEAD_LIMIT)];
+    let text = String::from_utf8_lossy(head);
+    let mut s: &str = text.trim_start_matches('\u{feff}').trim_start();
+    loop {
+        if let Some(rest) = s.strip_prefix("<?") {
+            let end = rest.find("?>")?;
+            s = rest[end + 2..].trim_start();
+        } else if let Some(rest) = s.strip_prefix("<!--") {
+            let end = rest.find("-->")?;
+            s = rest[end + 3..].trim_start();
+        } else if s.len() >= 9 && s.as_bytes()[..9].eq_ignore_ascii_case(b"<!doctype") {
+            // DOCTYPE 可能带内部子集（[...]）；根元素在顶层 '>' 之后，这里只需跳过声明行。
+            let rest = &s[9..];
+            let end = rest.find('>')?;
+            s = rest[end + 1..].trim_start();
+        } else {
+            break;
+        }
+    }
+    if !s.starts_with("<svg") {
+        return None;
+    }
+    if !matches!(s.as_bytes().get(4), Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 5;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == b'"' || c == b'\'' {
+                    quote = Some(c);
+                } else if c == b'>' {
+                    return Some(s[..=i].to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 解析开始标签的属性，返回 (属性名, 原始值)。
+fn parse_tag_attrs(tag: &str) -> Vec<(String, String)> {
+    let bytes = tag.as_bytes();
+    let n = bytes.len();
+    let mut attrs = Vec::new();
+    let mut i = tag.find(char::is_whitespace).unwrap_or(n).min(n);
+    while i < n {
+        while i < n && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'>') {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let start = i;
+        while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'>' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = tag[start..i].to_string();
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n || bytes[i] != b'=' {
+            if !name.is_empty() {
+                attrs.push((name, String::new()));
+            } else if i < n {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < n && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            let vs = i;
+            while i < n && bytes[i] != q {
+                i += 1;
+            }
+            let v = tag[vs..i].to_string();
+            if i < n {
+                i += 1;
+            }
+            v
+        } else {
+            let vs = i;
+            while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                i += 1;
+            }
+            tag[vs..i].to_string()
+        };
+        attrs.push((name, val));
+    }
+    attrs
+}
+
+/// 解析 SVG 长度值：支持无单位数字与 `px`，其余单位（百分比/em 等）返回 None。
+fn svg_length(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || !s.is_ascii() {
+        return None;
+    }
+    let num = if s.len() >= 2 && s[s.len() - 2..].eq_ignore_ascii_case("px") {
+        &s[..s.len() - 2]
+    } else {
+        s
+    };
+    if num.is_empty() || num.chars().any(|c| c.is_ascii_alphabetic() || c == '%') {
+        return None;
+    }
+    let n: f64 = num.trim().parse().ok()?;
+    (n.is_finite() && n > 0.0).then_some(n)
+}
+
+/// 解析 `viewBox="minx miny w h"` 的宽高。
+fn svg_viewbox(raw: &str) -> Option<(f64, f64)> {
+    let nums: Vec<f64> = raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|x| !x.is_empty())
+        .map(|x| x.parse::<f64>())
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if nums.len() != 4 {
+        return None;
+    }
+    let (w, h) = (nums[2], nums[3]);
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+}
+
+fn svg_dim_to_u32(v: f64) -> u32 {
+    if !v.is_finite() || v <= 0.0 {
+        return 0;
+    }
+    v.round().clamp(1.0, 1_000_000.0) as u32
+}
+
+/// 从根元素的 width/height 与 viewBox 推导像素尺寸（缺失一项时按 viewBox 比例补齐）。
+fn svg_dimensions(data: &[u8]) -> (u32, u32) {
+    let Some(tag) = svg_root_tag(data) else {
+        return (0, 0);
+    };
+    let mut width = None;
+    let mut height = None;
+    let mut viewbox = None;
+    for (k, v) in parse_tag_attrs(&tag) {
+        match k.to_ascii_lowercase().as_str() {
+            "width" => width = svg_length(&v),
+            "height" => height = svg_length(&v),
+            "viewbox" => viewbox = svg_viewbox(&v),
+            _ => {}
+        }
+    }
+    match (width, height, viewbox) {
+        (Some(w), Some(h), _) => (svg_dim_to_u32(w), svg_dim_to_u32(h)),
+        (Some(w), None, Some((vw, vh))) => (svg_dim_to_u32(w), svg_dim_to_u32(w * vh / vw)),
+        (None, Some(h), Some((vw, vh))) => (svg_dim_to_u32(h * vw / vh), svg_dim_to_u32(h)),
+        (None, None, Some((vw, vh))) => (svg_dim_to_u32(vw), svg_dim_to_u32(vh)),
+        (Some(w), None, None) => (svg_dim_to_u32(w), 0),
+        (None, Some(h), None) => (0, svg_dim_to_u32(h)),
+        (None, None, None) => (0, 0),
+    }
+}
+
+/// 去掉 XML 注释（注释里出现的 `<script` 等不参与主动内容判定）。
+fn strip_xml_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("<!--") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        match after.find("-->") {
+            Some(end) => rest = &after[end + 3..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn has_tag(lower: &str, tag: &str) -> bool {
+    let needle = format!("<{tag}");
+    let mut rest = lower;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos + needle.len()..];
+        if after.is_empty()
+            || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+        {
+            return true;
+        }
+        rest = &rest[pos + 1..];
+    }
+    false
+}
+
+fn decode_xml_numeric_refs(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let bytes = v.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' && i + 2 < bytes.len() && bytes[i + 1] == b'#' {
+            let mut j = i + 2;
+            let hex = bytes[j] == b'x' || bytes[j] == b'X';
+            if hex {
+                j += 1;
+            }
+            let start = j;
+            while j < bytes.len()
+                && (if hex { bytes[j].is_ascii_hexdigit() } else { bytes[j].is_ascii_digit() })
+            {
+                j += 1;
+            }
+            if j > start && j < bytes.len() && bytes[j] == b';' {
+                if let Some(ch) = u32::from_str_radix(&v[start..j], if hex { 16 } else { 10 })
+                    .ok()
+                    .and_then(char::from_u32)
+                {
+                    out.push(ch);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let len = v[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&v[i..i + len]);
+        i += len;
+    }
+    out
+}
+
+fn attr_value_dangerous(v: &str) -> bool {
+    let decoded = decode_xml_numeric_refs(v);
+    let norm: String = decoded
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    norm.contains("javascript:") || norm.contains("vbscript:") || norm.starts_with("data:text/html")
+}
+
+/// 扫描开始标签属性：事件属性（on*）或可执行 URL 视为危险。
+fn has_dangerous_attrs(text: &str) -> bool {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    while i < n {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if text[i..].starts_with("<![CDATA[") {
+            match text[i + 9..].find("]]>") {
+                Some(e) => i = i + 9 + e + 3,
+                None => break,
+            }
+            continue;
+        }
+        if i + 1 < n && (b[i + 1] == b'?' || b[i + 1] == b'!') {
+            let end = if b[i + 1] == b'?' { "?>" } else { ">" };
+            match text[i + 2..].find(end) {
+                Some(e) => i = i + 2 + e + end.len(),
+                None => break,
+            }
+            continue;
+        }
+        if i + 1 < n && b[i + 1] == b'/' {
+            match text[i + 2..].find('>') {
+                Some(e) => i = i + 2 + e + 1,
+                None => break,
+            }
+            continue;
+        }
+        i += 1;
+        while i < n && !b[i].is_ascii_whitespace() && b[i] != b'>' && b[i] != b'/' {
+            i += 1;
+        }
+        loop {
+            while i < n && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= n {
+                return false;
+            }
+            if b[i] == b'>' {
+                i += 1;
+                break;
+            }
+            if b[i] == b'/' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < n
+                && !b[i].is_ascii_whitespace()
+                && b[i] != b'='
+                && b[i] != b'>'
+                && b[i] != b'/'
+            {
+                i += 1;
+            }
+            if i == start {
+                i += 1;
+                continue;
+            }
+            let name = text[start..i].to_ascii_lowercase();
+            if name.len() >= 3 && name.starts_with("on") && name.as_bytes()[2].is_ascii_alphabetic() {
+                return true;
+            }
+            while i < n && b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < n && b[i] == b'=' {
+                i += 1;
+                while i < n && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= n {
+                    return false;
+                }
+                let val = if b[i] == b'"' || b[i] == b'\'' {
+                    let q = b[i];
+                    i += 1;
+                    let vs = i;
+                    while i < n && b[i] != q {
+                        i += 1;
+                    }
+                    let v = &text[vs..i];
+                    if i < n {
+                        i += 1;
+                    }
+                    v
+                } else {
+                    let vs = i;
+                    while i < n && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                        i += 1;
+                    }
+                    &text[vs..i]
+                };
+                if attr_value_dangerous(val) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// SVG 上传安全预检：拒绝脚本、事件属性、foreignObject、外部实体与可执行 URL。
+/// 真正的执行拦截还有 `/media/*.svg` 的响应头 CSP（`sandbox` + `default-src 'none'`）兜底。
+fn check_svg_safe(text: &str) -> Result<()> {
+    let lower = text.to_ascii_lowercase();
+    let stripped = strip_xml_comments(&lower);
+    for tag in ["script", "foreignobject", "handler", "iframe", "embed", "object"] {
+        if has_tag(&stripped, tag) {
+            bail!("SVG 含不允许的元素 <{tag}>（出于安全考虑，仅支持不含可执行内容的静态 SVG）");
+        }
+    }
+    if stripped.contains("<!entity") {
+        bail!("SVG 含 XML 实体声明（<!ENTITY> 不允许）");
+    }
+    if lower.contains("<?xml-stylesheet") {
+        bail!("SVG 含外部样式表指令（<?xml-stylesheet?> 不允许）");
+    }
+    if has_dangerous_attrs(&stripped) {
+        bail!("SVG 含事件属性（onclick/onload 等）或可执行 URL（javascript: 等），仅支持静态 SVG");
+    }
+    Ok(())
+}
+
+/// 媒体相对路径是否为 SVG（供主题 `image()` 跳过位图派生）。
+pub fn is_svg_path(rel: &str) -> bool {
+    rel.rsplit('.').next().is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+}
+
+/// `/media/*.svg` 响应 CSP：禁止脚本与外链资源，允许内联样式；sandbox 兜底禁止脚本执行。
+pub const SVG_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox";
 
 /// 图片预检上限：单边像素与总像素（解码像素前拒绝，避免 decompression bomb）。
 pub const MAX_IMAGE_DIM: u32 = 20_000;
@@ -112,7 +511,7 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
     if data.len() > limit {
         bail!("文件超过上限 {max_upload_mb}MB");
     }
-    let mime = sniff_mime(data).ok_or_else(|| anyhow!("不支持的文件类型（仅允许 JPEG / PNG / WebP / GIF）"))?;
+    let mime = sniff_mime(data).ok_or_else(|| anyhow!("不支持的文件类型（仅允许 JPEG / PNG / WebP / GIF / SVG）"))?;
     if mime == "image/avif" {
         bail!("AVIF 暂不支持（当前构建未链接 libvips/ravif）");
     }
@@ -129,7 +528,13 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
     fs::create_dir_all(&dir_abs).with_context(|| format!("创建媒体目录失败: {}", dir_abs.display()))?;
 
     let (ext, out_bytes, width, height, variants): (String, Vec<u8>, u32, u32, Vec<MediaVariant>) =
-        if mime == "image/gif" {
+        if mime == "image/svg+xml" {
+            // SVG：静态安全检查通过后保留原字节（矢量图不重编码、不生成位图档位）。
+            let text = String::from_utf8_lossy(data);
+            check_svg_safe(&text)?;
+            let (w, h) = svg_dimensions(data);
+            ("svg".to_string(), data.to_vec(), w, h, Vec::new())
+        } else if mime == "image/gif" {
             // GIF：预检通过后保留原字节（不重编码，避免丢动画帧）；预检尺寸为逻辑屏幕（首帧画布）。
             let (w, h) = precheck_image(data)?;
             ("gif".to_string(), data.to_vec(), w, h, Vec::new())
@@ -549,5 +954,56 @@ mod tests {
         // 10000x5001 = 50,010,000 像素，超限被拒。
         let over = png_header_only(10_000, 5_001);
         assert!(precheck_image(&over).is_err());
+    }
+
+    #[test]
+    fn sniff_svg_variants() {
+        assert_eq!(
+            sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            sniff_mime(b"\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- note -->\n<svg viewBox=\"0 0 10 10\"></svg>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(
+            sniff_mime(b"<?xml version=\"1.0\"?>\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg/>"),
+            Some("image/svg+xml")
+        );
+        assert_eq!(sniff_mime(b"<svgx></svgx>"), None);
+        assert_eq!(sniff_mime(b"hello <svg>"), None);
+    }
+
+    #[test]
+    fn svg_dimensions_from_attrs_and_viewbox() {
+        assert_eq!(svg_dimensions(b"<svg width=\"120\" height=\"80\"></svg>"), (120, 80));
+        assert_eq!(svg_dimensions(b"<svg width=\"120px\" height=\"80px\"></svg>"), (120, 80));
+        assert_eq!(svg_dimensions(b"<svg viewBox=\"0 0 240 160\"></svg>"), (240, 160));
+        assert_eq!(svg_dimensions(b"<svg width=\"120\" viewBox=\"0 0 240 160\"></svg>"), (120, 80));
+        assert_eq!(svg_dimensions(b"<svg height=\"80\" viewBox=\"0 0 240 160\"></svg>"), (120, 80));
+        assert_eq!(svg_dimensions(b"<svg width=\"100%\" viewBox=\"0 0 64 32\"></svg>"), (64, 32));
+        assert_eq!(svg_dimensions(b"<svg><rect/></svg>"), (0, 0));
+    }
+
+    #[test]
+    fn svg_safety_rejects_active_content() {
+        // 正常静态 SVG（含普通文字与 https 链接）通过；注释里提到 script 也不误伤。
+        assert!(check_svg_safe(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/><text x="1" y="5">javascript: 只是文字</text><a href="https://example.org"><circle r="1"/></a></svg>"##
+        )
+        .is_ok());
+        assert!(check_svg_safe("<!-- <script> 说明 --><svg><rect/></svg>").is_ok());
+        for bad in [
+            r#"<svg><script>alert(1)</script></svg>"#,
+            r#"<svg onload="alert(1)"></svg>"#,
+            r#"<svg><rect onclick="x()"/></svg>"#,
+            r#"<svg><foreignObject><div/></foreignObject></svg>"#,
+            r##"<svg><a href="javascript:alert(1)"><text>x</text></a></svg>"##,
+            r##"<svg><a href="java&#x0A;script:alert(1)"><text>x</text></a></svg>"##,
+            r#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"#,
+            r#"<?xml-stylesheet href="https://evil.example/x.css"?><svg/>"#,
+        ] {
+            assert!(check_svg_safe(bad).is_err(), "应拒绝：{bad}");
+        }
     }
 }

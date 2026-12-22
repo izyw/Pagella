@@ -334,7 +334,7 @@
     if (!editor || !editForm) return;
     var fileInput = document.createElement("input");
     fileInput.type = "file";
-    fileInput.accept = "image/jpeg,image/png,image/webp,image/gif";
+    fileInput.accept = "image/jpeg,image/png,image/webp,image/gif,image/svg+xml";
     fileInput.addEventListener("change", function () {
       var file = fileInput.files && fileInput.files[0];
       if (!file) return;
