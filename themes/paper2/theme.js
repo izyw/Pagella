@@ -167,14 +167,14 @@
     if (typeof img.decode === 'function') { img.decode().then(done, done); } else { done(); }
   }
   function markImage(img) {
-    var frame = img.closest ? img.closest('.thumb, .post-cover, .yg-thumb') : null;
+    var frame = img.closest ? img.closest('.thumb, .post-cover') : null;
     if (!frame) return;
     if (img.complete) { finishImage(img, frame); return; }
     img.addEventListener('load', function () { finishImage(img, frame); }, { once: true });
     img.addEventListener('error', function () { frame.classList.add('is-error'); }, { once: true });
   }
   function initImages() {
-    var imgs = document.querySelectorAll('.thumb img, .post-cover img, .yg-thumb img');
+    var imgs = document.querySelectorAll('.thumb img, .post-cover img');
     for (var i = 0; i < imgs.length; i++) markImage(imgs[i]);
   }
 

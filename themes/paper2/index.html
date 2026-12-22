@@ -1,5 +1,4 @@
 {% extends "layout.html" %}
-{% from "partials/macros.html" import gen_cover %}
 {% block content %}
 {% if page.kind == "home" %}
   <h1 class="sr-only">{{ site.name }}</h1>
@@ -99,7 +98,6 @@
       <a class="yg-row" href="{{ post.url }}">
         <time class="yg-date" datetime="{{ post.created_at|date('%Y-%m-%d') }}">{{ post.created_at|date('%m-%d') }}</time>
         <span class="yg-title">{{ post.title }}</span>
-        {% if post.cover %}{% set im = image(post.cover, w=320, h=180, mode="fill", fm="webp", q=80) %}<span class="yg-thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}" alt="" width="320" height="180" loading="lazy" decoding="async"></span>{% else %}<span class="yg-thumb yg-gen">{{ gen_cover(post) }}</span>{% endif %}
       </a>
       {% endfor %}
     </div>
