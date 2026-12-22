@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.23 → 0.9.24：微损压缩编码模式纳入派生图签名与缓存键（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.24（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容）。
+
+- **派生 URL 新增 `ml`（编码模式）参数**：`/media/derived/<rel>?...&fm=webp&q=80&ml=1&s=<sig>`；`ml=1` 微损有损 WebP、`ml=0` 无损 VP8L（非 WebP 恒 0）。签名原料改为 `derived|rel|w|h|mode|anchor|fm|q|ml=<0|1>`，`render_derived` 按已验签 URL 的 `ml` 编码（不再读站点开关）。开启/关闭「微损压缩」时无损与有损派生签名、缓存文件互不相同，切换开关不再串用旧缓存（修复关闭期间的封面无损缓存被重新开启后命中导致一直不压缩）。
+- **旧签名派生 URL 一律 403**（缺少 `ml`、按旧原料签名）。升级后必须执行 `pagella cache rebuild` 重建静态页，让页面改用新签名派生 URL；同时清 Cloudflare 缓存（旧 HTML / 旧派生图可能仍在边缘缓存）。旧 `var/derived/*.webp` 与新签名不再匹配，可按需清理（首次访问按需重新生成）。
+- 升级步骤：① 备份 `docker compose exec -T app pagella backup`；② 部署前把仓库 `themes/paper2`、`themes/default` 全量同步到主题卷（`chown -R 1000:1000`）；③ `.env` 改 `PAGELLA_IMAGE=izyw/pagella:0.9.24` 后 `docker compose pull app && docker compose up -d app`；④ 验证 `curl -fsS http://127.0.0.1:8787/healthz` 的 `version` 为 `0.9.24`、`schema` 仍为 `11`；⑤ `docker compose exec -T app pagella cache rebuild` 重建静态页；⑥ 清 Cloudflare 缓存并验首页 / 文章页封面与正文图返回 200、派生 URL 带 `ml=1`（开启微损时）。
+- 回退：`.env` 改回 `izyw/pagella:0.9.23` 后 `docker compose up -d app`（旧版会回到无 `ml` 的旧签名 URL 与旧派生缓存；`cache rebuild` 重建静态页后可恢复）。
+
 ## 0.9.22 → 0.9.23：微损压缩开关、派生缓存修复、SVG 上传与 Paper 2 设置扩展（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.23（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容，新增站点选项 `media_micro_lossy`）。

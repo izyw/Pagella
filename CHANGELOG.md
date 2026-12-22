@@ -2,9 +2,11 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.24] - 2026-12-22
 
-- **微损压缩编码模式纳入派生图签名与缓存键（T2.6）**：`/media/derived/...` 派生 URL 新增 `ml=0|1` 参数（1=微损有损 WebP，0=无损 VP8L；非 WebP 恒 0），签名原料改为 `derived|path|w|h|mode|anchor|fm|q|ml=<0|1>`；`render_derived` 按已验签 URL 的 `ml` 编码，不再读站点开关。开启/关闭 `media_micro_lossy` 时分属不同签名与 `data/derived/<sig>.<ext>` 缓存文件、互不串用（修复关闭期间生成的封面无损缓存，在重新开启后仍被命中导致封面一直不压缩的问题）。**旧签名派生 URL（缺少 `ml`、按旧原料签名）一律 403**：部署后需执行 `pagella cache rebuild` 重建静态页，使页面改用新签名 URL；旧 `data/derived/` 缓存文件成为孤儿可清理（新 URL 首次访问按需重新生成）。
+**微损压缩：派生图编码模式纳入签名与缓存键**
+
+- **微损压缩编码模式纳入派生图签名与缓存键**：`/media/derived/...` 派生 URL 新增 `ml=0|1` 参数（1=微损有损 WebP，0=无损 VP8L；非 WebP 恒 0），签名原料改为 `derived|path|w|h|mode|anchor|fm|q|ml=<0|1>`；`render_derived` 按已验签 URL 的 `ml` 编码，不再读站点开关。开启/关闭 `media_micro_lossy` 时分属不同签名与 `data/derived/<sig>.<ext>` 缓存文件、互不串用（修复关闭期间生成的封面无损缓存，在重新开启后仍被命中导致封面一直不压缩的问题）。**旧签名派生 URL（缺少 `ml`、按旧原料签名）一律 403**：部署后需执行 `pagella cache rebuild` 重建静态页，使页面改用新签名 URL；旧 `data/derived/` 缓存文件成为孤儿可清理（新 URL 首次访问按需重新生成）。
 
 ## [0.9.23] - 2026-12-22
 
