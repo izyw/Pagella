@@ -622,7 +622,7 @@
       var n = 0;
       boxes.forEach(function (b) {
         if (b.checked) n++;
-        var row = b.closest ? b.closest("tr, .cm-item") : null;
+        var row = b.closest ? b.closest("tr, .cm-item, .media-item, .media-row") : null;
         if (row) row.classList.toggle("is-selected", !!b.checked);
       });
       $$('input[data-batch-all="' + formId + '"]').forEach(function (a) {

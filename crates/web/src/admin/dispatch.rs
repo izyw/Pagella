@@ -223,6 +223,7 @@ pub async fn dispatch(st: Arc<AppState>, req: Request) -> Response {
         // ---- 媒体 ----
         ("GET", ["media"]) => content::media_page(&a).await,
         ("POST", ["media", "upload"]) => content::media_upload(&mut a).await,
+        ("POST", ["media", "batch"]) => content::media_batch(&mut a).await,
         ("POST", ["media", id, "delete"]) => match id.parse::<i64>() {
             Ok(n) => content::media_delete(&mut a, n).await,
             Err(_) => not_found(&a),

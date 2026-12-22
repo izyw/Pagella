@@ -942,6 +942,56 @@ else
   C=$(api GET /admin/media -b "$JAR")
   need "后台媒体页说明含 SVG" "$(body)" "JPEG / PNG / WebP / GIF / SVG"
   need "后台文件选择器接受 SVG" "$(body)" 'accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml"'
+  # 媒体后台：列表视图 + 批量管理（清空元数据 / 删除 / 保留 view+page）
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe.png;type=image/png")
+  need "上传批量探针 PNG → 303" "$C" "303"
+  BMID1=$(db_one "select max(id) from media")
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe.svg;type=image/svg+xml")
+  need "上传批量探针 SVG → 303" "$C" "303"
+  BMID2=$(db_one "select max(id) from media where mime='image/svg+xml'")
+  need "批量探针获得两条媒体记录" "$(db_one "select count(*) from media where id in ($BMID1,$BMID2)")" "2"
+  C=$(api POST "/admin/media/$BMID1/meta" -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "title=批量标题" --data-urlencode "alt=批量替代" --data-urlencode "caption=批量说明" \
+    --data-urlencode "view=list" --data-urlencode "page=2")
+  need "媒体元数据保存（列表视图）→ 303" "$C" "303"
+  need "元数据保存重定向保留列表与页码" "$(hdr location)" "/admin/media?view=list&page=2&m=saved"
+  need "媒体元数据已保存" "$(db_one "select title||'|'||alt||'|'||caption from media where id=$BMID1")" "批量标题|批量替代|批量说明"
+  C=$(api GET "/admin/media?view=list&batch=1" -b "$JAR")
+  need "后台媒体列表批量模式 → 200" "$C" "200"
+  BODY_ML=$(body)
+  need "媒体列表容器含 is-batch" "$BODY_ML" 'class="media-list is-batch"'
+  need "媒体列表行" "$BODY_ML" 'class="media-row"'
+  need "媒体列表缩略图" "$BODY_ML" 'class="media-thumb"'
+  need "媒体列表类型/尺寸行" "$BODY_ML" 'class="media-sub"'
+  need "媒体列表含元数据编辑表单" "$BODY_ML" 'class="media-meta-form"'
+  need "媒体列表批量复选框" "$BODY_ML" 'form="batch-form"'
+  need "媒体工具栏含视图切换" "$BODY_ML" 'aria-label="媒体显示方式"'
+  need "媒体列表编辑表单保留列表视图" "$BODY_ML" 'name="view" value="list"'
+  need "批量表单含清空元数据动作" "$BODY_ML" 'value="clear_meta"'
+  need "批量表单含删除动作" "$BODY_ML" 'value="delete"'
+  C=$(api GET "/admin/media" -b "$JAR")
+  need "后台媒体卡片视图默认 → 200" "$C" "200"
+  need "媒体卡片工具栏保留批量入口" "$(body)" 'class="batch-toggle"'
+  need "媒体卡片视图不再渲染列表行" "$(body)" 'media-grid'
+  C=$(api POST /admin/media/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "action=clear_meta" --data-urlencode "ids=$BMID1" --data-urlencode "ids=$BMID2" \
+    --data-urlencode "view=list" --data-urlencode "page=2")
+  need "媒体批量清空元数据 → 303" "$C" "303"
+  need "批量操作重定向保留列表与页码" "$(hdr location)" "/admin/media?view=list&page=2&m=batch_done"
+  need "批量清空后标题/替代/说明为空" "$(db_one "select coalesce(title,'')||'|'||coalesce(alt,'')||'|'||coalesce(caption,'') from media where id=$BMID1")" "||"
+  C=$(api POST /admin/media/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "action=delete" --data-urlencode "view=list")
+  need "媒体批量未选择 → 303" "$C" "303"
+  need "未选择提示 batch_empty 且保留列表" "$(hdr location)" "/admin/media?view=list&m=batch_empty"
+  BPATH1=$(db_one "select path from media where id=$BMID1")
+  C=$(api POST /admin/media/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "action=delete" --data-urlencode "ids=$BMID1" --data-urlencode "ids=$BMID2" \
+    --data-urlencode "view=list" --data-urlencode "page=2")
+  need "媒体批量删除 → 303" "$C" "303"
+  need "批量删除后媒体记录清空" "$(db_one "select count(*) from media where id in ($BMID1,$BMID2)")" "0"
+  if [ ! -f "$TMP/data/media/$BPATH1" ]; then ok "批量删除同步清理原图文件"; else bad "批量删除残留原图文件：$BPATH1"; fi
+  need "批量删除后页码夹回有效页（page=2→1）" "$(hdr location)" "/admin/media?view=list&m=batch_done"
+  need "媒体批量操作写入审计" "$(db_one "select count(*) from audit_log where action='media.batch' and target='batch:delete'")" "1"
   # 微损压缩开关（默认关）+ 正文图改写 + 派生图缓存落盘（T2.3 / T2.4）
   "$PYEXE" - "$TMP/probe400.png" "$TMP/probe401.png" <<'PY'
 import sys, zlib, struct
