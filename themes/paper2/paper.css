@@ -568,7 +568,7 @@ a.pg-num:hover { color: var(--fg); background: var(--surface2); }
   flex-shrink: 0;
   width: 44px;
   height: 44px;
-  border-radius: 50%;
+  border-radius: 10px;
   background: var(--surface2);
   object-fit: cover;
   display: block;
@@ -1021,7 +1021,6 @@ a.ac-stat:hover { background: var(--surface2); }
 
 .prose table {
   display: table;
-  table-layout: fixed;
   width: 100%;
   margin: 12px 0 24px;
   border-collapse: collapse;
@@ -1029,6 +1028,7 @@ a.ac-stat:hover { background: var(--surface2); }
 }
 .prose .table-wrap { overflow-x: auto; max-width: 100%; }
 .prose .table-wrap table { margin-block: 0; }
+.prose table { table-layout: fixed; }
 .prose th,
 .prose td {
   padding: 8px 12px;
@@ -1654,4 +1654,29 @@ html.toc-locked { overflow: hidden; }
 }
 @media (min-width: 1000px) {
   .toc-drawer { display: none !important; }
+}
+
+/* PJAX 未命中缓存时的顶部加载指示条（点击即反馈；prefers-reduced-motion 时静态显示） */
+html.pjax-loading::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 2px;
+  z-index: 9999;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--accent, #bc2823) 45%, var(--accent, #bc2823) 55%, transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  animation: pjax-loading-slide 1s linear infinite;
+}
+@keyframes pjax-loading-slide {
+  from { background-position: -40% 0; }
+  to { background-position: 140% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html.pjax-loading::before {
+    animation: none;
+    background: var(--accent, #bc2823);
+    background-size: 100% 100%;
+  }
 }

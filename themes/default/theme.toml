@@ -1,6 +1,6 @@
 slug = "default"
 name = "纸墨"
-version = "1.2.0"
+version = "1.3.0"
 api = 1
 author = "Zime"
 description = "纸墨编辑风：单栏列表、宋体标题、细线分隔、朱砂印章。"

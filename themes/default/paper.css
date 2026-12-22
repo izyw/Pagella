@@ -261,3 +261,28 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   .article-layout { display: block; max-width: none; padding: 0; }
   .prose a { color: inherit; }
 }
+
+/* PJAX 未命中缓存时的顶部加载指示条（点击即反馈；prefers-reduced-motion 时静态显示） */
+html.pjax-loading::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto 0;
+  height: 2px;
+  z-index: 9999;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--accent, #bc2823) 45%, var(--accent, #bc2823) 55%, transparent);
+  background-size: 40% 100%;
+  background-repeat: no-repeat;
+  animation: pjax-loading-slide 1s linear infinite;
+}
+@keyframes pjax-loading-slide {
+  from { background-position: -40% 0; }
+  to { background-position: 140% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html.pjax-loading::before {
+    animation: none;
+    background: var(--accent, #bc2823);
+    background-size: 100% 100%;
+  }
+}

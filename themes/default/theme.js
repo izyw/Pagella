@@ -148,6 +148,21 @@
   var prefetchGen = 0;      // 延迟启动代号：换页后作废还没跑的旧回调
   var prefetchIO = null;
   var PJAX_EXCLUDE = /^\/(admin|comment|search|feed|api|assets|media)(\/|$)/;
+  var FETCH_TIMEOUT = 8000;  // 单次 PJAX fetch 超时（毫秒），超时中止并回退整页导航
+  var navSeq = 0;            // 导航代次：后点优先，旧请求晚到/失败不再改页或跳转
+  var loadingSeq = 0;        // 正在显示加载条的代次
+
+  function beginLoading(seq) {
+    loadingSeq = seq;
+    html.classList.add('pjax-loading');
+  }
+
+  function endLoading(seq) {
+    if (loadingSeq === seq) {
+      loadingSeq = 0;
+      html.classList.remove('pjax-loading');
+    }
+  }
 
   function pjaxUsable(u) {
     if (!u || u.origin !== location.origin) return false;
@@ -168,19 +183,26 @@
   function fetchPage(key) {
     if (pageCache[key] !== undefined) return Promise.resolve(pageCache[key]);
     if (pagePending[key]) return pagePending[key];
-    var p = fetch(key, {
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = 0;
+    if (ctrl) timer = setTimeout(function () { try { ctrl.abort(); } catch (e0) { /* 忽略 */ } }, FETCH_TIMEOUT);
+    var opts = {
       credentials: 'same-origin',
       headers: { 'X-Requested-With': 'pjax' }
-    }).then(function (r) {
+    };
+    if (ctrl) opts.signal = ctrl.signal;
+    var p = fetch(key, opts).then(function (r) {
       if (!r.ok || r.redirected) throw new Error('bad status ' + r.status);
       var ct = r.headers.get('content-type') || '';
       if (ct.indexOf('text/html') === -1) throw new Error('not html');
       return r.text();
     }).then(function (t) {
+      if (timer) clearTimeout(timer);
       cachePut(key, t);
       delete pagePending[key];
       return t;
     }, function (err) {
+      if (timer) clearTimeout(timer);
       delete pagePending[key];
       throw err;
     });
@@ -212,6 +234,9 @@
     if (prefetchIO) { try { prefetchIO.disconnect(); } catch (e) { /* 忽略 */ } prefetchIO = null; }
     prefetchBudget = 6;
     if (!pjaxActive || !('IntersectionObserver' in window)) return;
+    // 省流量/2G 慢网下不自动预取（用户仍可悬停/焦点/触摸按需预取）
+    var conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (conn && (conn.saveData || conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g')) return;
     // 空档后再启动自动预取：不与首屏 CSS / LCP 抢带宽；只观察正文区（main）内真正进入视口的链接，预算 6 个。
     // 鼠标悬停/聚焦/触摸触发的按需预取（prefetchFromAnchor 不带 auto）不受预算限制。
     var begin = function () {
@@ -312,8 +337,12 @@
 
   function pjaxNavigate(u) {
     if (u.search) { location.href = u.href; return; }
+    var seq = ++navSeq;
+    if (loadingSeq) { loadingSeq = 0; html.classList.remove('pjax-loading'); }
     try { history.replaceState({ pjax: 1, scroll: window.scrollY || 0 }, ''); } catch (e) { /* 忽略 */ }
     var apply = function (text) {
+      if (seq !== navSeq) return;
+      endLoading(seq);
       if (!swapPage(text)) { location.href = u.href; return; }
       try { history.pushState({ pjax: 1, scroll: 0 }, '', u.pathname + u.search + u.hash); } catch (e2) { /* 忽略 */ }
       if (u.hash) {
@@ -325,7 +354,12 @@
       window.scrollTo(0, 0);
     };
     if (pageCache[u.pathname] !== undefined) { apply(pageCache[u.pathname]); return; }
-    fetchPage(u.pathname).then(apply, function () { location.href = u.href; });
+    beginLoading(seq);
+    fetchPage(u.pathname).then(apply, function () {
+      if (seq !== navSeq) return;
+      endLoading(seq);
+      location.href = u.href;
+    });
   }
 
   function onPjaxClick(e) {
@@ -349,15 +383,26 @@
     if (!pjaxActive) return;
     var st = e.state;
     if (!st || st.pjax !== 1) return;
+    var seq = ++navSeq;
+    if (loadingSeq) { loadingSeq = 0; html.classList.remove('pjax-loading'); }
     var key = location.pathname;
     var restore = st.scroll;
     var apply = function (text) {
+      if (seq !== navSeq) return;
+      endLoading(seq);
       if (!swapPage(text)) { location.reload(); return; }
       if (typeof restore === 'number') window.scrollTo(0, restore);
       else window.scrollTo(0, 0);
     };
     if (pageCache[key] !== undefined) apply(pageCache[key]);
-    else fetchPage(key).then(apply, function () { location.reload(); });
+    else {
+      beginLoading(seq);
+      fetchPage(key).then(apply, function () {
+        if (seq !== navSeq) return;
+        endLoading(seq);
+        location.reload();
+      });
+    }
   }
 
   function initPjax() {
