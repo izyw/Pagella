@@ -1,11 +1,20 @@
+{% from "partials/macros.html" import custom_links %}
 <footer class="site-footer">
   <div class="site-footer-in">
     <div class="foot-left">Copyright © {{ current_year }} <a href="/">{{ site.name }}</a></div>
     <div class="foot-right">
       {% set f_ids = (settings('footer_items') or 'rss,sitemap,theme')|split(',') %}
+      {% set f_pages = [] %}
+      {% if 'pages' in f_ids %}{% set f_pages = query_posts({"type": "page", "limit": 50, "order": "oldest"}) %}{% endif %}
+      {% set f_custom_raw = settings('footer_custom_links') or '' %}
       {% for raw in f_ids %}{% set fid = raw|trim %}
       {% if fid == 'rss' %}<a href="/feed/">RSS</a>
       {% elif fid == 'sitemap' %}<a href="/sitemap.xml">Sitemap</a>
+      {% elif fid == 'pages' %}{% for pg in f_pages %}<a href="{{ pg.url }}">{{ pg.title }}</a>{% endfor %}
+      {% elif fid == 'archives' %}<a href="/archives/">归档</a>
+      {% elif fid == 'tags' %}<a href="/tags/">标签</a>
+      {% elif fid == 'search' %}<a href="/search/">搜索</a>
+      {% elif fid == 'custom' %}{{ custom_links(f_custom_raw) }}
       {% elif fid == 'theme' %}<div class="foot-meta"><span>Theme <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Paper 2</a></span></div>
       {% endif %}{% endfor %}
       <div class="foot-meta"><span>Powered by <a href="https://github.com/izyw/Pagella" target="_blank" rel="noopener">Pagella {{ app_version }}</a></span></div>

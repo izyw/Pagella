@@ -3,7 +3,7 @@
    亮色：米白纸面 + 墨色；暗色：近黑。
    约定：
    - 只写单类 / 单层选择器，减少浏览器样式匹配成本；
-   - 断点只两档：容器宽 1000px（双栏）与 719px（单栏卡片、顶栏折叠）；
+   - 断点：页面壳用视口媒体查询（≥1048px 双栏 / ≤767px 顶栏折叠）；正文卡片等用 .main 容器查询 719px 单栏；
    - 不写任何内联 style，CSP 下可用。
    ========================================================================== */
 
@@ -97,7 +97,9 @@
   display: contents;
 }
 
-@container (min-width: 1000px) {
+/* 页面壳（双栏 / 侧栏吸顶 / 顶栏折叠）用视口媒体查询：`.page-main` 自己是查询容器，
+   不能再查询自己；祖先 `.page` 开容器会困住 sticky。双栏阈值 1048 = 1000 内容宽 + 两侧 24 内边距。 */
+@media (min-width: 1048px) {
   .page-main {
     grid-template-columns: minmax(0, 1fr) 264px;
     column-gap: 56px;
@@ -152,7 +154,7 @@
   }
 }
 
-@container (max-width: 719px) {
+@media (max-width: 767px) {
   .page-main { padding-block: 20px; }
 }
 
@@ -233,7 +235,7 @@
 
 .menubtn { display: none; }
 
-@container (max-width: 719px) {
+@media (max-width: 767px) {
   .mainnav { display: none; }
   .menubtn { display: grid; }
 }
@@ -306,7 +308,7 @@
 .mobile-nav a:hover { color: var(--fg); }
 .mobile-nav a[aria-current="page"] { color: var(--fg); font-weight: 600; }
 
-@container (min-width: 720px) {
+@media (min-width: 768px) {
   .mobile-nav { display: none !important; }
 }
 
@@ -717,6 +719,58 @@ a.ac-stat:hover { background: var(--surface2); }
   font-size: 12px;
   color: var(--muted);
 }
+
+/* 侧栏扩展区块：标签云 / 页面 / 归档 / 自定义链接 / 搜索框 */
+.side-tags { padding-top: 0; }
+
+.side-pages .cat-item,
+.side-links .cat-item {
+  height: auto;
+  min-height: 30px;
+  padding-block: 5px;
+}
+.side-pages .cat-item > span:first-child,
+.side-links .cat-item > span:first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.side-search-form { display: flex; gap: 6px; }
+.side-search-form input {
+  flex: 1 1 0%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--fg);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  -webkit-appearance: none;
+  appearance: none;
+}
+.side-search-form input::placeholder { color: var(--faint); }
+.side-search-form input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.side-search-form button {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  color: var(--fg2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  cursor: pointer;
+}
+.side-search-form button:hover { color: var(--fg); background: var(--surface2); }
+.side-search-form button svg { display: block; width: 15px; height: 15px; }
 
 /* TOC */
 .toc-title {

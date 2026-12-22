@@ -1,6 +1,10 @@
+{% from "partials/macros.html" import custom_side_links %}
 {% set sb_raw = settings('home_sidebar_blocks') %}
 {% if not sb_raw %}{% set sb_raw = settings('sidebar_blocks') %}{% endif %}
 {% set sb_ids = (sb_raw or 'author,recent,cats')|split(',') %}
+{% set sb_pages = [] %}
+{% if 'pages' in sb_ids %}{% set sb_pages = query_posts({"type": "page", "limit": 50, "order": "oldest"}) %}{% endif %}
+{% set sb_links = settings('sidebar_custom_links') or '' %}
 {% set has_author = 'author' in sb_ids %}
 {# 首页两段式：作者卡静态随滚消失，其余进吸顶段（与文章页结构不同，勿混用一套顺序） #}
 {% if has_author %}<div class="sb-author">{% include "partials/author_card.html" %}</div>{% endif %}
@@ -20,6 +24,42 @@
       {% for c in widgets.categories %}<a class="cat-item" href="{{ c.url }}"><span>{{ c.name }}</span><span class="cnt">{{ c.count }}</span></a>{% endfor %}
     </div>
   </section>
+  {% elif bid == 'tags' %}
+  {% if widgets.tags and widgets.tags|length > 0 %}
+  <section class="side-sec" aria-label="标签">
+    <h3 class="side-title side-title--gap">标签</h3>
+    <div class="tag-cloud side-tags">
+      {% for t in widgets.tags %}{% if t.count > 0 %}<a class="tag-chip" href="{{ t.url }}"><span>{{ t.name }}</span><span class="n">{{ t.count }}</span></a>{% endif %}{% endfor %}
+    </div>
+  </section>
+  {% endif %}
+  {% elif bid == 'pages' %}
+  {% if sb_pages and sb_pages|length > 0 %}
+  <section class="side-sec" aria-label="页面">
+    <h3 class="side-title side-title--gap">页面</h3>
+    <div class="cat-list side-pages">
+      {% for pg in sb_pages %}<a class="cat-item" href="{{ pg.url }}"><span>{{ pg.title }}</span></a>{% endfor %}
+    </div>
+  </section>
+  {% endif %}
+  {% elif bid == 'archives' %}
+  {% set stats = site_stats() %}
+  <section class="side-sec" aria-label="归档">
+    <h3 class="side-title side-title--gap">归档</h3>
+    <div class="cat-list">
+      <a class="cat-item" href="/archives/"><span>全部文章</span><span class="cnt">{{ stats.posts }}</span></a>
+    </div>
+  </section>
+  {% elif bid == 'search' %}
+  <section class="side-sec side-search" aria-label="搜索">
+    <h3 class="side-title side-title--gap">搜索</h3>
+    <form class="side-search-form" role="search" action="/search/" method="get">
+      <input type="search" name="q" placeholder="搜索文章…" aria-label="搜索关键词" autocomplete="off">
+      <button type="submit" aria-label="搜索"><svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"></circle><path d="m21 21-4.3-4.3"></path></svg></button>
+    </form>
+  </section>
+  {% elif bid == 'links' %}
+  {{ custom_side_links(sb_links) }}
   {% endif %}
 {% endfor %}
 </div>

@@ -1,11 +1,14 @@
-{% from "partials/macros.html" import nav_a %}
-{# 顶部导航项与顺序由主题设置 nav_items 控制（默认 首页/归档/标签/搜索；勾选 + 拖拽） #}
+{% from "partials/macros.html" import nav_a, custom_nav_links %}
+{# 顶部导航项与顺序由主题设置 nav_items 控制；pages 自动展开已发布页面，custom 使用 nav_custom_links #}
 {% set nav_ids = (settings('nav_items') or 'home,archives,tags,search')|split(',') %}
+{% set nav_pages = [] %}
+{% if 'pages' in nav_ids %}{% set nav_pages = query_posts({"type": "page", "limit": 50, "order": "oldest"}) %}{% endif %}
+{% set nav_custom_raw = settings('nav_custom_links') or '' %}
 <header class="masthead">
   <div class="masthead-in">
     <a class="brand" href="/">{{ site.name }}</a>
     <nav class="mainnav" aria-label="主导航">
-      {%- for raw in nav_ids %}{% set nid = raw|trim %}{% if nid == 'home' %}{{ nav_a('/', '首页', page) }}{% elif nid == 'archives' %}{{ nav_a('/archives/', '归档', page) }}{% elif nid == 'tags' %}{{ nav_a('/tags/', '标签', page) }}{% elif nid == 'search' %}{{ nav_a('/search/', '搜索', page) }}{% endif %}{% endfor -%}
+      {%- for raw in nav_ids %}{% set nid = raw|trim %}{% if nid == 'home' %}{{ nav_a('/', '首页', page) }}{% elif nid == 'archives' %}{{ nav_a('/archives/', '归档', page) }}{% elif nid == 'tags' %}{{ nav_a('/tags/', '标签', page) }}{% elif nid == 'search' %}{{ nav_a('/search/', '搜索', page) }}{% elif nid == 'pages' %}{% for pg in nav_pages %}{{ nav_a(pg.url, pg.title, page) }}{% endfor %}{% elif nid == 'feed' %}{{ nav_a('/feed/', 'RSS', page) }}{% elif nid == 'custom' %}{{ custom_nav_links(nav_custom_raw, page) }}{% endif %}{% endfor -%}
     </nav>
     <div class="mast-spacer"></div>
     <div class="theme-wrap">
@@ -25,6 +28,6 @@
     </button>
   </div>
   <nav class="mobile-nav" aria-label="主导航" hidden>
-    {%- for raw in nav_ids %}{% set nid = raw|trim %}{% if nid == 'home' %}{{ nav_a('/', '首页', page) }}{% elif nid == 'archives' %}{{ nav_a('/archives/', '归档', page) }}{% elif nid == 'tags' %}{{ nav_a('/tags/', '标签', page) }}{% elif nid == 'search' %}{{ nav_a('/search/', '搜索', page) }}{% endif %}{% endfor -%}
+    {%- for raw in nav_ids %}{% set nid = raw|trim %}{% if nid == 'home' %}{{ nav_a('/', '首页', page) }}{% elif nid == 'archives' %}{{ nav_a('/archives/', '归档', page) }}{% elif nid == 'tags' %}{{ nav_a('/tags/', '标签', page) }}{% elif nid == 'search' %}{{ nav_a('/search/', '搜索', page) }}{% elif nid == 'pages' %}{% for pg in nav_pages %}{{ nav_a(pg.url, pg.title, page) }}{% endfor %}{% elif nid == 'feed' %}{{ nav_a('/feed/', 'RSS', page) }}{% elif nid == 'custom' %}{{ custom_nav_links(nav_custom_raw, page) }}{% endif %}{% endfor -%}
   </nav>
 </header>

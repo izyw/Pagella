@@ -192,6 +192,13 @@ need "Paper2 paper.min.css 含 PJAX 加载指示条" "$(cat "$TD2/paper.min.css"
 if grep -q "yg-thumb\|yg-gen" "$TD2/index.html" "$TD2/paper.css" "$TD2/theme.js"; then bad "Paper2 归档仍含缩略图残留"; else ok "Paper2 归档已去除缩略图（模板/CSS/JS 无 yg-thumb/yg-gen）"; fi
 need "Paper2 归档行两列布局" "$(cat "$TD2/paper.css")" "grid-template-columns: 42px minmax(0, 1fr);"
 need "Paper2 页脚含 app_version（版本号署名）" "$(cat "$TD2/partials/footer.html")" "Pagella {{ app_version }}"
+need "Paper2 2.4.0 设置含顶部自定义链接" "$(cat "$TD2/theme.toml")" 'key = "nav_custom_links"'
+need "Paper2 2.4.0 设置含侧栏自动列页面区块" "$(cat "$TD2/theme.toml")" 'value = "pages", label = "页面"'
+need "Paper2 2.4.0 设置含页脚/侧栏自定义链接" "$(cat "$TD2/theme.toml")" 'key = "footer_custom_links"'
+need "Paper2 模板按已发布页面自动展开（query_posts type=page）" "$(cat "$TD2/partials/header.html")" 'query_posts({"type": "page"'
+need "Paper2 自定义链接宏存在（协议过滤 + 转义）" "$(cat "$TD2/partials/macros.html")" "custom_nav_links"
+need "Paper2 扩展侧栏样式已压进 paper.min.css" "$(cat "$TD2/paper.min.css")" ".side-search-form{display:flex"
+need "Paper2 页面壳双栏用媒体查询（避开 .page-main 自查询）" "$(cat "$TD2/paper.css")" "@media (min-width: 1048px)"
 C=$(api GET /assets/themes/paper2/theme.min.js -H "Accept-Encoding: br")
 need "Paper2 theme.min.js → 200" "$C" "200"
 C=$(api GET /assets/themes/paper2/theme.min.js)

@@ -1,6 +1,6 @@
 slug = "paper2"
 name = "Paper 2"
-version = "2.3.1"
+version = "2.4.0"
 api = 1
 author = "Pagella"
 description = "Paper 2：双栏文章流与悬浮侧栏、系统字体零外部请求、容器查询响应式；两枚小体积 CSS + 渐进增强脚本，首图预加载、图片骨架与懒加载、三态外观切换。"
@@ -124,8 +124,18 @@ options = [
   { value = "archives", label = "归档" },
   { value = "tags", label = "标签" },
   { value = "search", label = "搜索" },
+  { value = "pages", label = "页面（全部已发布页面）" },
+  { value = "feed", label = "RSS 订阅" },
+  { value = "custom", label = "自定义链接（在下方填写）" },
 ]
-description = "勾选要显示的顶部导航项，按住左侧「⋮⋮」拖动调整顺序；全部取消则不显示导航项。"
+description = "勾选并拖拽排序；「页面」展开已发布页面标题，「自定义链接」用下方文本框。"
+
+[[settings]]
+key = "nav_custom_links"
+type = "textarea"
+label = "顶部导航：自定义链接"
+default = ""
+description = "每行一条：显示文字 | 链接地址；顶部导航勾选「自定义链接」后显示；仅支持 / 站内路径或 http(s):// 链接。"
 
 [[settings]]
 key = "sidebar_blocks"
@@ -134,10 +144,15 @@ label = "侧边栏：区块与顺序（勾选 + 拖拽，兼容旧设置）"
 default = "author,recent,cats,toc,related"
 options = [
   { value = "author", label = "作者卡" },
-  { value = "recent", label = "最近文章（首页）" },
+  { value = "recent", label = "最近文章" },
   { value = "cats", label = "分类" },
   { value = "toc", label = "目录（文章页）" },
   { value = "related", label = "相关文章（文章页）" },
+  { value = "tags", label = "标签云" },
+  { value = "pages", label = "页面" },
+  { value = "archives", label = "归档" },
+  { value = "search", label = "搜索框" },
+  { value = "links", label = "自定义链接" },
 ]
 
 [[settings]]
@@ -149,7 +164,13 @@ options = [
   { value = "author", label = "作者卡" },
   { value = "recent", label = "最近文章" },
   { value = "cats", label = "分类" },
+  { value = "tags", label = "标签云" },
+  { value = "pages", label = "页面" },
+  { value = "archives", label = "归档" },
+  { value = "search", label = "搜索框" },
+  { value = "links", label = "自定义链接" },
 ]
+description = "勾选首页侧栏区块并拖拽排序；「自定义链接」使用下方文本框。"
 
 [[settings]]
 key = "post_sidebar_blocks"
@@ -161,8 +182,21 @@ options = [
   { value = "toc", label = "目录" },
   { value = "related", label = "相关文章" },
   { value = "cats", label = "分类" },
+  { value = "recent", label = "最近文章" },
+  { value = "tags", label = "标签云" },
+  { value = "pages", label = "页面" },
+  { value = "archives", label = "归档" },
+  { value = "search", label = "搜索框" },
+  { value = "links", label = "自定义链接" },
 ]
-description = "首页侧栏用 作者卡 / 最近文章 / 分类；文章页侧栏用 作者卡 / 目录 / 相关文章 / 分类——两类页面都按这里的顺序显示。"
+description = "勾选文章页侧栏区块并拖拽排序；「自定义链接」使用下方文本框。"
+
+[[settings]]
+key = "sidebar_custom_links"
+type = "textarea"
+label = "侧边栏：自定义链接"
+default = ""
+description = "每行一条：显示文字 | 链接地址；首页或文章页侧栏勾选「自定义链接」后显示；仅支持 / 站内路径或 http(s):// 链接。"
 
 [[settings]]
 key = "footer_items"
@@ -173,5 +207,17 @@ options = [
   { value = "rss", label = "RSS 链接" },
   { value = "sitemap", label = "Sitemap 链接" },
   { value = "theme", label = "主题署名（Theme Paper 2）" },
+  { value = "pages", label = "页面（全部已发布页面）" },
+  { value = "archives", label = "归档" },
+  { value = "tags", label = "标签" },
+  { value = "search", label = "搜索" },
+  { value = "custom", label = "自定义链接（在下方填写）" },
 ]
-description = "勾选页脚右侧的链接项并拖拽排序；左侧版权行与「Powered by Pagella」始终保留。"
+description = "勾选页脚右侧链接项并拖拽排序；左侧版权行与「Powered by Pagella」始终保留。"
+
+[[settings]]
+key = "footer_custom_links"
+type = "textarea"
+label = "页脚右侧：自定义链接"
+default = ""
+description = "每行一条：显示文字 | 链接地址；页脚勾选「自定义链接」后显示；仅支持 / 站内路径或 http(s):// 链接。"

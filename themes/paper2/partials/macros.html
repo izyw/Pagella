@@ -21,3 +21,59 @@
 {% macro gen_cover(post) -%}
 <span class="gen-cover gv{{ post.id % 6 }}" aria-hidden="true"><svg viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice" focusable="false"><rect class="gbg" width="320" height="180"/><circle class="gblob" cx="264" cy="22" r="88"/><path class="ghill" d="M0 148C62 126 122 168 182 148S282 120 320 140V180H0Z"/><text class="gch" x="22" y="102" font-size="84" font-weight="700">{{ post.title[:1] }}</text><rect class="gbar" x="24" y="125" width="46" height="4" rx="2"/></svg></span>
 {%- endmacro %}
+
+{# 自定义链接文本：每行「显示文字 | 链接地址」，仅接受站内 / 路径（排除 //）与 http(s):// #}
+{% macro custom_nav_links(raw, page) -%}
+{%- for rawline in (raw or '')|split('\n') -%}
+  {%- set line = rawline|trim -%}
+  {%- if line and not line[:1] == '#' -%}
+    {%- set parts = line|split('|') -%}
+    {%- if parts|length >= 2 -%}
+      {%- set label = parts[0]|trim -%}
+      {%- set href = parts[1]|trim -%}
+      {%- if label and href and ((href[:1] == '/' and href[:2] != '//') or href[:7] == 'http://' or href[:8] == 'https://') -%}
+<a href="{{ href }}"{% if href[:1] == '/' and page and page.base_url and href == page.base_url %} aria-current="page"{% endif %}{% if href[:1] != '/' %} target="_blank" rel="noopener"{% endif %}>{{ label }}</a>
+      {%- endif -%}
+    {%- endif -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- endmacro %}
+
+{% macro custom_links(raw) -%}
+{%- for rawline in (raw or '')|split('\n') -%}
+  {%- set line = rawline|trim -%}
+  {%- if line and not line[:1] == '#' -%}
+    {%- set parts = line|split('|') -%}
+    {%- if parts|length >= 2 -%}
+      {%- set label = parts[0]|trim -%}
+      {%- set href = parts[1]|trim -%}
+      {%- if label and href and ((href[:1] == '/' and href[:2] != '//') or href[:7] == 'http://' or href[:8] == 'https://') -%}
+<a href="{{ href }}"{% if href[:1] != '/' %} target="_blank" rel="noopener"{% endif %}>{{ label }}</a>
+      {%- endif -%}
+    {%- endif -%}
+  {%- endif -%}
+{%- endfor -%}
+{%- endmacro %}
+
+{% macro custom_side_links(raw) -%}
+{%- if raw and raw|trim -%}
+<section class="side-sec" aria-label="自定义链接">
+  <h3 class="side-title side-title--gap">链接</h3>
+  <div class="cat-list side-links">
+  {%- for rawline in raw|split('\n') -%}
+    {%- set line = rawline|trim -%}
+    {%- if line and not line[:1] == '#' -%}
+      {%- set parts = line|split('|') -%}
+      {%- if parts|length >= 2 -%}
+        {%- set label = parts[0]|trim -%}
+        {%- set href = parts[1]|trim -%}
+        {%- if label and href and ((href[:1] == '/' and href[:2] != '//') or href[:7] == 'http://' or href[:8] == 'https://') -%}
+<a class="cat-item" href="{{ href }}"{% if href[:1] != '/' %} target="_blank" rel="noopener"{% endif %}><span>{{ label }}</span></a>
+        {%- endif -%}
+      {%- endif -%}
+    {%- endif -%}
+  {%- endfor -%}
+  </div>
+</section>
+{%- endif -%}
+{%- endmacro %}
