@@ -8,8 +8,8 @@
 | --- | --- |
 | 源码 | <https://github.com/izyw/pagella> |
 | 语言 | Rust |
-| 镜像 | `izyw/pagella:0.9.23`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一；另外 `latest` 指向同版） |
-| 版本 | `0.9.23`（数据库 schema 11 · 主题接口 1 · 插件接口 1） |
+| 镜像 | `izyw/pagella:0.9.24`（应用 + Nginx 1.28 + ngx_brotli + HTTP/3 合一；另外 `latest` 指向同版） |
+| 版本 | `0.9.24`（数据库 schema 11 · 主题接口 1 · 插件接口 1） |
 | 许可 | GPL-3.0-only，见[版权与致谢](#版权与致谢) |
 
 ![Pagella 首页（默认主题「纸墨」，浅色）](docs/images/home.png)
@@ -210,7 +210,7 @@ docker run -d --name pagella --restart unless-stopped \
   -e PAGELLA_INIT=1 \
   -e PAGELLA__SERVER__PUBLIC_URL=http://127.0.0.1:8080 \
   -e PAGELLA_INIT_ADMIN_PASS='改成你自己的强密码（至少 12 位）' \
-  izyw/pagella:0.9.23
+  izyw/pagella:0.9.24
 ```
 
 第一次启动会自动建库、建管理员（用户名 `admin`）。浏览器打开 <http://127.0.0.1:8080>，后台在 `/admin`。
@@ -218,8 +218,8 @@ docker run -d --name pagella --restart unless-stopped \
 正式 HTTPS 站点用 Compose。在解压出来的发布包目录里：
 
 ```bash
-curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.23/pagella-0.9.23-linux-x86_64.tar.xz
-tar xJf pagella-0.9.23-linux-x86_64.tar.xz && cd pagella-0.9.23-linux-x86_64
+curl -fsSLO https://github.com/izyw/pagella/releases/download/v0.9.24/pagella-0.9.24-linux-x86_64.tar.xz
+tar xJf pagella-0.9.24-linux-x86_64.tar.xz && cd pagella-0.9.24-linux-x86_64
 cp deploy/.env.example .env && chmod 600 .env
 # 编辑 .env：DOMAIN、PUBLIC_URL、ACME_EMAIL、PAGELLA_INIT_ADMIN_PASS（必须替换示例值，至少 12 位）
 docker compose up -d app                    # 起容器（Pagella + Nginx），Nginx 先以 HTTP 在 80 端口服务
