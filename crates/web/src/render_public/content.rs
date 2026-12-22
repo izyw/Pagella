@@ -310,7 +310,10 @@ pub(crate) async fn render_content(
     pm.insert("post_date".into(), json!(c.created_at));
     pm.insert("modified_at".into(), json!(c.modified_at));
     // 正文只保留模板兼容的两个别名（html / content）：c.html 克隆一次，再克隆一份给别名
-    let html_val = Value::String(c.html.clone());
+    // 微损压缩：正文站内图片在渲染时改写为 `fm=webp&q=<media.webp_quality>` 的签名派生 URL
+    //（原尺寸 fit；不动原图、不动存储的 c.html，只改输出的 src）。
+    let content_html = crate::media::rewrite_content_imgs(st, &c.html, st.cfg.media.webp_quality).await;
+    let html_val = Value::String(content_html);
     pm.insert("html".into(), html_val.clone());
     pm.insert("content".into(), html_val);
     pm.insert("excerpt".into(), Value::String(c.excerpt.clone()));

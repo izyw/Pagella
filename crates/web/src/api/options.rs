@@ -92,6 +92,7 @@ pub(crate) async fn options_put(c: &Ctx) -> Response {
         "rss_items",
         "sitemap_enabled",
         "maintenance_mode",
+        "media_micro_lossy",
     ];
     if map.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "missing_field", "未提供要修改的选项");
@@ -194,7 +195,7 @@ pub(crate) async fn options_put(c: &Ctx) -> Response {
                 }
                 n.to_string()
             }
-            "comment_need_review" | "sitemap_enabled" | "maintenance_mode" => match val.as_str() {
+            "comment_need_review" | "sitemap_enabled" | "maintenance_mode" | "media_micro_lossy" => match val.as_str() {
                 "1" | "true" | "yes" | "on" => "1".to_string(),
                 "0" | "false" | "no" | "off" | "" => "0".to_string(),
                 _ => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &format!("{k} 需为 0/1 或布尔值")),

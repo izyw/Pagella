@@ -432,8 +432,10 @@ PY
     --data-urlencode "posts_per_page=10" --data-urlencode "comments_per_page=20" \
     --data-urlencode "comment_need_review=0" --data-urlencode "comment_interval_sec=0" \
     --data-urlencode "comment_link_limit=5" --data-urlencode "search_min_len=2" \
-    --data-urlencode "rss_items=20" --data-urlencode "sitemap_enabled=1" --data-urlencode "maintenance_mode=0")
+    --data-urlencode "rss_items=20" --data-urlencode "sitemap_enabled=1" --data-urlencode "maintenance_mode=0" --data-urlencode "media_micro_lossy=0")
   need "关闭评论间隔（测试用）→ 303" "$C" "303"
+  C=$(api GET /admin/options -b "$JAR")
+  need "站点设置含微损压缩开关" "$(body)" "微损压缩（WebP q80）"
 
   C=$(api POST /admin/plugins/comment-guard/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
   need "启用内置 comment-guard → 303" "$C" "303"
@@ -938,6 +940,77 @@ else
   C=$(api GET /admin/media -b "$JAR")
   need "后台媒体页说明含 SVG" "$(body)" "JPEG / PNG / WebP / GIF / SVG"
   need "后台文件选择器接受 SVG" "$(body)" 'accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml"'
+  # 微损压缩开关（默认关）+ 正文图改写 + 派生图缓存落盘（T2.3 / T2.4）
+  "$PYEXE" - "$TMP/probe400.png" "$TMP/probe401.png" <<'PY'
+import sys, zlib, struct
+def make(w, h, path):
+    rows = [b"\x00" + b"".join(bytes([(x * 255 // w) & 255, (y * 255 // h) & 255, (x ^ y) & 255]) for x in range(w)) for y in range(h)]
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b"")
+    open(path, "wb").write(png)
+make(400, 200, sys.argv[1])
+make(401, 200, sys.argv[2])
+PY
+  wchunk() { "$PYEXE" -c 'import sys; d=open(sys.argv[1],"rb").read(16); print(d[12:16].decode("latin1") if len(d)>=16 else "")' "$1" 2>/dev/null; }
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe400.png;type=image/png")
+  need "上传 400x200 PNG（微损开关默认关）→ 303" "$C" "303"
+  IMID_M=$(db_one "select max(id) from media")
+  MPATH_M=$(db_one "select path from media where id=$IMID_M")
+  VS_M=$(db_one "select variants from media where id=$IMID_M")
+  VREL_M=$("$PYEXE" -c 'import json,sys; v=json.loads(sys.argv[1]); print(v[0]["path"] if v else "")' "$VS_M")
+  need "400x200 PNG 生成 -320 档位" "$VREL_M" "-320.webp"
+  need "微损默认关：-320 档位为无损 VP8L" "$(wchunk "$TMP/data/media/$VREL_M")" "VP8L"
+  C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+    --data-urlencode "title=微损压缩探针" --data-urlencode "slug=micro-lossy-probe" \
+    --data-urlencode "text=![探针](/media/$MPATH_M)" --data-urlencode "status=publish")
+  need "建微损探针文章 → 303" "$C" "303"
+  MPOST_M=$(db_one "select id from posts where slug='micro-lossy-probe'")
+  C=$(api GET /micro-lossy-probe/)
+  need "微损探针文章页（关）→ 200" "$C" "200"
+  BODY_OFF=$(body)
+  need "开关关：正文仍用原图 URL" "$BODY_OFF" "/media/$MPATH_M"
+  if [[ "$BODY_OFF" == *"/media/derived/"* ]]; then bad "开关关时正文不应出现派生 URL"; else ok "开关关时正文不出现派生 URL"; fi
+  C=$(api PUT /api/v1/options -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" --data-binary '{"media_micro_lossy":"1"}')
+  need "API 打开微损压缩开关 → 200" "$C" "200"
+  need "选项返回含 media_micro_lossy" "$(body)" "media_micro_lossy"
+  C=$(api GET /micro-lossy-probe/)
+  need "微损探针文章页（开）→ 200" "$C" "200"
+  BODY_ON=$(body)
+  need "开关开：正文图改写为派生 URL" "$BODY_ON" "/media/derived/"
+  need "派生 URL 带 fm=webp" "$BODY_ON" "fm=webp"
+  need "派生 URL 带 q=80" "$BODY_ON" "q=80"
+  DURL=$(printf '%s' "$BODY_ON" | "$PYEXE" -c 'import sys,re,html; m=re.search(r"src=\"(/media/derived/[^\"]+)\"", sys.stdin.read()); print(html.unescape(m.group(1)) if m else "")')
+  need "从正文解析出派生 URL" "$DURL" "/media/derived/"
+  C=$(api GET "$DURL")
+  need "派生 URL 首次 → 200" "$C" "200"
+  need "派生图 content-type image/webp" "$(hdr content-type)" "image/webp"
+  need "派生图是有损 VP8" "$(wchunk "$TMP/body")" "VP8 "
+  DF=$(ls "$TMP/data/derived" 2>/dev/null | grep -c '\.webp$' || true)
+  if [ "${DF:-0}" -ge 1 ]; then ok "派生图缓存落盘（derived/*.webp=$DF）"; else bad "派生图缓存未落盘（derived/*.webp=0）"; fi
+  TF=$(ls "$TMP/data/derived" 2>/dev/null | grep -c '\.tmp-' || true)
+  if [ "${TF:-0}" -eq 0 ]; then ok "derived 目录无 .tmp-* 残留"; else bad "derived 目录残留 .tmp-*：$TF"; fi
+  C=$(api GET "$DURL")
+  need "派生 URL 二次（缓存命中）→ 200" "$C" "200"
+  need "二次 content-type image/webp" "$(hdr content-type)" "image/webp"
+  # 开关开时上传的新图：档位直接是有损 VP8
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe401.png;type=image/png")
+  need "上传 401x200 PNG（开关开）→ 303" "$C" "303"
+  IMID_M2=$(db_one "select max(id) from media")
+  VS_M2=$(db_one "select variants from media where id=$IMID_M2")
+  VREL_M2=$("$PYEXE" -c 'import json,sys; v=json.loads(sys.argv[1]); print(v[0]["path"] if v else "")' "$VS_M2")
+  need "开关开：新上传档位为有损 VP8" "$(wchunk "$TMP/data/media/$VREL_M2")" "VP8 "
+  C=$(api PUT /api/v1/options -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" --data-binary '{"media_micro_lossy":"0"}')
+  need "API 关闭微损压缩开关 → 200" "$C" "200"
+  C=$(api GET /micro-lossy-probe/)
+  need "微损探针文章页（再关）→ 200" "$C" "200"
+  if [[ "$(body)" == *"/media/derived/"* ]]; then bad "开关关后正文仍出现派生 URL"; else ok "开关关后正文恢复原图 URL"; fi
+  C=$(api POST "/admin/media/$IMID_M2/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除 401 探针媒体 → 303" "$C" "303"
+  C=$(api POST "/admin/media/$IMID_M/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "删除 400 探针媒体 → 303" "$C" "303"
+  C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=delete" --data-urlencode "ids=$MPOST_M")
+  need "删除微损探针文章 → 303" "$C" "303"
   # 主题（安装 → 删除）
   if pack_zip "$TMP/theme-probe.zip" "$ROOT/examples/theme-mini"; then
     C=$(api POST /admin/themes/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/theme-probe.zip")

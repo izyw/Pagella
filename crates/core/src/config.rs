@@ -184,7 +184,7 @@ impl Default for MediaConfig {
             max_upload_mb: 10,
             sizes: vec![320, 640, 960, 1280, 1920],
             avif_quality: 55,
-            webp_quality: 75,
+            webp_quality: 80,
         }
     }
 }

@@ -1,7 +1,7 @@
 //! 媒体处理（§16）：魔数判定、上限校验、非 GIF 重编码剥元数据、SVG 静态安全检查、尺寸档位与 variants JSON。
 //!
 //! 实现说明：用 `image` crate 替代 libvips；不产出 AVIF（未链接 ravif），
-//! 档位统一输出 WebP（`image` 无损编码器）或 JPEG。SVG 原样存储（不重编码）、不生成位图档位。
+//! 档位统一输出 WebP（微损压缩：有损编码，`media.webp_quality`，默认 80）或 JPEG。SVG 原样存储（不重编码）、不生成位图档位。
 
 use std::fs;
 use std::io::Cursor;
@@ -10,7 +10,7 @@ use std::path::Path;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use pagella_core::repo;
-use pagella_core::util::{atomic_write, fmt_local, hmac_sha256_hex, now, random_hex, sha256_hex};
+use pagella_core::util::{atomic_write, fmt_local, hmac_sha256_hex, now, sha256_hex};
 
 use crate::AppState;
 
@@ -502,6 +502,34 @@ fn encode(dynimg: &image::DynamicImage, fmt: image::ImageFormat) -> Result<Vec<u
     Ok(buf)
 }
 
+/// 微损压缩：把 `DynamicImage` 按质量 `q`（1..=100）有损 WebP 编码（对应 cwebp `-q q`）。
+///
+/// 为什么不用 `image` facade 的 `write_to(WebP)`：它走 image-webp 默认参数（`use_lossy = false`），
+/// 只会输出无损 VP8L，URL 的 `q` 完全不生效（0.9.22 及之前的派生图/档位因此全是 100KB 级无损）。
+/// 这里直接设置 `EncoderParams { use_lossy: true, lossy_quality: q }` 得到有损 VP8。
+pub fn encode_webp_lossy(img: &image::DynamicImage, q: u32) -> Result<Vec<u8>> {
+    let width = img.width();
+    let height = img.height();
+    if width == 0 || height == 0 {
+        bail!("图片尺寸非法：{width}x{height}");
+    }
+    let mut params = image_webp::EncoderParams::default();
+    params.use_lossy = true;
+    params.lossy_quality = q.clamp(1, 100) as u8;
+    let mut out: Vec<u8> = Vec::new();
+    let mut enc = image_webp::WebPEncoder::new(&mut out);
+    enc.set_params(params);
+    let res = if img.color().has_alpha() {
+        let rgba = img.to_rgba8();
+        enc.encode(rgba.as_raw(), width, height, image_webp::ColorType::Rgba8)
+    } else {
+        let rgb = img.to_rgb8();
+        enc.encode(rgb.as_raw(), width, height, image_webp::ColorType::Rgb8)
+    };
+    res.map_err(|e| anyhow!("WebP 有损编码失败: {e}"))?;
+    Ok(out)
+}
+
 /// 处理上传图片并写盘（在 `spawn_blocking` 中执行 CPU 密集步骤，这里整体同步实现）。
 pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload_mb: i64) -> Result<Processed> {
     let limit = (max_upload_mb.max(1) as usize) * 1024 * 1024;
@@ -569,6 +597,8 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
                 }
             };
             // 尺寸档位：仅生成严格小于原宽的档位
+            // 微损压缩：非 JPEG 档位改为有损 WebP（`media.webp_quality`，默认 80）——
+            // 0.9.22 及之前走 image facade 的 WebP 无损编码，640 宽档也能到 500KB。
             let mut variants: Vec<MediaVariant> = Vec::new();
             let variant_fmt = if mime == "image/jpeg" {
                 image::ImageFormat::Jpeg
@@ -577,13 +607,25 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
             };
             let variant_ext = if mime == "image/jpeg" { "jpg" } else { "webp" };
             let variant_fmt_name = if mime == "image/jpeg" { "jpeg" } else { "webp" };
+            let webp_q = st.cfg.media.webp_quality.clamp(1, 100);
+            let micro = st.site_opts().bool("media_micro_lossy", false);
             for &tw in SIZES {
                 if tw >= w {
                     continue;
                 }
                 let th = ((h as u64 * tw as u64) / (w as u64)).max(1) as u32;
                 let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
-                let Ok(buf) = encode(&resized, variant_fmt) else { continue };
+                let buf = if variant_fmt == image::ImageFormat::WebP && micro {
+                    match encode_webp_lossy(&resized, webp_q) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    }
+                } else {
+                    match encode(&resized, variant_fmt) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    }
+                };
                 let rel = format!("{dir_rel}/{sha16}-{tw}.{variant_ext}");
                 let abs = st.media_dir.join(&rel);
                 // 变体原子写（审计 #4）：半截变体文件不会被误引；失败仍跳过该档位（与其余档位独立）。
@@ -817,24 +859,156 @@ pub fn render_derived(
         "png" => image::ImageFormat::Png,
         _ => image::ImageFormat::WebP,
     };
-    let mut buf = Vec::new();
-    let mut cur = Cursor::new(&mut buf);
-    if matches!(fmt, image::ImageFormat::Jpeg) {
-        // JPEG 按 q（1..=100）编码；PNG/WebP 使用 image crate 默认无损编码
+    let buf: Vec<u8> = if matches!(fmt, image::ImageFormat::Jpeg) {
+        // JPEG 按 q（1..=100）编码
+        let mut buf = Vec::new();
+        let mut cur = Cursor::new(&mut buf);
         let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cur, q.clamp(1, 100) as u8);
         enc.encode_image(&out_img).map_err(|e| anyhow!("派生图编码失败: {e}"))?;
+        buf
+    } else if matches!(fmt, image::ImageFormat::WebP) {
+        // 微损压缩开关（站点设置 `media_micro_lossy`，默认关）：
+        //  开 → 有损 WebP（`q` 生效）；关 → 旧行为（image crate 无损 VP8L）。
+        if st.site_opts().bool("media_micro_lossy", false) {
+            encode_webp_lossy(&out_img, q)?
+        } else {
+            let mut buf = Vec::new();
+            let mut cur = Cursor::new(&mut buf);
+            out_img
+                .write_to(&mut cur, fmt)
+                .map_err(|e| anyhow!("派生图编码失败: {e}"))?;
+            buf
+        }
     } else {
+        let mut buf = Vec::new();
+        let mut cur = Cursor::new(&mut buf);
         out_img
             .write_to(&mut cur, fmt)
             .map_err(|e| anyhow!("派生图编码失败: {e}"))?;
-    }
+        buf
+    };
     if let Some(parent) = cache_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    // 派生图缓存原子写（审计 #4）：tmp 随机后缀防同秒撞名，失败只丢缓存不影响本次返回。
-    let tmp = cache_path.with_extension(format!("{}.tmp-{}", now(), random_hex(3)));
-    let _ = atomic_write(&tmp, &buf);
+    // 派生图缓存原子写（审计 #4）：直接写正式缓存路径——atomic_write 自带唯一 tmp + fsync + rename。
+    // T2.3 修复：0.9.22 曾把结果写到一个随机 `.tmp-<now>-<hex>` 名（with_extension 后 atomic_write），
+    // 没有 rename 到 `cache_path`，正式缓存永不落盘、每次回源重新编码还堆 tmp 垃圾。
+    let _ = atomic_write(cache_path, &buf);
     Ok(buf)
+}
+
+/// HTML 标签属性值范围（`name="v"` / `name='v'` / `name=v`）：返回 tag 内 value 的字节区间。
+fn attr_span(tag: &str, name: &str) -> Option<(usize, usize)> {
+    let bytes = tag.as_bytes();
+    let mut i = 0usize;
+    while let Some(rel) = tag[i..].find(name) {
+        let at = i + rel;
+        let after = at + name.len();
+        let before_ok = at == 0 || bytes[at - 1].is_ascii_whitespace();
+        if before_ok && bytes.get(after) == Some(&b'=') {
+            let vstart = after + 1;
+            match bytes.get(vstart).copied() {
+                Some(q @ (b'"' | b'\'')) => {
+                    let inner = vstart + 1;
+                    let endrel = tag[inner..].find(q as char)?;
+                    return Some((inner, inner + endrel));
+                }
+                Some(_) => {
+                    let end = tag[vstart..]
+                        .find(|c: char| c.is_whitespace() || c == '>')
+                        .unwrap_or(tag.len() - vstart);
+                    return Some((vstart, vstart + end));
+                }
+                None => return None,
+            }
+        }
+        i = at + name.len();
+    }
+    None
+}
+
+fn attr_val<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    attr_span(tag, name).map(|(s, e)| &tag[s..e])
+}
+
+/// 微损压缩（正文图）：把正文 HTML 里站内 `/media/<rel>` 的 `<img src>` 改写为签名派生 URL
+/// （`fm=webp&q=<q>`，`w/h` 取原图尺寸 `fit`；不改尺寸，只换成有损 WebP 编码）。
+/// 跳过：已在 `/media/derived/` 下的、SVG / GIF（不重编码）、外链、拿不到宽高的图。
+pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
+    // 微损压缩开关（站点设置 `media_micro_lossy`，默认关）：关 → 不改写，正文图保持原 URL / 原编码。
+    if !st.site_opts().bool("media_micro_lossy", false) {
+        return html.to_string();
+    }
+    if !html.contains("<img") || !html.contains("/media/") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut i = 0usize;
+    while i < html.len() {
+        if html[i..].starts_with("<img") {
+            if let Some(gt) = html[i..].find('>') {
+                let tag = &html[i..i + gt + 1];
+                match rewrite_one_img(st, tag, q).await {
+                    Some(new_tag) => out.push_str(&new_tag),
+                    None => out.push_str(tag),
+                }
+                i += gt + 1;
+                continue;
+            }
+        }
+        let Some(ch) = html[i..].chars().next() else { break };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+async fn rewrite_one_img(st: &AppState, tag: &str, q: u32) -> Option<String> {
+    let (vs, ve) = attr_span(tag, "src")?;
+    let src_owned = tag[vs..ve].replace("&amp;", "&");
+    let pos = src_owned.find("/media/")?;
+    let rest = &src_owned[pos + "/media/".len()..];
+    if rest.starts_with("derived/") {
+        return None;
+    }
+    let rel = rest.split(['?', '#']).next().unwrap_or(rest);
+    let rel_lower = rel.to_ascii_lowercase();
+    if rel.is_empty() || rel_lower.ends_with(".svg") || rel_lower.ends_with(".gif") {
+        return None;
+    }
+    // 宽高优先用 <img> 的 width/height（保存时已按媒体库尺寸补），缺失再回查 media 表。
+    let mut w = attr_val(tag, "width").and_then(|v| v.parse::<u32>().ok());
+    let mut h = attr_val(tag, "height").and_then(|v| v.parse::<u32>().ok());
+    if w.is_none() || h.is_none() {
+        if let Ok(Some(m)) = repo::media_by_path(&st.db, &format!("/media/{rel}")).await {
+            if w.is_none() && m.width > 0 {
+                w = Some(m.width as u32);
+            }
+            if h.is_none() && m.height > 0 {
+                h = Some(m.height as u32);
+            }
+        }
+    }
+    let (w, h) = (w?, h?);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let url = derived_url(
+        st,
+        rel,
+        w.min(DERIVED_MAX_DIM),
+        h.min(DERIVED_MAX_DIM),
+        "fit",
+        "center",
+        "webp",
+        q,
+    );
+    let escaped = url.replace('&', "&amp;");
+    let mut out = String::with_capacity(tag.len() + escaped.len());
+    out.push_str(&tag[..vs]);
+    out.push_str(&escaped);
+    out.push_str(&tag[ve..]);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1005,5 +1179,32 @@ mod tests {
         ] {
             assert!(check_svg_safe(bad).is_err(), "应拒绝：{bad}");
         }
+    }
+
+    #[test]
+    fn webp_lossy_encoder_works_and_q_matters() {
+        let mut img = image::RgbImage::new(64, 64);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgb([(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8]);
+        }
+        let dimg = image::DynamicImage::ImageRgb8(img);
+        let hi = encode_webp_lossy(&dimg, 95).unwrap();
+        let lo = encode_webp_lossy(&dimg, 30).unwrap();
+        assert!(hi.starts_with(b"RIFF") && &hi[8..12] == b"WEBP");
+        assert!(hi.windows(4).any(|w| w == b"VP8 "), "应为有损 VP8 块（非 VP8L 无损）");
+        assert!(lo.len() < hi.len(), "低质量应更小：lo={} hi={}", lo.len(), hi.len());
+        let dec = image::load_from_memory(&hi).unwrap();
+        assert_eq!((dec.width(), dec.height()), (64, 64));
+    }
+
+    #[test]
+    fn attr_span_reads_quoted_and_unquoted_values() {
+        let t = r#"<img src="/media/2026/12/a.png" width="120" height=80 alt='x'>"#;
+        assert_eq!(attr_val(t, "src"), Some("/media/2026/12/a.png"));
+        assert_eq!(attr_val(t, "width"), Some("120"));
+        assert_eq!(attr_val(t, "height"), Some("80"));
+        // 不误匹配 data-src / data-width 之类的后缀属性
+        assert_eq!(attr_val(r#"<img data-src="/x" data-width="9">"#, "src"), None);
+        assert_eq!(attr_val(r#"<img data-src="/x" data-width="9">"#, "width"), None);
     }
 }

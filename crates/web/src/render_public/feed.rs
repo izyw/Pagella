@@ -67,6 +67,7 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
                 }
             }
         }
+        let feed_html = crate::media::rewrite_content_imgs(st, &p.html, st.cfg.media.webp_quality).await;
         items.push(json!({
             "title": title,
             "url": url,
@@ -74,7 +75,7 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
             "updated_rfc3339": fmt_rfc3339(updated, tz),
             "excerpt": excerpt,
             "author": author,
-            "html": p.html,
+            "html": feed_html,
         }));
     }
     let ctx = json!({

@@ -49,7 +49,13 @@ pub(crate) async fn options_page(a: &Actx) -> Response {
             "<label class=\"field\"><span class=\"fl\">Sitemap</span>{yns}</label>",
             "<label class=\"field\"><span class=\"fl\">维护模式</span>{ynm}</label>",
             "</div></section>",
-            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">03</span>说明</h2></div></div>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">03</span>媒体与图片</h2>",
+            "<p class=\"sec-desc\">图片上传与派生的编码选项（微损压缩）。</p></div></div>",
+            "<div class=\"field-grid\">",
+            "<label class=\"field span2\"><span class=\"fl\">微损压缩（WebP q80）</span>{ynml}</label>",
+            "<p class=\"hint span2\">开启后：派生缩略图与上传尺寸档位改用有损 WebP 编码（<code>media.webp_quality</code>，默认 80），正文站内图片渲染时自动改写为 q80 派生 URL（原尺寸）；体积约减少 80%，放大细看有轻微损失。默认关闭：全部保持原样（无损）。</p>",
+            "</div></section>",
+            "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">04</span>说明</h2></div></div>",
             "<p class=\"hint\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p>",
             "<p class=\"hint\">永久链接模板须以 <code>/</code> 结尾（目录式，如 <code>/2026/03/hello/</code>）或以 <code>.html</code> 结尾（文件式，如 <code>/tech/hello.html</code>）；首段不能占用保留前缀（<code>admin</code>、<code>assets</code>、<code>category</code>、<code>tag</code>、<code>page</code>、<code>archives</code> 等）。页面（page）不受模板影响，固定为 <code>/别名/</code>；单篇内容可在编辑页填「自定义链接」覆盖模板与规则。</p>",
             "</section>",
@@ -74,6 +80,7 @@ pub(crate) async fn options_page(a: &Actx) -> Response {
         rss = s.int("rss_items", 20),
         yns = yn("sitemap_enabled", s.bool("sitemap_enabled", true)).replace("{name}", "sitemap_enabled"),
         ynm = yn("maintenance_mode", s.bool("maintenance_mode", false)).replace("{name}", "maintenance_mode"),
+        ynml = yn("media_micro_lossy", s.bool("media_micro_lossy", false)),
     );
     a.admin_page("站点设置", "options", &body)
 }
@@ -123,6 +130,7 @@ pub(crate) async fn options_save(a: &mut Actx) -> Response {
         ("rss_items".into(), int_in("rss_items", 20, 1, 100).to_string()),
         ("sitemap_enabled".into(), yn("sitemap_enabled")),
         ("maintenance_mode".into(), yn("maintenance_mode")),
+        ("media_micro_lossy".into(), yn("media_micro_lossy")),
     ];
     if pairs[0].1.is_empty() {
         return a.message_page("保存失败", "站点名称不能为空。");

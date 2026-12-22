@@ -66,8 +66,8 @@ max_upload_mb = 10
 sizes = [320, 640, 960, 1280, 1920]
 # AVIF 编码质量（0.1.4 默认不产出 AVIF，预留给后续版本）
 avif_quality = 55
-# WebP 编码质量
-webp_quality = 75
+# WebP 编码质量（微损压缩：派生图与上传档位的有损 WebP 质量，默认 80）
+webp_quality = 80
 
 [security]
 # 会话滑动有效期（天）

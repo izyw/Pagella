@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+**微损压缩（WebP q=80）与派生图缓存落盘修复**
+
+- **派生图缓存落盘修复**：`render_derived` 之前把结果写到随机临时名（`<sig>.<时间>.tmp-<随机>`）后 `atomic_write(&tmp, …)`，没有 rename 回 `cache_path`——正式缓存永不落盘，每次回源都重新解码/缩放/编码，还留下 `.tmp-*` 垃圾。改为直接 `atomic_write(cache_path, …)`（自带唯一 tmp + fsync + rename）。
+- **微损压缩（站点设置开关，默认关）**：站点设置新增「媒体与图片 → 微损压缩（WebP q80）」（option `media_micro_lossy`，默认 **关**；`/api/v1/options` 的 PUT 白名单同步）。**开启后**：`/media/derived` 的 `fm=webp` 改为有损 WebP（`image-webp::WebPEncoder` + `EncoderParams { use_lossy: true, lossy_quality: q }`，与 `cwebp -q` 同档；此前 `image` facade 只能输出无损 VP8L、URL 的 `q` 无效）；正文站内图片（`<img src="/media/…">`）在页面与 Feed 渲染时改写为 `fm=webp&q=<media.webp_quality>`（按原尺寸 `fit`）的签名派生 URL；上传档位（`-320/-640/…`）改用 `media.webp_quality` 有损编码。**关闭（默认）**全部保持旧的无损行为。`media.webp_quality` 默认值 75 → 80（仅开启时生效）。原图继续原样存档（作为派生母版）。
+
 **媒体库支持 SVG 上传（静态安全校验 + 沙箱 CSP）**
 
 - **SVG 上传**：媒体库 / 上传 API 新增支持 `image/svg+xml`（按根元素 `<svg>` 识别，兼容 BOM、XML 声明、注释与 DOCTYPE，不依赖扩展名）；原文件存储、不重编码、不生成位图档位。尺寸优先取 `width`/`height`（支持无单位与 `px`），缺失时按 `viewBox` 补齐，供正文 `img` 宽高预留与后台媒体库展示；主题 `image()` 遇到 SVG 直接返回原图 URL（不走派生管线）。上传时拒绝 `<script>`、`<foreignObject>`、事件属性（`on*`）、`javascript:`/`vbscript:` URL（含数字字符引用混淆）、`<!ENTITY>` 与 `<?xml-stylesheet?>` 等主动内容；`/media/*.svg` 响应追加 `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; sandbox`（应用、四份 Nginx 模板与 nginx.conf.example 同步），后台文件选择器与上传说明已更新。e2e 新增 10 项断言，并修复 `need()` 断言辅助函数在 `pipefail` 下因 `grep -q` 提前退出触发 SIGPIPE 的偶发误报（改用 Bash 原生子串比较）。

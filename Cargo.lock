@@ -2311,6 +2311,7 @@ dependencies = [
  "hex",
  "http-body-util",
  "image",
+ "image-webp",
  "libmimalloc-sys",
  "moka",
  "pagella-core",

@@ -231,7 +231,7 @@ pagella theme activate my-skin   # 激活；重启服务或执行 pagella cache 
 - `t(key, args?)`：读取 `i18n/<lang>.toml`（键可用点号分组，如 `nav.home`），回退顺序 站点/内容语言 → `zh-CN` → `en`；支持 `{name}` 与 `{0}` 占位替换。
 - `theme_data(name)`：读取主题 `data/<name>.json` 或 `.toml`。
 - `related_posts(post)` 或 `related_posts({"id": 内容 id, "limit": 4})`：读取写路径算好的相关内容（`limit` 缺省 5，最大 20）。
-- `image(post.cover, w=640, h=480, mode="fit|fill", anchor="center|top|bottom|left|right", fm="webp|jpg|jpeg|png", q=80, alt=, class=, sizes=, loading=)`：生成签名派生图 URL（首个位置参数为 `/media/...` 路径或 `{"id": 媒体 id}`；不传宽高时返回原图 URL）。
+- `image(post.cover, w=640, h=480, mode="fit|fill", anchor="center|top|bottom|left|right", fm="webp|jpg|jpeg|png", q=80, alt=, class=, sizes=, loading=)`：生成签名派生图 URL（首个位置参数为 `/media/...` 路径或 `{"id": 媒体 id}`；不传宽高时返回原图 URL）。`fm=webp` 为有损 WebP（按 `q`，默认 80）；`jpg` 按 `q`；`png` 无损。
 - `partial_cached(name, key, args?)`：按 `name + key + args` 缓存 `partials/<name>.html` 局部模板（最多 512 条）；`store_set(key, value)` / `store_get(key, default?)` 为单次页面渲染内的键值暂存（渲染开始即清空，不跨请求）。
 - 资源：`asset` / `theme_asset`（输出 `?v=<sha8>`）；`fingerprint`（输出 `{url, hash, integrity}` 对象）。带 `?v=` 的资源响应为 1 年 immutable，裸 URL 仍 1 小时回访。
 
