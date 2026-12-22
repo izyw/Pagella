@@ -723,22 +723,28 @@ pub fn derived_dir(st: &AppState) -> std::path::PathBuf {
     st.data_dir.join("derived")
 }
 
-/// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived|path|w|h|mode|anchor|fm|q")` 前 16 位
-/// （审计 #6：旧裸 `sha256(secret|...)` 有长度扩展面；改 HMAC 后签名不可延拓伪造）。
-/// 注意：改键控后旧签名 URL 全部失效，派生图按新签名重新生成（缓存文件名即签名，无残留）。
+/// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived|path|w|h|mode|anchor|fm|q|ml=<0|1>")` 前 16 位。
+/// `ml` 是 WebP 编码模式（1=微损有损，0=无损；非 WebP 恒 0）——编码模式纳入签名与缓存键，
+/// 开关切换后无损/有损派生各用各的签名与缓存文件，互不串用（旧签名原料缺 `ml`，旧 URL 一律 403）。
+/// （审计 #6：旧裸 `sha256(secret|...)` 有长度扩展面；改 HMAC 后签名不可延拓伪造。）
+/// 注意：改签名原料后旧签名 URL 全部失效，派生图按新签名重新生成（旧缓存文件成为孤儿可清）。
 #[allow(clippy::too_many_arguments)]
-pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
-    let raw = format!("derived|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}");
+pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32, ml: u8) -> String {
+    let raw = format!(
+        "derived|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}|ml={}",
+        u8::from(ml != 0)
+    );
     hmac_sha256_hex(secret.as_bytes(), raw.as_bytes())[..16].to_string()
 }
 
-/// 生成签名派生 URL（B1）。
+/// 生成签名派生 URL（B1）。`ml` 取当前站点开关（仅 `fm=webp`）：开=1（微损有损）/关=0（无损）。
 #[allow(clippy::too_many_arguments)]
 pub fn derived_url(st: &AppState, src: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
     let trimmed = src.trim_start_matches('/');
     let rel = trimmed.strip_prefix("media/").unwrap_or(trimmed);
-    let sig = derived_sig(&st.cfg.security.secret_key, rel, w, h, mode, anchor, fm, q);
-    format!("/media/derived/{rel}?w={w}&h={h}&mode={mode}&anchor={anchor}&fm={fm}&q={q}&s={sig}")
+    let ml = u8::from(fm == "webp" && st.site_opts().bool("media_micro_lossy", false));
+    let sig = derived_sig(&st.cfg.security.secret_key, rel, w, h, mode, anchor, fm, q, ml);
+    format!("/media/derived/{rel}?w={w}&h={h}&mode={mode}&anchor={anchor}&fm={fm}&q={q}&ml={ml}&s={sig}")
 }
 
 /// 派生输出扩展名与 MIME。
@@ -797,6 +803,7 @@ pub const DERIVED_MAX_DIM: u32 = 4096;
 pub const DERIVED_FILL_MAX_PIXELS: u64 = 16_000_000;
 
 /// 生成/读取派生图：源在 media_dir，缓存落在 data/derived/<sig>.<ext>。
+/// `ml` 来自已验签 URL（1=微损有损 WebP，0=无损 VP8L；仅对 WebP 生效），不再读站点开关。
 #[allow(clippy::too_many_arguments)]
 pub fn render_derived(
     st: &AppState,
@@ -807,6 +814,7 @@ pub fn render_derived(
     anchor: &str,
     fm: &str,
     q: u32,
+    ml: u8,
     cache_path: &Path,
 ) -> Result<Vec<u8>> {
     if cache_path.is_file() {
@@ -867,9 +875,10 @@ pub fn render_derived(
         enc.encode_image(&out_img).map_err(|e| anyhow!("派生图编码失败: {e}"))?;
         buf
     } else if matches!(fmt, image::ImageFormat::WebP) {
-        // 微损压缩开关（站点设置 `media_micro_lossy`，默认关）：
-        //  开 → 有损 WebP（`q` 生效）；关 → 旧行为（image crate 无损 VP8L）。
-        if st.site_opts().bool("media_micro_lossy", false) {
+        // 微损压缩（编码模式由签名 URL 的 `ml` 决定，见 derived_sig / derived_url）：
+        //   ml=1 → 有损 WebP（`q` 生效）；ml=0 → 无损 VP8L（旧行为）。
+        // 不再在此处读开关：编码模式与缓存键同源，开关切换不会拿错缓存文件。
+        if ml != 0 {
             encode_webp_lossy(&out_img, q)?
         } else {
             let mut buf = Vec::new();
@@ -1034,17 +1043,21 @@ mod tests {
 
     #[test]
     fn derived_sig_deterministic_and_param_sensitive() {
-        let a = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80);
-        let b = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80);
+        let a = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80, 0);
+        let b = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80, 0);
         assert_eq!(a, b);
         assert_eq!(a.len(), 16);
-        let c = derived_sig("sec", "2026/a.png", 640, 480, "fill", "bottom", "webp", 80);
+        let c = derived_sig("sec", "2026/a.png", 640, 480, "fill", "bottom", "webp", 80, 0);
         assert_ne!(a, c);
+        // 编码模式进签名：同一组参数 ml=0（无损）与 ml=1（微损）签名必须不同。
+        let lossy = derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80, 1);
+        assert_ne!(a, lossy, "微损开/关的派生签名应不同");
+        assert_eq!(lossy, derived_sig("sec", "2026/a.png", 640, 480, "fill", "top", "webp", 80, 1));
         // 审计 #6：新签名是 HMAC(secret, 参数串)，与旧裸 sha256(secret|...) 不同；
         // 且换密钥签名必变（密钥真正在起作用）。
         let old_style = sha256_hex(b"sec|2026/a.png|640|480|fill|top|webp|80")[..16].to_string();
         assert_ne!(a, old_style, "应已切换为 HMAC 口径");
-        assert_ne!(a, derived_sig("other-secret", "2026/a.png", 640, 480, "fill", "top", "webp", 80));
+        assert_ne!(a, derived_sig("other-secret", "2026/a.png", 640, 480, "fill", "top", "webp", 80, 0));
         assert_eq!(derived_ext_mime("jpg"), ("jpg", "image/jpeg"));
         assert_eq!(derived_ext_mime("png"), ("png", "image/png"));
         assert_eq!(derived_ext_mime("webp"), ("webp", "image/webp"));

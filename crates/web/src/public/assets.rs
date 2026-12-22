@@ -319,8 +319,9 @@ fn media_cache() -> &'static moka::future::Cache<String, Arc<MediaAsset>> {
     })
 }
 
-/// B1：按需派生图端点 `/media/derived/<rel>?w=&h=&mode=&anchor=&fm=&q=&s=`。
+/// B1：按需派生图端点 `/media/derived/<rel>?w=&h=&mode=&anchor=&fm=&q=&ml=&s=`。
 /// 必须携带宿主签名，未命中缓存时同步生成并写入 `data/derived/`。
+/// `ml` 为 WebP 编码模式（1=微损有损，0=无损；非 WebP 恒 0），与 `s` 绑定，缓存键含编码模式。
 pub(crate) async fn serve_derived_file(st: &Arc<AppState>, rel: &str, query: &str, headers: &HeaderMap) -> Response {
     let mut w = 0u32;
     let mut h = 0u32;
@@ -328,6 +329,7 @@ pub(crate) async fn serve_derived_file(st: &Arc<AppState>, rel: &str, query: &st
     let mut anchor = "center".to_string();
     let mut fm = "webp".to_string();
     let mut q = 80u32;
+    let mut ml = 0u8;
     let mut sig = String::new();
     for kv in query.split('&') {
         let Some((k, v)) = kv.split_once('=') else { continue };
@@ -339,6 +341,7 @@ pub(crate) async fn serve_derived_file(st: &Arc<AppState>, rel: &str, query: &st
             "anchor" => anchor = v.trim().to_string(),
             "fm" => fm = v.trim().to_string(),
             "q" => q = v.trim().parse::<u32>().unwrap_or(80),
+            "ml" => ml = if v.trim() == "1" { 1 } else { 0 },
             "s" => sig = v.trim().to_string(),
             _ => {}
         }
@@ -352,8 +355,12 @@ pub(crate) async fn serve_derived_file(st: &Arc<AppState>, rel: &str, query: &st
     if !matches!(fm.as_str(), "webp" | "jpg" | "jpeg" | "png") {
         fm = "webp".to_string();
     }
+    // 非 WebP 派生与微损开关无关，ml 固定 0（与 derived_url 的生成口径一致）。
+    if fm != "webp" {
+        ml = 0;
+    }
     q = q.clamp(1, 100);
-    let expect = crate::media::derived_sig(&st.cfg.security.secret_key, rel, w, h, &mode, &anchor, &fm, q);
+    let expect = crate::media::derived_sig(&st.cfg.security.secret_key, rel, w, h, &mode, &anchor, &fm, q, ml);
     if sig != expect {
         return text_response(StatusCode::FORBIDDEN, "403");
     }
@@ -366,7 +373,7 @@ pub(crate) async fn serve_derived_file(st: &Arc<AppState>, rel: &str, query: &st
     let fm2 = fm.clone();
     let cp = cache_path.clone();
     let generated = tokio::task::spawn_blocking(move || {
-        crate::media::render_derived(&st2, &rel2, w, h, &mode2, &anchor2, &fm2, q, &cp)
+        crate::media::render_derived(&st2, &rel2, w, h, &mode2, &anchor2, &fm2, q, ml, &cp)
     })
     .await;
     let bytes = match generated {

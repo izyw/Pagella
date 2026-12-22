@@ -990,6 +990,35 @@ PY
   if [ "${DF:-0}" -ge 1 ]; then ok "派生图缓存落盘（derived/*.webp=$DF）"; else bad "派生图缓存未落盘（derived/*.webp=0）"; fi
   TF=$(ls "$TMP/data/derived" 2>/dev/null | grep -c '\.tmp-' || true)
   if [ "${TF:-0}" -eq 0 ]; then ok "derived 目录无 .tmp-* 残留"; else bad "derived 目录残留 .tmp-*：$TF"; fi
+  need "开启时正文派生 URL 带 ml=1" "$DURL" "ml=1"
+  # 编码模式纳入签名/缓存键（T2.6）：同一图同参数，ml=0 无损 / ml=1 有损，互不串缓存。
+  SECRET_E2E=$(awk -F'"' '/^[[:space:]]*secret_key[[:space:]]*=/{print $2; exit}' "$TMP/config.toml")
+  SIG_ML0=$(SECRET_E2E="$SECRET_E2E" MPATH_M="$MPATH_M" "$PYEXE" - <<'PY'
+import hashlib, hmac, os
+raw = f"derived|{os.environ['MPATH_M']}|400|200|fit|center|webp|80|ml=0"
+print(hmac.new(os.environ['SECRET_E2E'].encode(), raw.encode(), hashlib.sha256).hexdigest()[:16])
+PY
+)
+  SIG_OLD=$(SECRET_E2E="$SECRET_E2E" MPATH_M="$MPATH_M" "$PYEXE" - <<'PY'
+import hashlib, hmac, os
+raw = f"derived|{os.environ['MPATH_M']}|400|200|fit|center|webp|80"
+print(hmac.new(os.environ['SECRET_E2E'].encode(), raw.encode(), hashlib.sha256).hexdigest()[:16])
+PY
+)
+  DURL_ML0="/media/derived/$MPATH_M?w=400&h=200&mode=fit&anchor=center&fm=webp&q=80&ml=0&s=$SIG_ML0"
+  C=$(api GET "$DURL_ML0")
+  need "ml=0 派生 URL（微损开时按 URL 编码）→ 200" "$C" "200"
+  need "ml=0 派生图为无损 VP8L" "$(wchunk "$TMP/body")" "VP8L"
+  C=$(api GET "$DURL_ML0")
+  need "ml=0 二次请求 → 200" "$C" "200"
+  need "ml=0 二次仍为无损 VP8L" "$(wchunk "$TMP/body")" "VP8L"
+  C=$(api GET "$DURL")
+  need "ml=1 二次仍为有损 VP8" "$(wchunk "$TMP/body")" "VP8 "
+  DF2=$(ls "$TMP/data/derived" 2>/dev/null | grep -c '\.webp$' || true)
+  if [ "${DF2:-0}" -ge 2 ]; then ok "ml=0/1 分别落盘两份缓存（derived/*.webp=$DF2）"; else bad "ml=0/1 未分离缓存（derived/*.webp=${DF2:-0}）"; fi
+  OLDURL="/media/derived/$MPATH_M?w=400&h=200&mode=fit&anchor=center&fm=webp&q=80&s=$SIG_OLD"
+  C=$(api GET "$OLDURL")
+  need "旧签名派生 URL（无 ml）→ 403" "$C" "403"
   C=$(api GET "$DURL")
   need "派生 URL 二次（缓存命中）→ 200" "$C" "200"
   need "二次 content-type image/webp" "$(hdr content-type)" "image/webp"
@@ -1005,6 +1034,9 @@ PY
   C=$(api GET /micro-lossy-probe/)
   need "微损探针文章页（再关）→ 200" "$C" "200"
   if [[ "$(body)" == *"/media/derived/"* ]]; then bad "开关关后正文仍出现派生 URL"; else ok "开关关后正文恢复原图 URL"; fi
+  # 编码模式跟 URL 的 ml 走（关闭开关后旧 ml=1 链接仍返回其各自缓存，不串）。
+  C=$(api GET "$DURL_ML0"); need "开关关后 ml=0 派生 URL 仍为无损 VP8L" "$(wchunk "$TMP/body")" "VP8L"
+  C=$(api GET "$DURL"); need "开关关后 ml=1 派生 URL 仍为有损 VP8" "$(wchunk "$TMP/body")" "VP8 "
   C=$(api POST "/admin/media/$IMID_M2/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
   need "删除 401 探针媒体 → 303" "$C" "303"
   C=$(api POST "/admin/media/$IMID_M/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
