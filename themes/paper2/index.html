@@ -21,7 +21,6 @@
   <h1 class="sr-only">{{ site.name }} · 搜索</h1>
   <div class="page-head">
     <h2 class="ph-title">搜索</h2>
-    <div class="ph-sub">大浪淘沙始见金</div>
   </div>
   <form class="search-form" role="search" action="/search/" method="get">
     <div class="sf-field">
@@ -58,24 +57,12 @@
     </div>
     {% endif %}
   {% else %}
-  <div class="search-help">
-    <p>这是 {{ site.name }} 的站内搜索引擎。</p>
-    <p>搜索多个关键词时请用空格分隔，如「<a href="/search/?q=渲染">渲染</a>」、「<a href="/search/?q=性能 优化">性能 优化</a>」。</p>
-  </div>
   {% set hots = settings('hot_searches') %}
   {% if hots %}
   <div class="search-block">
     <h3 class="side-title side-title--gap">热搜词</h3>
     <div class="hot-list">
       {% for h in hots|split(',') %}{% set hh = h|trim %}{% if hh %}<a class="hot-chip" href="/search/?q={{ hh }}">{{ hh }}</a>{% endif %}{% endfor %}
-    </div>
-  </div>
-  {% endif %}
-  {% if widgets.tags and widgets.tags|length > 0 %}
-  <div class="search-block">
-    <h3 class="side-title side-title--gap">你也可以在下面的标签中试试运气</h3>
-    <div class="tag-cloud">
-      {% for t in widgets.tags %}{% if t.count > 0 %}<a class="tag-chip" href="{{ t.url }}"><span>{{ t.name }}</span><span class="n">{{ t.count }}</span></a>{% endif %}{% endfor %}
     </div>
   </div>
   {% endif %}
