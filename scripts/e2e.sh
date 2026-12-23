@@ -1306,6 +1306,23 @@ C=$(api GET "/admin/posts?per_page=10&status=draft" -b "$JAR")
 need "文章列表 per_page 与状态筛选共存" "$(body)" 'name="per_page" data-auto-submit'
 need "文章列表 per_page 保留 hidden status" "$(body)" 'type="hidden" name="status" value="draft"'
 
+# PJAX URL 分类回归：直接从两主题 theme.js / theme.min.js 提取 pjaxUsable 行为断言
+# （CI runner 自带 node；本地无 node 时跳过，不误报失败）
+echo "[PJAX URL 分类回归]"
+if command -v node >/dev/null 2>&1; then
+  if node "$ROOT/scripts/check-theme-pjax.mjs" > "$TMP/pjax-url.log" 2>&1; then
+    ok "PJAX URL 分类（两主题源码与 theme.min.js：.html/.htm 放行、静态资源与排除前缀不接管）"
+  else
+    bad "PJAX URL 分类回归失败：$(tail -n 4 "$TMP/pjax-url.log" | tr '\n' ' ')"
+  fi
+else
+  if [ "${CI:-}" = "true" ]; then
+    bad "CI 环境缺少 node，无法运行 PJAX URL 分类回归"
+  else
+    skip "未找到 node，跳过 PJAX URL 分类回归"
+  fi
+fi
+
 echo
 echo "结果：PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ] || exit 1
