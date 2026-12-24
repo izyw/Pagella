@@ -93,6 +93,12 @@ label = "站点图标（favicon）"
 default = ""
 description = "站内图片路径或完整 URL（如上传到媒体库后复制 /media/... 路径）；留空使用主题内置的 P 字图标。"
 [[settings]]
+key = "brand_logo"
+type = "image"
+label = "顶部站点 Logo 地址"
+default = ""
+description = "显示在顶部网站名称左侧；站内图片路径或完整 URL（如上传到媒体库后复制 /media/... 路径）；留空使用主题内置的朱砂「乱」字图标。"
+[[settings]]
 key = "show_card_cover"
 type = "bool"
 label = "显示封面图（卡片与文章页）"

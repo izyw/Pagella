@@ -4,9 +4,10 @@
 {% set nav_pages = [] %}
 {% if 'pages' in nav_ids %}{% set nav_pages = query_posts({"type": "page", "limit": 50, "order": "oldest"}) %}{% endif %}
 {% set nav_custom_raw = settings('nav_custom_links') or '' %}
+{% set brand_logo = settings('brand_logo') %}
 <header class="masthead">
   <div class="masthead-in">
-    <a class="brand" href="/">{{ site.name }}</a>
+    <a class="brand" href="/">{% if brand_logo %}<img class="brand-logo" src="{{ brand_logo }}" alt="" width="26" height="26">{% else %}<img class="brand-logo" src="{{ 'logo.svg'|theme_asset }}" alt="" width="26" height="26">{% endif %}<span>{{ site.name }}</span></a>
     <nav class="mainnav" aria-label="主导航">
       {%- for raw in nav_ids %}{% set nid = raw|trim %}{% if nid == 'home' %}{{ nav_a('/', '首页', page) }}{% elif nid == 'archives' %}{{ nav_a('/archives/', '归档', page) }}{% elif nid == 'tags' %}{{ nav_a('/tags/', '标签', page) }}{% elif nid == 'search' %}{{ nav_a('/search/', '搜索', page) }}{% elif nid == 'pages' %}{% for pg in nav_pages %}{{ nav_a(pg.url, pg.title, page) }}{% endfor %}{% elif nid == 'feed' %}{{ nav_a('/feed/', 'RSS', page) }}{% elif nid == 'custom' %}{{ custom_nav_links(nav_custom_raw, page) }}{% endif %}{% endfor -%}
     </nav>

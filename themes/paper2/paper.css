@@ -180,6 +180,9 @@
 }
 
 .brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   flex-shrink: 0;
   font-size: 16px;
   font-weight: 600;
@@ -188,6 +191,14 @@
   color: var(--fg);
   text-decoration: none;
   white-space: nowrap;
+}
+
+.brand-logo {
+  display: block;
+  flex-shrink: 0;
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
 }
 
 .mainnav {
