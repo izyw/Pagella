@@ -63,15 +63,16 @@
       if (!(form instanceof HTMLFormElement)) return;
       var btn = e.submitter || null;
       var msg = (btn && btn.getAttribute("data-confirm")) || form.getAttribute("data-confirm");
-      if (!msg) return;
       // 批量操作表单由批量脚本在“已勾选 + 已选动作”校验后再确认，避免先确认后报错
-      if (form.hasAttribute("data-batch")) return;
-      if (!window.confirm(msg)) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        return;
+      if (msg && !form.hasAttribute("data-batch")) {
+        if (!window.confirm(msg)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
       }
-      // 确认提交后清除编辑器草稿
+      // 提交已放行（保存文章/页面等）：清除本地草稿与“未保存修改”标记，
+      // 否则保存后的跳转（?m=saved）仍被 beforeunload 拦成浏览器的“离开此网站？”弹窗。
       var key = form.getAttribute("data-draft-key");
       if (key) {
         try {
@@ -79,8 +80,8 @@
         } catch (err) {
           /* 隐私模式等场景忽略 */
         }
-        dirty = false;
       }
+      if (form === editForm || key) dirty = false;
     },
     true
   );

@@ -231,6 +231,10 @@ need "登录页 Cache-Control: no-store" "$(hdr cache-control)" "no-store"
 need "登录页下发 __Host-csrf" "$(hdr set-cookie)" "__Host-csrf="
 need "登录页含 csrf_token 字段" "$(body)" 'name="csrf_token"'
 need "登录页带后台独立皮肤标识" "$(body)" 'data-admin-skin="zhimo"'
+need "登录页后台资源带版本指纹（突破浏览器缓存）" "$(body)" '/assets/admin/admin.js?v='
+need "admin.js 提交时清除 dirty（保存后不再弹「离开此网站」）" "$(cat "$ROOT/crates/web/assets/admin.js")" "if (form === editForm || key) dirty = false;"
+C=$(api GET /assets/admin/admin.js); need "GET /assets/admin/admin.js → 200" "$C" "200"
+need "admin.js 内容含提交清理逻辑" "$(body)" "data-draft-key"
 
 C=$(api GET /admin); need "未登录 /admin → 303" "$C" "303"
 need "未登录跳转登录页" "$(hdr location)" "/admin/login"
