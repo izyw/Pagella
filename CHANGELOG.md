@@ -17,6 +17,11 @@
 - **Paper 2 2.4.2：站点图标改为朱砂底 + 墨黑底条**：`themes/paper2/favicon.svg` 的黑底（`#1d1914`）换成主题强调色朱砂 `#bc2823`（纸白 P `#f8f5f0`、内孔随底色、P 下底条改为墨黑 `#1d1914`，底条与 P 留 2.2 单位间隙（`y=49.2`/`h=3`））；`partials/head.html` 的默认 favicon 链接由 `theme_url()/favicon.svg` 改为 `{{ 'favicon.svg'|theme_asset }}`（输出 `?v=<sha8>` 内容哈希，换图即换 URL，避免一年 `immutable` 缓存与子主题继承路径问题）。
 - **测试：PJAX URL 分类行为回归**：新增 `scripts/check-theme-pjax.mjs`，从两款内置主题的 `theme.js` 与 `theme.min.js` 原样提取 `pjaxUsable` 与 `PJAX_EXCLUDE`，对首页 / 归档 / `.html` / `.htm` / 大写后缀 / 静态文件（JS、图片、svg、txt、xml、sw、manifest 等）/ 排除前缀（admin、search、comment、feed 等）/ 跨站地址共 28 条夹具逐一断言；`scripts/e2e.sh` 自动调用（无 node 的环境跳过，CI 运行）。以后扩展页面后缀或排除前缀必须同步主题守卫与本回归。
 
+**Paper 2 顶栏站点 Logo 与搜索页精简**
+
+- **顶栏站点 Logo / 自定义品牌 Logo 设置**：`themes/paper2` 顶栏品牌位新增 26×26 站点 Logo（新增内置 `logo.svg` 朱砂「乱」字图标，默认显示在站点名左侧）；`theme.toml` 新增图片类设置 `brand_logo`「顶部站点 Logo 地址」（站内路径或完整 URL，留空用内置图标）；`.brand` 改 inline-flex + 8px 间距，`.brand-logo` 尺寸样式同步进 `paper.css` / `paper.min.css`。
+- **搜索落地页精简**：`/search/` 无关键词时去掉副标题「大浪淘沙始见金」、说明段落（站内搜索引擎说明与示例链接）及「你也可以在下面的标签中试试运气」标签云区块，仅保留标题 + 搜索框（设置热门搜索时仍显示热词）；对应 `.search-help` 等 CSS 从 `paper.css` / `paper.min.css` 删除。
+
 ## [0.9.25] - 2026-12-22
 
 **后台媒体库：新增列表视图与批量管理**
