@@ -19,7 +19,7 @@
 
 **Paper 2 顶栏站点 Logo 与搜索页精简**
 
-- **顶栏站点 Logo / 自定义品牌 Logo 设置**：`themes/paper2` 顶栏品牌位新增 26×26 站点 Logo（新增内置 `logo.svg` 朱砂「乱」字印章图标，默认显示在站点名左侧；字形取 Noto Serif CJK Bold 轮廓，口底墨黑横条加粗至 6 单位——26px 显示约 2.4px，原 1.45 单位仅约 0.6px 几乎看不清；`favicon.svg` 同图）；`theme.toml` 新增图片类设置 `brand_logo`「顶部站点 Logo 地址」（站内路径或完整 URL，留空用内置图标）；`.brand` 改 inline-flex + 8px 间距，`.brand-logo` 尺寸样式同步进 `paper.css` / `paper.min.css`。
+- **顶栏站点 Logo / 自定义品牌 Logo 设置**：`themes/paper2` 顶栏品牌位新增 26×26 站点 Logo（新增内置 `logo.svg` 朱砂「乱」字印章图标，默认显示在站点名左侧；字形取 Noto Serif CJK Bold 轮廓，口底墨黑横条加粗至 6 单位（独立平直矩形覆盖，不再用 clip 裁切字形，去掉两侧竖画被染黑形成的突起）——26px 显示约 2.4px，原 1.45 单位仅约 0.6px 几乎看不清；`favicon.svg` 同图）；`theme.toml` 新增图片类设置 `brand_logo`「顶部站点 Logo 地址」（站内路径或完整 URL，留空用内置图标）；`.brand` 改 inline-flex + 8px 间距，`.brand-logo` 尺寸样式同步进 `paper.css` / `paper.min.css`。
 - **搜索落地页精简**：`/search/` 无关键词时去掉副标题「大浪淘沙始见金」、说明段落（站内搜索引擎说明与示例链接）及「你也可以在下面的标签中试试运气」标签云区块，仅保留标题 + 搜索框（设置热门搜索时仍显示热词）；对应 `.search-help` 等 CSS 从 `paper.css` / `paper.min.css` 删除。
 
 ## [0.9.25] - 2026-12-22
