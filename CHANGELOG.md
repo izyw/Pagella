@@ -14,12 +14,17 @@
 - **列表视图**：`/admin/media?view=list` 从横向网格行改为真正的 `<table class="table media-table">` 列表——左侧固定 32px 小图标，后面按 `图标 / 文件 / 类型 / 尺寸 / 大小 / 操作` 逐列对齐；文件列完整显示路径，大小列右对齐等宽数字，未来非图片媒体在图标位显示类型占位。
 - **操作与元数据编辑**：操作列提供「复制 URL / 复制 Markdown / 编辑元数据 / 删除」；点击「编辑元数据」在下一行展开三字段表单（admin.js 切换 active 行并更新 `aria-expanded`），批量模式下使用表头全选复选框（不再重复批量条全选）。
 - **窄屏**：列表表格置于 `.table-wrap`，≤899px 在容器内横向滚动，不撑宽页面。e2e 断言更新为表格结构，并修正 `llms.txt` 异步重建等待只检查文件存在导致的竞态（改为等待内容包含 `/hugo-e2e-new/`）。
-- **Paper 2 2.4.2：站点图标改为「乱」字印章 Logo**：`themes/paper2/favicon.svg` 换成与顶栏 `logo.svg` 同款的朱砂圆角底（`#bc2823`）+ 纸白「乱」字 + 口底墨黑粗横（原纸白 P + 墨黑底条弃用）；`partials/head.html` 的默认 favicon 链接保持 `{{ 'favicon.svg'|theme_asset }}`（输出 `?v=<sha8>` 内容哈希，换图即换 URL，避免一年 `immutable` 缓存与子主题继承路径问题）。
+- **Paper 2 2.4.2：站点图标改为「乱」字印章 Logo**：`themes/paper2/favicon.svg` 换成与顶栏 `logo.svg` 同款的朱砂方底（`#bc2823`，定稿去圆角）+ 纸白「乱」字 + 口底墨黑粗横（原纸白 P + 墨黑底条弃用）；`partials/head.html` 的默认 favicon 链接保持 `{{ 'favicon.svg'|theme_asset }}`（输出 `?v=<sha8>` 内容哈希，换图即换 URL，避免一年 `immutable` 缓存与子主题继承路径问题）。
 - **测试：PJAX URL 分类行为回归**：新增 `scripts/check-theme-pjax.mjs`，从两款内置主题的 `theme.js` 与 `theme.min.js` 原样提取 `pjaxUsable` 与 `PJAX_EXCLUDE`，对首页 / 归档 / `.html` / `.htm` / 大写后缀 / 静态文件（JS、图片、svg、txt、xml、sw、manifest 等）/ 排除前缀（admin、search、comment、feed 等）/ 跨站地址共 28 条夹具逐一断言；`scripts/e2e.sh` 自动调用（无 node 的环境跳过，CI 运行）。以后扩展页面后缀或排除前缀必须同步主题守卫与本回归。
+
+**Paper 2 顶栏品牌区放大定稿（36px 直角印章 Logo / 23px 站名）**
+
+- **品牌区与导航层级重排**：`masthead-in` 高 64→68px；`.brand` 20→23px、行高 1.3、`letter-spacing: .015em`、与 Logo 间距 8→12px；`.brand-logo` 30→36px（`header.html` 的 `width`/`height` 同步为 36）；品牌到主导航间距 28→36px；主导航 17→16px、项间距 6→4px、固定胶囊高 34px（`height:34px; padding:0 12px; line-height:1.2`）。配套 `side-sticky top` 80→84px / `max-height: calc(100vh - 100px)`、正文标题锚点 `scroll-margin-top` 84→88px。
+- **Logo / favicon 改直角正方形**：`themes/paper2/logo.svg` 与 `favicon.svg` 去掉朱砂底的 `rx="14"`，由圆角方块改为 90° 直角正方形（`#bc2823` 底、白色宋体「乱」与口底墨黑横不变）；重新压缩 `paper.min.css`。
 
 **Paper 2 顶栏站点 Logo 与搜索页精简**
 
-- **顶栏站点 Logo / 自定义品牌 Logo 设置**：`themes/paper2` 顶栏品牌位新增 26×26 站点 Logo（新增内置 `logo.svg` 朱砂「乱」字印章图标，默认显示在站点名左侧；字形取 Noto Serif CJK Bold 轮廓，口底墨黑横条加粗至 6 单位（独立平直矩形覆盖，不再用 clip 裁切字形，去掉两侧竖画被染黑形成的突起）——26px 显示约 2.4px，原 1.45 单位仅约 0.6px 几乎看不清；`favicon.svg` 同图）；`theme.toml` 新增图片类设置 `brand_logo`「顶部站点 Logo 地址」（站内路径或完整 URL，留空用内置图标）；`.brand` 改 inline-flex + 8px 间距，`.brand-logo` 尺寸样式同步进 `paper.css` / `paper.min.css`。
+- **顶栏站点 Logo / 自定义品牌 Logo 设置**：`themes/paper2` 顶栏品牌位新增站点 Logo（定稿 36×36，见下文品牌区定稿；新增内置 `logo.svg` 朱砂「乱」字印章图标，默认显示在站点名左侧；字形取 Noto Serif CJK Bold 轮廓，口底墨黑横条加粗至 6 单位（独立平直矩形覆盖，不再用 clip 裁切字形，去掉两侧竖画被染黑形成的突起）——26px 显示约 2.4px，原 1.45 单位仅约 0.6px 几乎看不清；`favicon.svg` 同图）；`theme.toml` 新增图片类设置 `brand_logo`「顶部站点 Logo 地址」（站内路径或完整 URL，留空用内置图标）；`.brand` 改 inline-flex + 8px 间距，`.brand-logo` 尺寸样式同步进 `paper.css` / `paper.min.css`。
 - **搜索落地页精简**：`/search/` 无关键词时去掉副标题「大浪淘沙始见金」、说明段落（站内搜索引擎说明与示例链接）及「你也可以在下面的标签中试试运气」标签云区块，仅保留标题 + 搜索框（设置热门搜索时仍显示热词）；对应 `.search-help` 等 CSS 从 `paper.css` / `paper.min.css` 删除。
 
 **Paper 2 2.4.2：整体字号上调（导航 / 侧栏 / 正文）**
