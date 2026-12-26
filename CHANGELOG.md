@@ -2,7 +2,7 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.27] - 2026-12-27
 
 **裸机运行环境：Brotli 与 HTTP/3 自动启用（机制化）**
 

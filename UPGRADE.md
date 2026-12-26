@@ -30,6 +30,16 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.26 → 0.9.27：裸机安装自动启用 Brotli 与 HTTP/3（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.27（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；仅安装脚本、Nginx 模板与文档变化，Rust 程序行为不变）。
+
+- **自动 Brotli**：`deploy/native/install.sh` 在 Debian / Ubuntu 源提供 `libnginx-mod-http-brotli-filter` / `libnginx-mod-http-brotli-static` 时自动安装并生成 `/etc/nginx/snippets/pagella-brotli.conf`（`brotli on; brotli_static on; brotli_comp_level 4;`）；源里没有或安装失败则回退 gzip。
+- **自动 HTTP/3**：`install.sh` 检测 `nginx -V` 是否带 `--with-http_v3_module`；带则生成 `/etc/nginx/snippets/pagella-http3-listen.conf`（`listen 443 quic reuseport;`）与 `pagella-http3-alt-svc.conf`（`Alt-Svc: h3=":443"; ma=2592000`），由原生 Nginx 模板 include；不带则写入注释占位，不启用 QUIC。ufw 激活时额外放行 `443/udp`。
+- **防火墙 / 云安全组**：使用 nftables 或云安全组时请自行放行 UDP 443，公网才能直连源站用 HTTP/3；站点经 Cloudflare 代理时浏览器 HTTP/3 由 Cloudflare 边缘提供，不影响访问。
+- 升级步骤：裸机运行 `sudo bash deploy/native/install.sh --domain heguluan.com --reconfigure`（或重跑 `get-native.sh`）生成新模板与 snippets；注意安装会重写 `conf.d/pagella.conf`，自定义的 Cloudflare AOP 等配置需按原流程重新加回（heguluan.com 使用 `/usr/local/sbin/pagella-nginx-reapply.sh`）。Docker 部署改 `PAGELLA_IMAGE=izyw/pagella:0.9.27` 后 `docker compose pull app && docker compose up -d app`。
+- 回退：裸机换回 0.9.26 二进制并重启 `pagella`（`snippets` 可保留）；Docker 改回 0.9.26 镜像。
+
 ## 0.9.25 → 0.9.26：裸机安装脚本修复与 Debian 13 支持（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.26（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；主题与后台改动见 CHANGELOG）。
