@@ -30,6 +30,15 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.25 → 0.9.26：裸机安装脚本修复与 Debian 13 支持（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.26（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；主题与后台改动见 CHANGELOG）。
+
+- **裸机安装修复**：`deploy/native/install.sh` 在发布包内把 `SRC_DIR` 误算成 `deploy/native/`（少回退两级）导致预检报缺 `bin/pagella`，现按包根定位并自动读取真实版本号；`deploy/native/pagella.service` 的 `ReadWritePaths` 由 `/opt/pagella/usr` 改为实际目录 `/opt/pagella/resources`，解决 systemd `226/NAMESPACE` 启动失败；`deploy/nginx/nginx.conf.example` 同步清掉旧 `/opt/pagella/usr` 示例路径。
+- **Debian 13**：加入裸机安装预检白名单（与 Ubuntu 24.04 / Debian 12 同级支持）；`get-native.sh` 默认兜底版本随发布同步为 `0.9.26`。
+- 升级步骤（裸机）：备份 `sudo runuser -u pagella -- /opt/pagella/bin/pagella --config /opt/pagella/config/config.toml backup`；下载 0.9.26 发布包后执行 `sudo bash deploy/native/install.sh --domain heguluan.com --reconfigure`（或重跑 `get-native.sh`），保留 `/opt/pagella/{config,resources,var}`；确认 `systemctl is-active pagella`、`curl -fsS http://127.0.0.1:8787/healthz` 的 `version=0.9.26`、`schema=11`。Docker 部署：改 `PAGELLA_IMAGE=izyw/pagella:0.9.26` 后 `docker compose pull app && docker compose up -d app`。
+- 回退：裸机换回旧二进制并重启 `pagella`；Docker 改回 0.9.25 镜像标签。
+
 ## 0.9.24 → 0.9.25：后台媒体库列表视图与批量管理、PJAX `.html` 固定链接修复（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.25（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；内含 Paper 2 2.4.1 / 纸墨 1.3.1）。

@@ -144,6 +144,10 @@ for f in README.md deploy/docker/dockerhub-pagella.md; do
     echo "  已同步 $f"
   fi
 done
+if [ -f deploy/native/get-native.sh ] && grep -q '^DEFAULT_VERSION=' deploy/native/get-native.sh; then
+  sed -i "s/^DEFAULT_VERSION=.*/DEFAULT_VERSION=\"${NEW}\"/" deploy/native/get-native.sh
+  echo "  已同步 deploy/native/get-native.sh（DEFAULT_VERSION=${NEW}）"
+fi
 
 # 4) CHANGELOG 段落检查（要求人工先写好，不自动编造内容）
 if ! grep -q "^## \[$NEW\]" CHANGELOG.md; then
@@ -166,7 +170,7 @@ fi
 # 5) 打 tag
 if [ "$NO_TAG" != "1" ] && command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   echo "[4/6] 提交版本变更并打 tag v$NEW"
-  git add Cargo.toml Cargo.lock CHANGELOG.md README.md deploy/docker/dockerhub-pagella.md
+  git add Cargo.toml Cargo.lock CHANGELOG.md README.md deploy/docker/dockerhub-pagella.md deploy/native/get-native.sh
   git -c user.name="${GIT_AUTHOR_NAME:-Zime}" -c user.email="${GIT_AUTHOR_EMAIL:-zime@example.invalid}" commit -m "release: v$NEW"
   git tag -a "v$NEW" -m "Pagella v$NEW"
 else

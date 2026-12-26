@@ -2,7 +2,13 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.26] - 2026-12-27
+
+**裸机一键安装：修复路径/权限 bug、正式支持 Debian 13**
+
+- 修复 `deploy/native/install.sh` 的 `SRC_DIR` 在发布包内少回退两级、预检在 `deploy/native/bin/pagella` 找不到程序的问题；版本号改为从发布包目录名/程序 `--version` 自动读取（不再写死显示 0.9.6）。
+- 修复 `deploy/native/pagella.service` 的 `ReadWritePaths=/opt/pagella/usr` 与安装脚本实际使用的 `/opt/pagella/resources` 不一致导致的 systemd `226/NAMESPACE` 启动失败；同步清理 `deploy/nginx/nginx.conf.example` 里旧的 `/opt/pagella/usr` 示例路径。
+- 裸机安装预检白名单加入 Debian 13（`Ubuntu 24.04 / Debian 12 / 13`）；`deploy/native/get-native.sh` 的默认兜底版本由发布脚本自动同步（本版 0.9.26）。
 
 **修复后台保存文章 / 页面后仍弹「离开此网站？」确认**
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Pagella 裸机一键安装脚本（版本 0.9.6）
+# Pagella 裸机一键安装脚本（版本号随发布包自动识别）
 #
 # 两种用法（等价，第二条是远程在线一键）：
-#   1) 在解压后的发布包根目录：sudo bash install.sh
+#   1) 在解压后的发布包根目录：sudo bash deploy/native/install.sh
 #   2) 在线：curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get-native.sh | sudo bash
 #
-# 面向全新 Linux VPS（Ubuntu 24.04 / Debian 12，x86_64），不用 Docker：
+# 面向全新 Linux VPS（Ubuntu 24.04 / Debian 12 / 13，x86_64），不用 Docker：
 #   1) 预检系统、资源与端口
 #   2) 逐项询问域名、证书邮箱、站点名、管理员账号密码、时区（回车取默认）
 #   3) 自动安装 Nginx、Certbot、cron 等系统组件
@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-VERSION="0.9.6"
+VERSION=""
 PREFIX="/opt/pagella"
 DATA_DIR="${PREFIX}/var"
 CONF_DIR="${PREFIX}/config"
@@ -32,7 +32,19 @@ NGINX_CONF="/etc/nginx/conf.d/pagella.conf"
 ACME_DIR="${DATA_DIR}/acme"
 SERVICE_USER="pagella"
 
-SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SCRIPT_DIR}/../../bin/pagella" ] || [ -d "${SCRIPT_DIR}/../../deploy/nginx" ]; then
+    SRC_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+else
+    SRC_DIR="${SCRIPT_DIR}"
+fi
+if [ -z "$VERSION" ]; then
+    VERSION="$(basename "$SRC_DIR" | sed -n 's/^pagella-\([0-9][^-]*\)-linux-.*/\1/p')"
+    if [ -z "$VERSION" ]; then
+        VERSION="$("${SRC_DIR}/bin/pagella" --version 2>/dev/null | awk '{print $2}' | head -n 1 || true)"
+    fi
+    VERSION="${VERSION:-unknown}"
+fi
 
 ASSUME_YES=0
 DOMAIN=""
@@ -230,12 +242,12 @@ if [ -r /etc/os-release ]; then
     OS_PRETTY="$(. /etc/os-release >/dev/null 2>&1; printf '%s' "${PRETTY_NAME:-unknown}")"
 fi
 case "${OS_ID}:${OS_VER}" in
-    ubuntu:24.04|debian:12) log "系统：${OS_PRETTY}（受支持）" ;;
+    ubuntu:24.04|debian:12|debian:13) log "系统：${OS_PRETTY}（受支持）" ;;
     *)
         if [ "$ASSUME_YES" -eq 1 ] || [ "$TEST_MODE" = "1" ]; then
-            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（推荐 Ubuntu 24.04 / Debian 12），继续执行"
+            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（推荐 Ubuntu 24.04 / Debian 12 / 13），继续执行"
         else
-            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（推荐 Ubuntu 24.04 / Debian 12）"
+            warn "系统 ${OS_ID} ${OS_VER} 不在白名单（推荐 Ubuntu 24.04 / Debian 12 / 13）"
             ans="$(ask '仍要继续？输入 yes 继续' 'no')"
             [ "$ans" = "yes" ] || { err "已取消"; exit 1; }
         fi
@@ -428,7 +440,7 @@ command -v curl >/dev/null 2>&1 || PKGS+=(curl)
 
 if [ "${#PKGS[@]}" -gt 0 ]; then
     if ! command -v apt-get >/dev/null 2>&1; then
-        err "缺少 ${PKGS[*]}，且系统没有 apt-get；本脚本目前只支持 Ubuntu 24.04 / Debian 12"
+        err "缺少 ${PKGS[*]}，且系统没有 apt-get；本脚本目前只支持 Ubuntu 24.04 / Debian 12 / 13"
         exit 1
     fi
     log "安装系统组件：${PKGS[*]}（apt-get）"

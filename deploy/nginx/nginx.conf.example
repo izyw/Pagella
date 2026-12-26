@@ -14,7 +14,7 @@
 #   2) 若系统 Nginx 未编译/加载 ngx_brotli（Debian/Ubuntu 官方包默认没有），请注释掉本文件里所有
 #      brotli_* 指令（应用仍会在响应里给出预压缩的 .br 内容，只是 Nginx 不做动态压缩与静态直出）。
 #   3) 按需把 listen 80 改成 443 ssl 并补 ssl_certificate / ssl_certificate_key 等（参照 deploy/nginx-native-https.conf.tmpl）。
-#   4) 下面三处「非本文件自带」的路径请确认：usr 目录（/opt/pagella/usr）、数据目录（/opt/pagella/var）、上游地址。
+#   4) 下面三处「非本文件自带」的路径请确认：usr 目录（/opt/pagella/resources）、数据目录（/opt/pagella/var）、上游地址。
 #   5) ACME 挑战目录为 /opt/pagella/var/acme（certbot --webroot -w /opt/pagella/var/acme）。
 
 upstream pagella {
@@ -131,16 +131,16 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # ---- 插件资源：/assets/plugins/<id>/<x> → /opt/pagella/usr/plugins/<id>/assets/<x> ----
+    # ---- 插件资源：/assets/plugins/<id>/<x> → /opt/pagella/resources/plugins/<id>/assets/<x> ----
     location ~ "^/assets/plugins/([a-z0-9-]{1,64})/(.+)$" {
-        alias /opt/pagella/usr/plugins/$1/assets/$2;
+        alias /opt/pagella/resources/plugins/$1/assets/$2;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
 
-    # ---- 主题资源：/assets/themes/<slug>/<x> → /opt/pagella/usr/themes/<slug>/<x> ----
+    # ---- 主题资源：/assets/themes/<slug>/<x> → /opt/pagella/resources/themes/<slug>/<x> ----
     location ~ "^/assets/themes/([a-z0-9-]{1,64})/(.+)$" {
-        alias /opt/pagella/usr/themes/$1/$2;
+        alias /opt/pagella/resources/themes/$1/$2;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options "nosniff" always;
     }
