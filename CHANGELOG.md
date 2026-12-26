@@ -2,6 +2,14 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+**裸机运行环境微优化：现代 HTTP/2 语法、QUIC GSO 与 TLS 后量子混合组**
+
+- `deploy/native/install.sh`：按 Nginx 版本生成 `snippets/pagella-https-listen.conf`——≥1.25.1 使用 `listen 443 ssl; http2 on;`（消除 Nginx 1.26 的 deprecated `listen ... http2` 告警），旧版回退 `listen 443 ssl http2;`；HTTP/3 snippet 在二进制含 `quic_gso` 时追加 `quic_gso on;`；OpenSSL 提供 `X25519MLKEM768` 时生成 `snippets/pagella-tls-curves.conf`（`ssl_ecdh_curve X25519MLKEM768:X25519:P-256;`），否则写注释回退默认曲线。
+- `deploy/nginx/nginx-native-https.conf.tmpl`：443 监听改为 include `pagella-https-listen.conf`，并在 `ssl_prefer_server_ciphers off;` 后 include `pagella-tls-curves.conf`；不写死版本相关指令，兼容 Ubuntu 24.04 / Debian 12 / 13。
+- 说明：Cloudflare 侧 HSTS（`security_header`）与 `nosniff` 已启用（1 年 / includeSubDomains / preload=false），无需变更。
+
 ## [0.9.27] - 2026-12-27
 
 **裸机运行环境：Brotli 与 HTTP/3 自动启用（机制化）**

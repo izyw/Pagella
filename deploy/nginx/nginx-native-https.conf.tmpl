@@ -2,7 +2,9 @@
 # 适用系统 Nginx（Ubuntu 24.04 / Debian 12 / 13 官方包）：
 # 内建 gzip / gzip_static / ssl / http2 保底；install.sh 探测并生成 /etc/nginx/snippets/ 下：
 #   pagella-brotli.conf（已安装 ngx_brotli 动态模块时）、
-#   pagella-http3-listen.conf + pagella-http3-alt-svc.conf（Nginx 带 --with-http_v3_module 时）。
+#   pagella-http3-listen.conf + pagella-http3-alt-svc.conf（Nginx 带 --with-http_v3_module 时）、
+#   pagella-https-listen.conf（Nginx ≥1.25.1 用 http2 on，旧版回退 listen http2）、
+#   pagella-tls-curves.conf（OpenSSL 支持 X25519MLKEM768 时启用后量子混合组）。
 # 证书路径为 certbot 默认位置 /etc/letsencrypt/live/${DOMAIN}/（webroot = /opt/pagella/var/acme）。
 # ${DOMAIN} 由 install.sh 用实际站点域名替换；$host / $uri 等 Nginx 变量保持原样。
 
@@ -44,7 +46,7 @@ server {
 
 # ---- 443：HTTPS ----
 server {
-    listen 443 ssl http2;
+    include /etc/nginx/snippets/pagella-https-listen.conf;
     include /etc/nginx/snippets/pagella-http3-listen.conf;
     server_name ${DOMAIN};
 
@@ -55,6 +57,7 @@ server {
     ssl_session_timeout 1d;
     ssl_buffer_size 4k;
     ssl_prefer_server_ciphers off;
+    include /etc/nginx/snippets/pagella-tls-curves.conf;
 
     root /opt/pagella/var;
     server_tokens off;

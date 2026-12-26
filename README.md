@@ -130,7 +130,7 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get
 3. 装系统组件（Nginx、Certbot、cron；Debian / Ubuntu 源里提供 Nginx Brotli 动态模块时一并装上，缺包则回退 gzip）；
 4. 建 `pagella` 用户，把程序装到 `/opt/pagella`，初始化配置、数据库和管理员；
 5. 起 systemd 服务 `pagella`，只监听 `127.0.0.1:8787`；
-6. 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf`，先用 HTTP 80 验证；探测 Nginx 能力生成 `/etc/nginx/snippets/pagella-{brotli,http3-*}.conf`，Brotli 可用即启用 Brotli / `.br` 静态直出，编译带 `--with-http_v3_module` 即启用 QUIC 443 + `Alt-Svc`；
+6. 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf`，先用 HTTP 80 验证；探测 Nginx 能力生成 `/etc/nginx/snippets/pagella-{brotli,http3-*,https-listen,tls-curves}.conf`：Brotli 可用即启用 Brotli / `.br` 静态直出，编译带 `--with-http_v3_module` 即启用 QUIC 443 + `Alt-Svc`（支持 `quic_gso` 时一并启用 GSO），Nginx ≥1.25.1 使用现代 `http2 on;` 写法，OpenSSL 支持 `X25519MLKEM768` 时显式启用 TLS 1.3 后量子混合组（回退 X25519 / P-256）；
 7. 用 certbot webroot 自动申请 Let's Encrypt 证书，切到 443 HTTPS（80 自动跳 443）；
 8. 配每日备份、证书自动续期、ufw（激活了才动）和内核网络调优；
 9. 自检，打印访问地址、后台地址、管理员账号和初始密码。

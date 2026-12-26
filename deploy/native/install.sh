@@ -606,9 +606,12 @@ SNIPPET
     log "未检测到 Nginx Brotli 动态模块，保留 gzip 兜底"
 fi
 if nginx -V 2>&1 | grep -q -- '--with-http_v3_module'; then
-    cat > "${SNIPPET_DIR}/pagella-http3-listen.conf" <<'SNIPPET'
-    listen 443 quic reuseport;
-SNIPPET
+    {
+        printf '    listen 443 quic reuseport;\n'
+        if grep -aq 'quic_gso' "$(command -v nginx)" 2>/dev/null; then
+            printf '    quic_gso on;\n'
+        fi
+    } > "${SNIPPET_DIR}/pagella-http3-listen.conf"
     cat > "${SNIPPET_DIR}/pagella-http3-alt-svc.conf" <<'SNIPPET'
     add_header Alt-Svc 'h3=":443"; ma=2592000' always;
 SNIPPET
@@ -617,6 +620,31 @@ else
     printf '    # Nginx 编译时未包含 --with-http_v3_module，未启用 HTTP/3\n' > "${SNIPPET_DIR}/pagella-http3-listen.conf"
     printf '    # Nginx 编译时未包含 --with-http_v3_module，未输出 Alt-Svc\n' > "${SNIPPET_DIR}/pagella-http3-alt-svc.conf"
     log "当前 Nginx 无 HTTP/3 模块，跳过 QUIC 监听"
+fi
+
+# HTTP/2 监听写法：Nginx >= 1.25.1 用 `http2 on;`；旧版（如 Ubuntu 24.04 的 1.24、Debian 12 的 1.22）用 listen 参数
+NGINX_VER="$(nginx -v 2>&1 | sed -n 's#.*nginx/\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\).*#\1#p')"
+HTTP2_DIRECTIVE=0
+if [ -n "$NGINX_VER" ]; then
+    _maj="${NGINX_VER%%.*}"; _rest="${NGINX_VER#*.}"; _min="${_rest%%.*}"; _pat="${_rest#*.}"
+    if [ "$_maj" -gt 1 ] || { [ "$_maj" -eq 1 ] && { [ "$_min" -gt 25 ] || { [ "$_min" -eq 25 ] && [ "$_pat" -ge 1 ]; }; }; }; then
+        HTTP2_DIRECTIVE=1
+    fi
+fi
+if [ "$HTTP2_DIRECTIVE" -eq 1 ]; then
+    printf '    listen 443 ssl;\n    http2 on;\n' > "${SNIPPET_DIR}/pagella-https-listen.conf"
+    log "Nginx ${NGINX_VER}：使用现代 http2 on 写法"
+else
+    printf '    listen 443 ssl http2;\n' > "${SNIPPET_DIR}/pagella-https-listen.conf"
+    log "Nginx ${NGINX_VER:-unknown}：使用兼容的 listen 443 ssl http2 写法"
+fi
+
+# TLS 1.3 后量子混合组：OpenSSL 提供 X25519MLKEM768 时显式优先，保留 X25519/P-256 回退
+if openssl list -tls-groups 2>/dev/null | grep -q 'X25519MLKEM768'; then
+    printf '    ssl_ecdh_curve X25519MLKEM768:X25519:P-256;\n' > "${SNIPPET_DIR}/pagella-tls-curves.conf"
+    log "TLS 1.3 后量子混合组可用：X25519MLKEM768（回退 X25519 / P-256）"
+else
+    printf '    # OpenSSL 未提供 X25519MLKEM768，使用默认曲线\n' > "${SNIPPET_DIR}/pagella-tls-curves.conf"
 fi
 chmod 0644 "${SNIPPET_DIR}"/pagella-*.conf
 
