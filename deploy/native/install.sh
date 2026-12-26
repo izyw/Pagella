@@ -430,7 +430,7 @@ fi
 # ---------------------------------------------------------------------------
 # [3/8] 安装运行环境（Nginx / Certbot / curl / cron）
 # ---------------------------------------------------------------------------
-step 3 "安装运行环境：Nginx、Certbot、curl、cron"
+step 3 "安装运行环境：Nginx、Certbot、curl、cron（可选 Brotli 模块）"
 
 PKGS=()
 command -v nginx >/dev/null 2>&1 || PKGS+=(nginx)
@@ -438,17 +438,41 @@ command -v certbot >/dev/null 2>&1 || PKGS+=(certbot)
 command -v curl >/dev/null 2>&1 || PKGS+=(curl)
 { command -v cron >/dev/null 2>&1 || command -v crond >/dev/null 2>&1; } || PKGS+=(cron)
 
-if [ "${#PKGS[@]}" -gt 0 ]; then
+# Nginx Brotli 动态模块（Debian/Ubuntu 仓库提供时自动装上；缺失则模板回退 gzip）
+BROTLI_MISSING=()
+for _mod in libnginx-mod-http-brotli-filter libnginx-mod-http-brotli-static; do
+    dpkg -s "$_mod" >/dev/null 2>&1 || BROTLI_MISSING+=("$_mod")
+done
+
+if [ "${#PKGS[@]}" -gt 0 ] || [ "${#BROTLI_MISSING[@]}" -gt 0 ]; then
     if ! command -v apt-get >/dev/null 2>&1; then
         err "缺少 ${PKGS[*]}，且系统没有 apt-get；本脚本目前只支持 Ubuntu 24.04 / Debian 12 / 13"
         exit 1
     fi
-    log "安装系统组件：${PKGS[*]}（apt-get）"
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -y
-    apt-get install -y --no-install-recommends "${PKGS[@]}"
+    if [ "${#PKGS[@]}" -gt 0 ]; then
+        log "安装系统组件：${PKGS[*]}（apt-get）"
+        apt-get install -y --no-install-recommends "${PKGS[@]}"
+    else
+        log "Nginx / Certbot / curl / cron 已安装，跳过"
+    fi
+    if [ "${#BROTLI_MISSING[@]}" -gt 0 ]; then
+        BROTLI_AVAILABLE=()
+        for _mod in "${BROTLI_MISSING[@]}"; do
+            apt-cache show "$_mod" >/dev/null 2>&1 && BROTLI_AVAILABLE+=("$_mod")
+        done
+        if [ "${#BROTLI_AVAILABLE[@]}" -gt 0 ]; then
+            log "安装 Nginx Brotli 动态模块：${BROTLI_AVAILABLE[*]}"
+            if ! apt-get install -y --no-install-recommends "${BROTLI_AVAILABLE[@]}"; then
+                warn "Nginx Brotli 动态模块安装失败，保留 gzip 兜底"
+            fi
+        else
+            log "系统软件源未提供 Nginx Brotli 模块，保留 gzip 兜底"
+        fi
+    fi
 else
-    log "Nginx / Certbot / curl / cron 已安装，跳过"
+    log "Nginx / Certbot / curl / cron / Brotli 模块已安装，跳过"
 fi
 command -v nginx >/dev/null 2>&1 || { err "nginx 安装失败"; exit 1; }
 command -v certbot >/dev/null 2>&1 || { err "certbot 安装失败"; exit 1; }
@@ -563,6 +587,39 @@ if [ -e /etc/nginx/sites-enabled/default ] || [ -L /etc/nginx/sites-enabled/defa
     log "已停用 Nginx 默认站点 /etc/nginx/sites-enabled/default"
 fi
 
+# 探测 Nginx 能力并生成 snippets（模板只 include；缺失时写入注释，自动回退 gzip / 无 HTTP3）
+SNIPPET_DIR=/etc/nginx/snippets
+install -d -m 0755 "$SNIPPET_DIR"
+if [ -f /usr/lib/nginx/modules/ngx_http_brotli_filter_module.so ] && [ -f /usr/lib/nginx/modules/ngx_http_brotli_static_module.so ]; then
+    cat > "${SNIPPET_DIR}/pagella-brotli.conf" <<'SNIPPET'
+    brotli on;
+    brotli_static on;
+    brotli_comp_level 4;
+    brotli_min_length 256;
+    brotli_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml application/rss+xml application/atom+xml image/svg+xml application/manifest+json;
+SNIPPET
+    log "Nginx Brotli 已启用：动态模块 + ${SNIPPET_DIR}/pagella-brotli.conf"
+else
+    cat > "${SNIPPET_DIR}/pagella-brotli.conf" <<'SNIPPET'
+    # 未安装 ngx_brotli 动态模块：继续使用 gzip / gzip_static 兜底
+SNIPPET
+    log "未检测到 Nginx Brotli 动态模块，保留 gzip 兜底"
+fi
+if nginx -V 2>&1 | grep -q -- '--with-http_v3_module'; then
+    cat > "${SNIPPET_DIR}/pagella-http3-listen.conf" <<'SNIPPET'
+    listen 443 quic reuseport;
+SNIPPET
+    cat > "${SNIPPET_DIR}/pagella-http3-alt-svc.conf" <<'SNIPPET'
+    add_header Alt-Svc 'h3=":443"; ma=2592000' always;
+SNIPPET
+    log "Nginx 已支持 HTTP/3（QUIC 443）：${SNIPPET_DIR}/pagella-http3-*.conf（云安全组/防火墙需放行 UDP 443）"
+else
+    printf '    # Nginx 编译时未包含 --with-http_v3_module，未启用 HTTP/3\n' > "${SNIPPET_DIR}/pagella-http3-listen.conf"
+    printf '    # Nginx 编译时未包含 --with-http_v3_module，未输出 Alt-Svc\n' > "${SNIPPET_DIR}/pagella-http3-alt-svc.conf"
+    log "当前 Nginx 无 HTTP/3 模块，跳过 QUIC 监听"
+fi
+chmod 0644 "${SNIPPET_DIR}"/pagella-*.conf
+
 HTTP_TMPL="${SRC_DIR}/deploy/nginx/nginx-native.conf.tmpl"
 HTTPS_TMPL="${SRC_DIR}/deploy/nginx/nginx-native-https.conf.tmpl"
 render_conf "$HTTP_TMPL" "$NGINX_CONF"
@@ -669,6 +726,7 @@ if command -v ufw >/dev/null 2>&1; then
             ufw allow 22/tcp >/dev/null 2>&1 || true
             ufw allow 80/tcp >/dev/null 2>&1 || true
             ufw allow 443/tcp >/dev/null 2>&1 || true
+            ufw allow 443/udp >/dev/null 2>&1 || true
             log "ufw 已激活：已放行 22/tcp、80/tcp、443/tcp"
             ;;
         *)

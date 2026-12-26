@@ -105,7 +105,7 @@ Pagella 最在意的事只有一件：快。整套程序是用 Rust 写的，前
 
 ## 安装
 
-动手前备好：一台 x86_64 的 Linux VPS（裸机与 Docker 方式均支持 Ubuntu 24.04、Debian 12 / 13），一个已经解析到它的域名，80 和 443 端口放行。8787 不要对外开放。80 / 443 被别的程序占了，可以改用自定义端口，见方式二。
+动手前备好：一台 x86_64 的 Linux VPS（裸机与 Docker 方式均支持 Ubuntu 24.04、Debian 12 / 13），一个已经解析到它的域名，80 和 443 端口放行（想直连源站用 HTTP/3 还需放行 UDP 443；站点在 Cloudflare 后面时，浏览器 HTTP/3 由边缘节点提供）。8787 不要对外开放。80 / 443 被别的程序占了，可以改用自定义端口，见方式二。
 
 三种方式挑一种：
 
@@ -127,10 +127,10 @@ curl -fsSL https://raw.githubusercontent.com/izyw/pagella/main/deploy/native/get
 
 1. 查最新的 Release，下载发布包（优先体积小的 `.tar.xz`，本机没有 `xz` 就自动换 `.tar.gz`），校验 SHA256；
 2. 问站点域名、ACME 证书邮箱、站点名、管理员用户名和密码、时区；
-3. 装系统组件（Nginx、Certbot、cron）；
+3. 装系统组件（Nginx、Certbot、cron；Debian / Ubuntu 源里提供 Nginx Brotli 动态模块时一并装上，缺包则回退 gzip）；
 4. 建 `pagella` 用户，把程序装到 `/opt/pagella`，初始化配置、数据库和管理员；
 5. 起 systemd 服务 `pagella`，只监听 `127.0.0.1:8787`；
-6. 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf`，先用 HTTP 80 验证；
+6. 写 Nginx 配置 `/etc/nginx/conf.d/pagella.conf`，先用 HTTP 80 验证；探测 Nginx 能力生成 `/etc/nginx/snippets/pagella-{brotli,http3-*}.conf`，Brotli 可用即启用 Brotli / `.br` 静态直出，编译带 `--with-http_v3_module` 即启用 QUIC 443 + `Alt-Svc`；
 7. 用 certbot webroot 自动申请 Let's Encrypt 证书，切到 443 HTTPS（80 自动跳 443）；
 8. 配每日备份、证书自动续期、ufw（激活了才动）和内核网络调优；
 9. 自检，打印访问地址、后台地址、管理员账号和初始密码。

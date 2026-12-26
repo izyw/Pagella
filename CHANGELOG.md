@@ -2,6 +2,14 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+**裸机运行环境：Brotli 与 HTTP/3 自动启用（机制化）**
+
+- `deploy/native/install.sh`：自动检测/安装软件源提供的 `libnginx-mod-http-brotli-filter` / `libnginx-mod-http-brotli-static` 动态模块（缺包或安装失败时回退 gzip）；探测 Nginx 是否带 `--with-http_v3_module`；生成 `/etc/nginx/snippets/pagella-brotli.conf`、`pagella-http3-listen.conf`（`listen 443 quic reuseport;`）与 `pagella-http3-alt-svc.conf`（`Alt-Svc: h3=":443"`），ufw 激活时同步放行 `443/udp`。
+- `deploy/nginx/nginx-native.conf.tmpl` / `nginx-native-https.conf.tmpl`：通过 snippets include 使用可选的 Brotli 与 HTTP/3，不写死模块能力，系统没有模块时自动退回 gzip / 无 QUIC；云安全组与本机防火墙需放行 UDP 443 才可公网直连源站用 HTTP/3。
+- README 补充裸机模式 Brotli / HTTP/3 支持说明（站点在 Cloudflare 后时浏览器 HTTP/3 由边缘节点提供）。
+
 ## [0.9.26] - 2026-12-27
 
 **裸机一键安装：修复路径/权限 bug、正式支持 Debian 13**

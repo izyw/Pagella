@@ -1,6 +1,8 @@
-# Pagella 裸机 Nginx HTTPS 模板（0.9.6；由 install.sh 在证书签发后渲染到 /etc/nginx/conf.d/pagella.conf）
-# 适用系统 Nginx（Ubuntu 24.04 / Debian 12 官方包，不含 ngx_brotli / HTTP3 模块）：
-# 只使用内建 gzip / gzip_static 与标准 ssl/http2；不使用 brotli_* / listen quic / http3 on。
+# Pagella 裸机 Nginx HTTPS 模板（由 install.sh 在证书签发后渲染到 /etc/nginx/conf.d/pagella.conf）
+# 适用系统 Nginx（Ubuntu 24.04 / Debian 12 / 13 官方包）：
+# 内建 gzip / gzip_static / ssl / http2 保底；install.sh 探测并生成 /etc/nginx/snippets/ 下：
+#   pagella-brotli.conf（已安装 ngx_brotli 动态模块时）、
+#   pagella-http3-listen.conf + pagella-http3-alt-svc.conf（Nginx 带 --with-http_v3_module 时）。
 # 证书路径为 certbot 默认位置 /etc/letsencrypt/live/${DOMAIN}/（webroot = /opt/pagella/var/acme）。
 # ${DOMAIN} 由 install.sh 用实际站点域名替换；$host / $uri 等 Nginx 变量保持原样。
 
@@ -43,6 +45,7 @@ server {
 # ---- 443：HTTPS ----
 server {
     listen 443 ssl http2;
+    include /etc/nginx/snippets/pagella-http3-listen.conf;
     server_name ${DOMAIN};
 
     ssl_certificate     /etc/letsencrypt/live/${DOMAIN}/fullchain.pem;
@@ -59,13 +62,15 @@ server {
 
     # 安全头（应用也会输出；Nginx 在 server 级补 HSTS，子块写 add_header 时须一并重列 HSTS）
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    include /etc/nginx/snippets/pagella-http3-alt-svc.conf;
 
-    # 系统 Nginx 无 ngx_brotli：使用内建 gzip / gzip_static 兜底（应用仍可返回预压缩内容）
+    # 内建 gzip 兜底；Brotli 模块可用时由 snippets/pagella-brotli.conf 启用（含 brotli_static）
     gzip_static on;
     gzip on;
     gzip_vary on;
     gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/xml
                application/rss+xml application/atom+xml image/svg+xml application/manifest+json;
+    include /etc/nginx/snippets/pagella-brotli.conf;
 
     # 禁止访问静态目录里的可执行/可解析脚本后缀
     location ~* ^/(media|assets)/.*\.(php|phtml|phar|cgi|pl|py|sh|html?)$ {
