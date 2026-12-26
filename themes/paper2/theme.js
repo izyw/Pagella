@@ -476,6 +476,16 @@
     var nou = doc.querySelector('meta[property="og:url"]');
     var cou = document.querySelector('meta[property="og:url"]');
     if (nou && cou) cou.setAttribute('content', nou.getAttribute('content') || '');
+    // 页头常驻不重绘：同步顶栏主导航与移动菜单的当前项（aria-current），否则 PJAX 换页后高亮仍停在旧菜单
+    var curNav = document.querySelectorAll('.mainnav a[href], .mobile-nav a[href]');
+    var wantCur = {};
+    var tn = doc.querySelectorAll('.mainnav a[aria-current], .mobile-nav a[aria-current]');
+    for (var ni = 0; ni < tn.length; ni++) wantCur[tn[ni].getAttribute('href') || ''] = tn[ni].getAttribute('aria-current') || 'page';
+    for (var nj = 0; nj < curNav.length; nj++) {
+      var nh = curNav[nj].getAttribute('href') || '';
+      if (wantCur[nh]) curNav[nj].setAttribute('aria-current', wantCur[nh]);
+      else curNav[nj].removeAttribute('aria-current');
+    }
     curMain.innerHTML = newMain.innerHTML;
     var curSide = document.querySelector('aside.sidebar');
     var newSide = doc.querySelector('aside.sidebar');

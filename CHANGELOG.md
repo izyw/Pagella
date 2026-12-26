@@ -37,6 +37,7 @@
 
 - **顶栏导航**：未选中项由 `--muted` 提深为 `--fg2`、字重 400→500（hover 仍浅底色）；当前项 `aria-current="page"` 由浅灰底胶囊改为朱砂文字 + 600 字重 + 2px 朱砂下划线（`::after`，无底色，悬停不覆盖）；品牌与导航间新增 1px 竖分隔线 `.mast-sep`（≤767px 随主导航隐藏），主导航 `margin-left` 36→18px（含竖线后总间距约 31px）；移动菜单当前项同步改为朱砂文字。
 - **侧栏分类 / 页面**：模板为当前分类（`widgets.categories`）与当前页面（`side-pages`）输出 `aria-current="page"`；当前项极浅朱砂底（`color-mix(in srgb, var(--accent) 10%, var(--surface))`，回退 `--surface2`）+ 朱砂文字 600 + 朱砂计数，无边框无徽章，hover 仍浅灰底；`paper.min.css` 重压。
+- **修复 PJAX 换页后顶栏高亮不跟随**：`themes/paper2/theme.js` 的 `swapPage()` 之前只替换 `main#main` / 侧栏 / 标题等，页头常驻不重绘，导致点其他顶栏菜单后 `aria-current` 仍留在旧项（第二次点击因同路径回退整页刷新才更新）；现按新文档 `.mainnav a[aria-current], .mobile-nav a[aria-current]` 同步当前项的 `aria-current` 并清理旧项（与纸墨主题既有做法一致），`theme.min.js` 重压（gzip 4825B ≤5KB）；浏览器实测点击 归档 / 标签 / 首页 高亮即时跟随、无整页刷新（`window.__pjaxMarker` 保留）。
 
 ## [0.9.25] - 2026-12-22
 
