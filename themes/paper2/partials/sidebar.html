@@ -21,7 +21,7 @@
   <section class="side-sec" aria-label="分类">
     <h3 class="side-title side-title--gap">分类</h3>
     <div class="cat-list">
-      {% for c in widgets.categories %}<a class="cat-item" href="{{ c.url }}"><span>{{ c.name }}</span><span class="cnt">{{ c.count }}</span></a>{% endfor %}
+      {% for c in widgets.categories %}<a class="cat-item" href="{{ c.url }}"{% if page and page.base_url and c.url == page.base_url %} aria-current="page"{% endif %}><span>{{ c.name }}</span><span class="cnt">{{ c.count }}</span></a>{% endfor %}
     </div>
   </section>
   {% elif bid == 'tags' %}
@@ -38,7 +38,7 @@
   <section class="side-sec" aria-label="页面">
     <h3 class="side-title side-title--gap">页面</h3>
     <div class="cat-list side-pages">
-      {% for pg in sb_pages %}<a class="cat-item" href="{{ pg.url }}"><span>{{ pg.title }}</span></a>{% endfor %}
+      {% for pg in sb_pages %}<a class="cat-item" href="{{ pg.url }}"{% if page and page.base_url and pg.url == page.base_url %} aria-current="page"{% endif %}><span>{{ pg.title }}</span></a>{% endfor %}
     </div>
   </section>
   {% endif %}
