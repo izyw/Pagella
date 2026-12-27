@@ -72,7 +72,7 @@ pub(crate) async fn options_page(a: &Actx) -> Response {
             "<div class=\"field-grid\">",
             "<label class=\"field span2\"><span class=\"fl\">图片压缩档位</span><select name=\"media_image_mode\">{imode_opts}</select></label>",
             "<div class=\"hint span2 media-mode-help\">",
-            "<p>各档位说明（压缩比为常见参考，随图片类型/内容/尺寸浮动；720×405 封面实测：无损约 134KB → Q90 约 28KB（−79%）→ Q80 约 18.5KB（−86%）；原图 PNG 约 400KB）：</p>",
+            "<p>各档位说明（压缩比为常见参考，随图片类型/内容/尺寸浮动；720×405 封面实测：无损约 134KB → Q90 约 28KB（−79%）→ Q80 约 18.5KB（−86%）；原图未压缩、体积视上传文件而定）：</p>",
             "<ul>",
             "<li><strong>原图</strong>：基准 100%，像素零损失；封面/正文直接使用上传原图，不生成派生图与上传档位，流量最大。</li>",
             "<li><strong>无损压缩</strong>：PNG/WebP 无损编码，逐像素一致；封面派生与正文 PNG 压为无损 WebP（PNG 约 −20~30%，实测封面/正文按显示尺寸缩小后更小），正文 JPEG/WebP 保留原图避免重编码变大；上传档位无损 WebP。</li>",
