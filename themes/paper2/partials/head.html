@@ -11,7 +11,7 @@
 <link rel="stylesheet" href="{{ 'paper.min.css'|theme_asset }}">
 {% set _acc = settings('accent_color') %}{% if _acc %}<style nonce="{{ csp_nonce }}">:root{--accent:{{ _acc }}}</style>
 {% endif %}
-{% set _cover_sizes = "(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 300px" %}
+{% set _cover_sizes = "(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 640px" %}
 {% set _post_sizes = "(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, (max-width: 1047px) calc(100vw - 48px), (max-width: 1119px) calc(100vw - 384px), 736px" %}
 {% if page.kind == "home" and page.page_no == 1 and settings('show_card_cover') != '0' and posts and posts[0].cover %}
 {% set pl320 = image(posts[0].cover, w=320, h=180, mode="fill", fm="webp", q=80) %}{% set pl480 = image(posts[0].cover, w=480, h=270, mode="fill", fm="webp", q=80) %}{% set pl640 = image(posts[0].cover, w=640, h=360, mode="fill", fm="webp", q=80) %}{% set pl = image(posts[0].cover, w=720, h=405, mode="fill", fm="webp", q=80) %}

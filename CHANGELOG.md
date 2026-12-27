@@ -13,7 +13,7 @@
 
 **Paper 2 2.4.3：封面图响应式 `srcset` 与预加载对齐**
 
-- **封面图按视口选图**：`partials/post_card.html` 文章卡片封面输出 `320w/480w/640w/720w` 四档 `srcset` + `sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 300px"`；`post.html` 文章页封面输出 `480w/640w/768w/960w` 四档 `srcset`（含桌面双栏 736px 断点）；桌面 300px 封面不再一律拉 720w 原图（Lighthouse 桌面首页图片传输 165KB → 约 53KB），移动端按屏宽选档，视觉与裁切规则不变。
+- **封面图按视口选图**：`partials/post_card.html` 文章卡片封面输出 `320w/480w/640w/720w` 四档 `srcset` + `sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 640px"`——桌面端按提示最低选 `640w`（不再落到 320/480w，保持清晰度），移动端保留小档省流量；`post.html` 文章页封面输出 `480w/640w/768w/960w` 四档 `srcset`（含桌面双栏 736px 断点）；视觉与裁切规则不变。
 - **预加载与 `srcset` 对齐**：`partials/head.html` 首页首图/文章封面 `preload as="image"` 同步输出 `imagesrcset` 与 `imagesizes`，避免 preload 固定 720/960w 而 `<img>` 选到别的档位造成重复下载；`sizes` 按 `.page-main`/`.main` 的容器断点（719px 卡片堆叠、1048px 双栏）计算。
 
 **裸机运行环境微优化：现代 HTTP/2 语法、QUIC GSO 与 TLS 后量子混合组**
