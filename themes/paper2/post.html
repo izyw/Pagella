@@ -18,8 +18,8 @@
     {% if settings('show_card_cover') != '0' and post.cover %}
     <span class="post-cover">
       <span class="ph" aria-hidden="true"></span>
-      {% set im = image(post.cover, w=960, h=503, mode="fill", fm="webp", q=80) %}
-      <img src="{{ im.url }}" alt="" width="960" height="503" fetchpriority="high" decoding="async">
+      {% set im480 = image(post.cover, w=480, h=251, mode="fill", fm="webp", q=80) %}{% set im640 = image(post.cover, w=640, h=335, mode="fill", fm="webp", q=80) %}{% set im768 = image(post.cover, w=768, h=402, mode="fill", fm="webp", q=80) %}{% set im = image(post.cover, w=960, h=503, mode="fill", fm="webp", q=80) %}
+      <img src="{{ im.url }}" srcset="{{ im480.url }} 480w, {{ im640.url }} 640w, {{ im768.url }} 768w, {{ im.url }} 960w" sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, (max-width: 1047px) calc(100vw - 48px), (max-width: 1119px) calc(100vw - 384px), 736px" alt="" width="960" height="503" fetchpriority="high" decoding="async">
     </span>
     {% endif %}
   </header>

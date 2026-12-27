@@ -206,6 +206,12 @@ need "Paper2 模板按已发布页面自动展开（query_posts type=page）" "$
 need "Paper2 自定义链接宏存在（协议过滤 + 转义）" "$(cat "$TD2/partials/macros.html")" "custom_nav_links"
 need "Paper2 扩展侧栏样式已压进 paper.min.css" "$(cat "$TD2/paper.min.css")" ".side-search-form{display:flex"
 need "Paper2 页面壳双栏用媒体查询（避开 .page-main 自查询）" "$(cat "$TD2/paper.css")" "@media (min-width: 1048px)"
+need "Paper2 卡片封面响应式 srcset" "$(cat "$TD2/partials/post_card.html")" "srcset="
+need "Paper2 卡片封面 sizes 断点" "$(cat "$TD2/partials/post_card.html")" "(max-width: 765px) 94vw"
+need "Paper2 文章封面响应式 srcset" "$(cat "$TD2/post.html")" "srcset="
+need "Paper2 首图 preload 同步 imagesrcset" "$(cat "$TD2/partials/head.html")" "imagesrcset="
+need "Paper2 样式表仍外链（tokens）" "$(cat "$TD2/partials/head.html")" "tokens.min.css'|theme_asset"
+need "Paper2 样式表仍外链（paper）" "$(cat "$TD2/partials/head.html")" "paper.min.css'|theme_asset"
 C=$(api GET /assets/themes/paper2/theme.min.js -H "Accept-Encoding: br")
 need "Paper2 theme.min.js → 200" "$C" "200"
 C=$(api GET /assets/themes/paper2/theme.min.js)
