@@ -25,7 +25,7 @@
 set -euo pipefail
 
 REPO="izyw/pagella"
-DEFAULT_VERSION="0.9.27"
+DEFAULT_VERSION="0.9.28"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/main"
 API_LATEST="https://api.github.com/repos/${REPO}/releases/latest"
 
