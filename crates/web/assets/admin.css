@@ -2880,6 +2880,68 @@ input.q {
   white-space: pre;
 }
 
+.code-line.break {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+/* ---------- 两步验证（TOTP）绑定：二维码 + 手动密钥 ---------- */
+
+.totp-setup {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--s-5);
+  align-items: start;
+}
+
+.totp-qrbox {
+  margin: 0;
+}
+
+.totp-qr {
+  padding: 8px;
+  line-height: 0;
+  background: #ffffff;
+  border: 1px solid var(--rule);
+  border-radius: var(--r-3);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+
+.totp-qr svg {
+  display: block;
+  width: 208px;
+  max-width: 100%;
+  height: auto;
+}
+
+.totp-qrcap {
+  margin: 8px 0 0;
+  font-size: var(--t-xs);
+  line-height: 1.5;
+  color: var(--ink-3);
+  text-align: center;
+}
+
+.totp-manual {
+  min-width: 0;
+}
+
+.totp-manual .lead {
+  margin-bottom: var(--s-4);
+}
+
+@media (max-width: 639px) {
+  .totp-setup {
+    grid-template-columns: 1fr;
+    gap: var(--s-4);
+  }
+
+  .totp-qrbox {
+    justify-self: center;
+  }
+}
+
 .file-editor {
   display: grid;
   grid-template-columns: 232px minmax(0, 1fr);

@@ -620,6 +620,15 @@ C=$(api GET /api/v1/me -H "Authorization: Bearer $UI_TOK"); need "后台创建�
 C=$(api GET /admin/profile -b "$JAR"); need "GET /admin/profile → 200" "$C" "200"
 need "资料页含 API 令牌卡片" "$(body)" "API 令牌"
 need "资料页显示令牌前缀" "$(body)" "$(printf '%s' "$UI_TOK" | cut -c1-12)"
+# 2FA 待绑定页：内联二维码 + 手动密钥并存
+C=$(api POST /admin/2fa/enable -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "password=E2e-Test-Pass-2026")
+need "后台开始启用 2FA → 303" "$C" "303"
+C=$(api GET /admin/profile -b "$JAR"); need "2FA 待绑定页 → 200" "$C" "200"
+need "2FA 待绑定页输出二维码容器" "$(body)" "totp-qr"
+need "2FA 二维码为内联 SVG" "$(body)" '<svg xmlns="http://www.w3.org/2000/svg"'
+need "2FA 二维码说明与手动信息并存" "$(body)" "用验证器 App 扫码"
+need "2FA 手动密钥仍显示" "$(body)" "密钥：<code>"
+need "admin.css 含 2FA 二维码样式" "$(cat "$ROOT/crates/web/assets/admin.css")" ".totp-qr"
 TK_ID=$(grep -o 'tokens/[0-9]*/delete' "$TMP/body" | head -1 | grep -o '[0-9]*' || true)
 if [ -n "$TK_ID" ]; then
   C=$(api POST "/admin/profile/tokens/$TK_ID/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")

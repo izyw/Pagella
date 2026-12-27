@@ -1,5 +1,35 @@
 use super::*;
 
+/// 生成 TOTP 绑定用二维码的内联 SVG（4 模块静区、白底黑模块、无脚本/无外部请求）。
+/// 内容为 `otpauth://` URI；编码失败时返回 None，页面仍保留手动输入密钥方式。
+fn totp_qr_svg(data: &str) -> Option<String> {
+    use qrcode::{Color as QrColor, QrCode};
+    let code = QrCode::new(data.as_bytes()).ok()?;
+    let n = code.width();
+    let colors = code.to_colors();
+    let quiet = 4usize;
+    let total = n + quiet * 2;
+    let mut path = String::new();
+    for y in 0..n {
+        let mut x = 0;
+        while x < n {
+            if colors[y * n + x] == QrColor::Dark {
+                let start = x;
+                while x < n && colors[y * n + x] == QrColor::Dark {
+                    x += 1;
+                }
+                let run = x - start;
+                path.push_str(&format!("M{} {}h{}v1h-{}z", start + quiet, y + quiet, run, run));
+            } else {
+                x += 1;
+            }
+        }
+    }
+    Some(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" width="208" height="208" shape-rendering="crispEdges" aria-hidden="true"><rect width="{total}" height="{total}" fill="#ffffff"/><path d="{path}" fill="#111111"/></svg>"##
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // 个人资料与 2FA
 // ---------------------------------------------------------------------------
@@ -33,13 +63,20 @@ pub(crate) async fn profile_page(a: &Actx, recovery: Option<&[String]>, new_toke
         let site = a.st.site_opts();
         let issuer = site.get_or("site_name", "Pagella");
         let url = totp_otpauth_url(&secret, &issuer, &user.mail);
-        format!(
-            "<p class=\"lead\">在身份验证器里添加以下密钥（或手动输入），然后填入 6 位验证码完成绑定：</p><p class=\"code-line break\">密钥：<code>{}</code></p><p class=\"code-line break\">otpauth：<code>{}</code></p><form method=\"post\" action=\"/admin/2fa/confirm\" class=\"inline-form\">{}<input type=\"hidden\" name=\"secret\" value=\"{}\"><label>6 位验证码<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required></label><button class=\"btn primary\" type=\"submit\">确认启用</button></form>",
+        let inner = format!(
+            "<p class=\"lead\">用身份验证器 App 扫描二维码，或手动输入以下密钥，然后填入 6 位验证码完成绑定：</p><p class=\"code-line break\">密钥：<code>{}</code></p><p class=\"code-line break\">otpauth：<code>{}</code></p><form method=\"post\" action=\"/admin/2fa/confirm\" class=\"inline-form\">{}<input type=\"hidden\" name=\"secret\" value=\"{}\"><label>6 位验证码<input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" required></label><button class=\"btn primary\" type=\"submit\">确认启用</button></form>",
             esc(&secret),
             esc(&url),
             a.form_hidden(),
             esc(&secret)
-        )
+        );
+        match totp_qr_svg(&url) {
+            Some(qr) => format!(
+                "<div class=\"totp-setup\"><div class=\"totp-qrbox\"><div class=\"totp-qr\">{}</div><p class=\"totp-qrcap\">用验证器 App 扫码</p></div><div class=\"totp-manual\">{}</div></div>",
+                qr, inner
+            ),
+            None => inner,
+        }
     } else {
         format!(
             "<p class=\"lead\">未启用。启用后登录需输入身份验证器动态码，并会生成 10 个一次性恢复码。</p><form method=\"post\" action=\"/admin/2fa/enable\" class=\"inline-form\">{}<label>当前密码<input type=\"password\" name=\"password\" autocomplete=\"current-password\" required></label><button class=\"btn\" type=\"submit\">开始启用</button></form>",
@@ -260,4 +297,52 @@ pub(crate) async fn profile_password(a: &mut Actx) -> Response {
     emit_user_updated(a, user.id, &["password"]).await;
     a.audit("user.password", &user.name, "自行修改密码").await;
     a.redirect("/admin/profile?m=saved")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::totp_qr_svg;
+    use qrcode::{Color as QrColor, QrCode};
+
+    #[test]
+    fn totp_qr_svg_encodes_same_matrix() {
+        let url = "otpauth://totp/Pagella:admin@example.com?secret=JBSWY3DPEHPK3PXP&issuer=Pagella";
+        let svg = totp_qr_svg(url).expect("svg");
+        assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""));
+        assert!(svg.contains("viewBox=\"0 0 "));
+        assert!(svg.contains("fill=\"#ffffff\""));
+        let code = QrCode::new(url.as_bytes()).unwrap();
+        let n = code.width();
+        let d = svg.split("d=\"").nth(1).and_then(|s| s.split('"').next()).unwrap();
+        let mut got = vec![false; n * n];
+        for seg in d.split('z') {
+            if seg.is_empty() {
+                continue;
+            }
+            let body = seg.strip_prefix('M').expect("segment starts with M");
+            let (pos, rest) = body.split_once('h').expect("has h run");
+            let (xs, ys) = pos.split_once(' ').expect("x y");
+            let x0: usize = xs.parse().unwrap();
+            let y: usize = ys.parse().unwrap();
+            let (run_s, tail) = rest.split_once("v1h-").expect("run rect");
+            assert_eq!(run_s, tail);
+            let run: usize = run_s.parse().unwrap();
+            assert!(x0 >= 4 && y >= 4 && x0 + run <= n + 4, "quiet zone / bounds");
+            for x in x0..x0 + run {
+                got[(y - 4) * n + (x - 4)] = true;
+            }
+        }
+        let want: Vec<bool> = code
+            .to_colors()
+            .into_iter()
+            .map(|c| c == QrColor::Dark)
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn totp_qr_svg_handles_empty_data() {
+        // 空串也允许编码（QrCode 可编码空数据）；只验证函数返回结构，不 panic。
+        assert!(totp_qr_svg("").is_some());
+    }
 }

@@ -48,6 +48,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"]
 zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 image-webp = "0.2"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
 mimalloc = { version = "0.1", default-features = false }
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
