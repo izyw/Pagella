@@ -93,6 +93,7 @@ pub(crate) async fn options_put(c: &Ctx) -> Response {
         "sitemap_enabled",
         "maintenance_mode",
         "media_micro_lossy",
+        "media_image_mode",
     ];
     if map.is_empty() {
         return api_err(StatusCode::BAD_REQUEST, "missing_field", "未提供要修改的选项");
@@ -100,6 +101,7 @@ pub(crate) async fn options_put(c: &Ctx) -> Response {
     let old = c.st.site_opts();
     let mut pairs: Vec<(String, String)> = Vec::new();
     let mut keys: Vec<String> = Vec::new();
+    let has_mode = map.contains_key("media_image_mode");
     for (k, raw) in map {
         if !ALLOWED.contains(&k.as_str()) {
             return api_err(
@@ -200,10 +202,37 @@ pub(crate) async fn options_put(c: &Ctx) -> Response {
                 "0" | "false" | "no" | "off" | "" => "0".to_string(),
                 _ => return api_err(StatusCode::BAD_REQUEST, "invalid_field", &format!("{k} 需为 0/1 或布尔值")),
             },
+            "media_image_mode" => match crate::media::ImageMode::parse(&val) {
+                Some(m) => m.as_str().to_string(),
+                None => {
+                    return api_err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_field",
+                        "media_image_mode 需为 original / lossless / q90 / q80",
+                    )
+                }
+            },
             _ => val,
         };
         keys.push(k.clone());
-        pairs.push((k.clone(), norm));
+        match k.as_str() {
+            "media_image_mode" => {
+                let m = crate::media::ImageMode::parse(&norm).expect("media_image_mode 已校验");
+                pairs.push(("media_image_mode".into(), m.as_str().into()));
+                // 同步旧开关，供回滚/旧版读取：有损档位=1，其余=0。
+                pairs.push(("media_micro_lossy".into(), crate::media::legacy_micro_flag(m).into()));
+            }
+            "media_micro_lossy" => {
+                if has_mode {
+                    // 同一请求里同时传了新档位：以 media_image_mode 为准。
+                    continue;
+                }
+                let m = if norm == "1" { crate::media::ImageMode::Q80 } else { crate::media::ImageMode::Lossless };
+                pairs.push(("media_micro_lossy".into(), norm));
+                pairs.push(("media_image_mode".into(), m.as_str().into()));
+            }
+            _ => pairs.push((k.clone(), norm)),
+        }
     }
     if let Err(e) = repo::opt_set_many(&c.st.db, &pairs).await {
         return api_err(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", &format!("保存失败：{e}"));

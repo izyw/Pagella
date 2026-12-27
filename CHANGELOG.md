@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+**站点设置：图片压缩档位列出四档（原图 / 无损 / Q90 / Q80）并说明压缩比与效果**
+
+- **后台「媒体与图片」改为四档下拉**：新增站点选项 `media_image_mode`，可选 `original`（原图，不压缩/不派生/不生成上传档位）、`lossless`（无损 WebP：封面派生 + 正文 PNG 无损，JPEG/WebP 正文保留原图避免重编码变大）、`q90`（有损 WebP q90）、`q80`（有损 WebP q80，即原「微损压缩」）；下拉选项及下方说明直接列出各档压缩比参考与画质效果（含 720×405 封面实测 无损 134KB → Q90 28KB → Q80 18.5KB）。
+- **默认与兼容**：新站点默认 `lossless`（对应旧开关默认关）；`media_micro_lossy` 旧布尔键保留，读写均双向同步（旧开=Q80、旧关=lossless），`/api/v1/options` 仍接受旧键并映射，也可直接 PUT/POST 新键 `media_image_mode`（非法值 400）。生产环境原本 `media_micro_lossy=1` 的站点升级后自动继续为 Q80，无需迁移。
+- **渲染行为**：`media::derived_url` 按档位输出 `ml` 与固定质量（Q90→`q=90&ml=1`、Q80→`q=80&ml=1`、无损→`ml=0`、原图→原 `/media/…` URL）；正文改写：原图不变、无损仅改写 PNG、Q90/Q80 全部非 SVG/GIF；上传尺寸档位：原图不生成、无损 VP8L、有损按档位质量；主题 `image()` 返回 `derived:false` 时 Paper 2 不输出 `srcset/sizes` 与 `imagesrcset`（仅预加载单个原图 URL）。
+- **测试**：`media::tests::image_mode_parse_and_effective` 覆盖档位解析与旧键回退；e2e 新增四档 UI 选项/说明、无损正文与档位编码、Q90 派生 URL/VP8、原图不派生/无上传档位、旧键兼容同步断言（本地 572 项全过）。
+
 **后台两步验证（TOTP）绑定页显示二维码**
 
 - `crates/web/src/admin/profile.rs`：待绑定（已输入密码开始启用、尚未确认）时用纯 Rust `qrcode` 把 `otpauth://` URI 编码成**内联 SVG 二维码**（4 模块静区、白底黑模块、无脚本/无外部图片/无第三方服务），直接显示在绑定页；编码失败自动退回原文字密钥流程。
@@ -13,7 +20,7 @@
 
 **Paper 2 2.4.3：封面图响应式 `srcset` 与预加载对齐**
 
-- **封面图按视口选图**：`partials/post_card.html` 文章卡片封面输出 `320w/480w/640w/720w` 四档 `srcset` + `sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 640px"`——桌面端按提示最低选 `640w`（不再落到 320/480w，保持清晰度），移动端保留小档省流量；`post.html` 文章页封面输出 `480w/640w/768w/960w` 四档 `srcset`（含桌面双栏 736px 断点）；视觉与裁切规则不变。
+- **封面图按视口选图**：`partials/post_card.html` 文章卡片封面输出 `320w/480w/640w/720w` 四档 `srcset` + `sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 640px"`——桌面端按提示最低选 `640w`（不再落到 320/480w，保持清晰度），移动端保留小档省流量；`post.html` 文章页封面输出 `480w/640w/768w/960w` 四档 `srcset`（含桌面双栏 736px 断点）；视觉与裁切规则不变。`image()` 返回 `derived:false`（原图档 / SVG）时不输出 `srcset`/`sizes`，预加载也只保留单个原图 URL。
 - **预加载与 `srcset` 对齐**：`partials/head.html` 首页首图/文章封面 `preload as="image"` 同步输出 `imagesrcset` 与 `imagesizes`，避免 preload 固定 720/960w 而 `<img>` 选到别的档位造成重复下载；`sizes` 按 `.page-main`/`.main` 的容器断点（719px 卡片堆叠、1048px 双栏）计算。
 
 **裸机运行环境微优化：现代 HTTP/2 语法、QUIC GSO 与 TLS 后量子混合组**

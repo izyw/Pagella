@@ -21,6 +21,24 @@ pub(crate) async fn options_page(a: &Actx) -> Response {
             sel(!val)
         )
     };
+    let cur_imode = crate::media::effective_image_mode(
+        &s.get_or("media_image_mode", ""),
+        s.bool("media_micro_lossy", false),
+    );
+    let imode_opts: String = [
+        ("original", "原图（不压缩 · 基准 100%）"),
+        ("lossless", "无损压缩（WebP 无损 · PNG 约 −20~30%）"),
+        ("q90", "有损 Q90（约为无损档 20~40% · 高画质）"),
+        ("q80", "有损 Q80（约为无损档 15~25% · 微损压缩）"),
+    ]
+    .iter()
+    .map(|(v, label)| {
+        format!(
+            "<option value=\"{v}\"{}>{label}</option>",
+            sel(cur_imode.as_str() == *v)
+        )
+    })
+    .collect();
     let body = format!(
         concat!(
             "<div class=\"set-single\"><form method=\"post\" action=\"/admin/options/save\" class=\"form\">{csrf}",
@@ -50,10 +68,19 @@ pub(crate) async fn options_page(a: &Actx) -> Response {
             "<label class=\"field\"><span class=\"fl\">维护模式</span>{ynm}</label>",
             "</div></section>",
             "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">03</span>媒体与图片</h2>",
-            "<p class=\"sec-desc\">图片上传与派生的编码选项（微损压缩）。</p></div></div>",
+            "<p class=\"sec-desc\">图片压缩档位：影响封面/缩略图派生、正文站内图片与上传尺寸档位的编码方式。</p></div></div>",
             "<div class=\"field-grid\">",
-            "<label class=\"field span2\"><span class=\"fl\">微损压缩（WebP q80）</span>{ynml}</label>",
-            "<p class=\"hint span2\">开启后：派生缩略图与上传尺寸档位改用有损 WebP 编码（<code>media.webp_quality</code>，默认 80），正文站内图片渲染时自动改写为 q80 派生 URL（原尺寸）；体积约减少 80%，放大细看有轻微损失。默认关闭：全部保持原样（无损）。</p>",
+            "<label class=\"field span2\"><span class=\"fl\">图片压缩档位</span><select name=\"media_image_mode\">{imode_opts}</select></label>",
+            "<div class=\"hint span2 media-mode-help\">",
+            "<p>各档位说明（压缩比为常见参考，随图片类型/内容/尺寸浮动；720×405 封面实测：无损约 134KB → Q90 约 28KB（−79%）→ Q80 约 18.5KB（−86%）；原图 PNG 约 400KB）：</p>",
+            "<ul>",
+            "<li><strong>原图</strong>：基准 100%，像素零损失；封面/正文直接使用上传原图，不生成派生图与上传档位，流量最大。</li>",
+            "<li><strong>无损压缩</strong>：PNG/WebP 无损编码，逐像素一致；封面派生与正文 PNG 压为无损 WebP（PNG 约 −20~30%，实测封面/正文按显示尺寸缩小后更小），正文 JPEG/WebP 保留原图避免重编码变大；上传档位无损 WebP。</li>",
+            "<li><strong>有损 Q90</strong>：封面派生、正文图与上传档位用有损 WebP q90；体积约为无损档的 20~40%（−60~80%），肉眼几乎无差别，放大看文字/高对比边缘略软。</li>",
+            "<li><strong>有损 Q80</strong>：即此前默认推荐的「微损压缩」（WebP q80）；体积约为无损档的 15~25%（−75~85%），日常浏览几乎无感，放大细看/渐变处有轻微损失，流量最小。</li>",
+            "</ul>",
+            "<p class=\"fine\">切换档位后会自动重建静态页；请清一次 Cloudflare 缓存让访客拿到新 HTML。旧的派生缓存不会自动删除，可在确认新档位正常后清理（或保留供切回时命中）。</p>",
+            "</div>",
             "</div></section>",
             "<section class=\"sec\"><div class=\"sec-head\"><div><h2 class=\"sec-title\"><span class=\"sec-no\">04</span>说明</h2></div></div>",
             "<p class=\"hint\">勾选「维护模式」后公开站点返回 503 维护页；静态落盘目录会被改名为 <code>static.off.&lt;时间戳&gt;</code>，关闭后恢复并重建。语言固定值：<code>zh-CN</code> / <code>en</code>。</p>",
@@ -80,7 +107,7 @@ pub(crate) async fn options_page(a: &Actx) -> Response {
         rss = s.int("rss_items", 20),
         yns = yn("sitemap_enabled", s.bool("sitemap_enabled", true)).replace("{name}", "sitemap_enabled"),
         ynm = yn("maintenance_mode", s.bool("maintenance_mode", false)).replace("{name}", "maintenance_mode"),
-        ynml = yn("media_micro_lossy", s.bool("media_micro_lossy", false)),
+        imode_opts = imode_opts,
     );
     a.admin_page("站点设置", "options", &body)
 }
@@ -112,6 +139,29 @@ pub(crate) async fn options_save(a: &mut Actx) -> Response {
         form.get(key).and_then(|v| v.trim().parse::<i64>().ok()).unwrap_or(def).clamp(min, max)
     };
     let yn = |key: &str| -> String { if form.get(key).map(|s| s.as_str()) == Some("1") { "1".to_string() } else { "0".to_string() } };
+    let cur_imode = crate::media::effective_image_mode(
+        &old.get_or("media_image_mode", ""),
+        old.bool("media_micro_lossy", false),
+    );
+    let imode_in = a.f(&form, "media_image_mode");
+    let imode = if imode_in.trim().is_empty() {
+        // 兼容旧表单：没有新字段时接受 legacy media_micro_lossy；都没有则保持当前档位。
+        match form.get("media_micro_lossy").map(|s| s.trim()) {
+            Some("1") => crate::media::ImageMode::Q80,
+            Some("0") => crate::media::ImageMode::Lossless,
+            _ => cur_imode,
+        }
+    } else {
+        match crate::media::ImageMode::parse(&imode_in) {
+            Some(m) => m,
+            None => {
+                return a.message_page(
+                    "保存失败",
+                    "图片压缩档位不合法：可选 original / lossless / q90 / q80。",
+                )
+            }
+        }
+    };
     let pairs: Vec<(String, String)> = vec![
         ("site_name".into(), a.f(&form, "site_name").trim().to_string()),
         ("site_url".into(), url),
@@ -130,7 +180,8 @@ pub(crate) async fn options_save(a: &mut Actx) -> Response {
         ("rss_items".into(), int_in("rss_items", 20, 1, 100).to_string()),
         ("sitemap_enabled".into(), yn("sitemap_enabled")),
         ("maintenance_mode".into(), yn("maintenance_mode")),
-        ("media_micro_lossy".into(), yn("media_micro_lossy")),
+        ("media_image_mode".into(), imode.as_str().to_string()),
+        ("media_micro_lossy".into(), crate::media::legacy_micro_flag(imode).to_string()),
     ];
     if pairs[0].1.is_empty() {
         return a.message_page("保存失败", "站点名称不能为空。");

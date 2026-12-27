@@ -14,7 +14,7 @@
   {% if post.cover %}
   <a class="pc-cover" href="{{ post.url }}" tabindex="-1" aria-hidden="true">
     {% set im320 = image(post.cover, w=320, h=180, mode="fill", fm="webp", q=80) %}{% set im480 = image(post.cover, w=480, h=270, mode="fill", fm="webp", q=80) %}{% set im640 = image(post.cover, w=640, h=360, mode="fill", fm="webp", q=80) %}{% set im = image(post.cover, w=720, h=405, mode="fill", fm="webp", q=80) %}
-    <span class="thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}" srcset="{{ im320.url }} 320w, {{ im480.url }} 480w, {{ im640.url }} 640w, {{ im.url }} 720w" sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 640px" alt="" width="720" height="405" loading="{% if eager %}eager{% else %}lazy{% endif %}"{% if eager %} fetchpriority="high"{% endif %} decoding="async"></span>
+    <span class="thumb"><span class="ph" aria-hidden="true"></span><img src="{{ im.url }}"{% if im.derived %} srcset="{{ im320.url }} 320w, {{ im480.url }} 480w, {{ im640.url }} 640w, {{ im.url }} 720w" sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, 640px"{% endif %} alt="" width="720" height="405" loading="{% if eager %}eager{% else %}lazy{% endif %}"{% if eager %} fetchpriority="high"{% endif %} decoding="async"></span>
   </a>
   {% else %}
   <a class="pc-cover" href="{{ post.url }}" tabindex="-1" aria-hidden="true">

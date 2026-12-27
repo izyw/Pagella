@@ -329,7 +329,8 @@ async fn theme_op(st: &Arc<AppState>, op: &str, a: &Value) -> Result<Value, Stri
             let w = w.min(crate::media::DERIVED_MAX_DIM);
             let h = h.min(crate::media::DERIVED_MAX_DIM);
             let url = crate::media::derived_url(st, &rel, w, h, mode, anchor, fm, q);
-            Ok(json!({"url": url, "src": src_url, "width": w, "height": h, "derived": true}))
+            let derived = url.starts_with("/media/derived/");
+            Ok(json!({"url": url, "src": src_url, "width": w, "height": h, "derived": derived}))
         }
         other => Err(format!("未知主题后端操作: {other}")),
     }

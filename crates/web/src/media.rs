@@ -17,6 +17,76 @@ use crate::AppState;
 /// 尺寸档位（§16）。
 pub const SIZES: &[u32] = &[320, 640, 960, 1280, 1920];
 
+/// 图片压缩档位（站点设置 `media_image_mode`；旧键 `media_micro_lossy` 仅作兼容回退）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageMode {
+    /// 原图：不派生、不上传档位、正文不改写，直接使用上传原图。
+    Original,
+    /// 无损：WebP 无损（正文只改 PNG；JPEG/WebP 保持原图，避免无损重编码反而变大）。
+    Lossless,
+    /// 有损 WebP q90。
+    Q90,
+    /// 有损 WebP q80（旧「微损压缩」）。
+    Q80,
+}
+
+impl ImageMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "original" | "raw" => Some(Self::Original),
+            "lossless" => Some(Self::Lossless),
+            "q90" => Some(Self::Q90),
+            "q80" => Some(Self::Q80),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Lossless => "lossless",
+            Self::Q90 => "q90",
+            Self::Q80 => "q80",
+        }
+    }
+
+    pub fn is_lossy(self) -> bool {
+        matches!(self, Self::Q90 | Self::Q80)
+    }
+
+    /// 有损档位对应的 WebP 质量；无损/原图为 None。
+    pub fn quality(self) -> Option<u32> {
+        match self {
+            Self::Q90 => Some(90),
+            Self::Q80 => Some(80),
+            _ => None,
+        }
+    }
+}
+
+/// 兼容旧选项：优先读 `media_image_mode`；缺失/非法时回退到布尔键 `media_micro_lossy`（1→q80，否则 lossless）。
+pub fn effective_image_mode(raw: &str, legacy_micro_lossy: bool) -> ImageMode {
+    if let Some(m) = ImageMode::parse(raw) {
+        return m;
+    }
+    if legacy_micro_lossy {
+        ImageMode::Q80
+    } else {
+        ImageMode::Lossless
+    }
+}
+
+/// 当前站点生效的图片压缩档位。
+pub fn image_mode(st: &AppState) -> ImageMode {
+    let s = st.site_opts();
+    effective_image_mode(&s.get_or("media_image_mode", ""), s.bool("media_micro_lossy", false))
+}
+
+/// 旧布尔选项的兼容值（有损档位为 1，否则 0）。
+pub fn legacy_micro_flag(mode: ImageMode) -> &'static str {
+    if mode.is_lossy() { "1" } else { "0" }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaVariant {
     pub fmt: String,
@@ -596,10 +666,10 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
                     }
                 }
             };
-            // 尺寸档位：仅生成严格小于原宽的档位
-            // 微损压缩：非 JPEG 档位改为有损 WebP（`media.webp_quality`，默认 80）——
-            // 0.9.22 及之前走 image facade 的 WebP 无损编码，640 宽档也能到 500KB。
+            // 尺寸档位：仅生成严格小于原宽的档位（按当前图片压缩档位编码；原图档不生成）。
+            // 档位统一策略：原图跳过；无损→WebP 无损；Q90/Q80→有损 WebP q90/q80。
             let mut variants: Vec<MediaVariant> = Vec::new();
+            let imode = image_mode(st);
             let variant_fmt = if mime == "image/jpeg" {
                 image::ImageFormat::Jpeg
             } else {
@@ -607,38 +677,39 @@ pub fn process_and_store(st: &AppState, data: &[u8], _author_id: i64, max_upload
             };
             let variant_ext = if mime == "image/jpeg" { "jpg" } else { "webp" };
             let variant_fmt_name = if mime == "image/jpeg" { "jpeg" } else { "webp" };
-            let webp_q = st.cfg.media.webp_quality.clamp(1, 100);
-            let micro = st.site_opts().bool("media_micro_lossy", false);
-            for &tw in SIZES {
-                if tw >= w {
-                    continue;
-                }
-                let th = ((h as u64 * tw as u64) / (w as u64)).max(1) as u32;
-                let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
-                let buf = if variant_fmt == image::ImageFormat::WebP && micro {
-                    match encode_webp_lossy(&resized, webp_q) {
-                        Ok(b) => b,
-                        Err(_) => continue,
+            // 原图档位：不生成任何压缩档位；无损/有损档位按当前模式编码。
+            if imode != ImageMode::Original {
+                for &tw in SIZES {
+                    if tw >= w {
+                        continue;
                     }
-                } else {
-                    match encode(&resized, variant_fmt) {
-                        Ok(b) => b,
-                        Err(_) => continue,
+                    let th = ((h as u64 * tw as u64) / (w as u64)).max(1) as u32;
+                    let resized = img.resize_exact(tw, th, image::imageops::FilterType::Triangle);
+                    let buf = if variant_fmt == image::ImageFormat::WebP && imode.is_lossy() {
+                        match encode_webp_lossy(&resized, imode.quality().unwrap_or(80)) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        }
+                    } else {
+                        match encode(&resized, variant_fmt) {
+                            Ok(b) => b,
+                            Err(_) => continue,
+                        }
+                    };
+                    let rel = format!("{dir_rel}/{sha16}-{tw}.{variant_ext}");
+                    let abs = st.media_dir.join(&rel);
+                    // 变体原子写（审计 #4）：半截变体文件不会被误引；失败仍跳过该档位（与其余档位独立）。
+                    if let Err(e) = atomic_write(&abs, &buf) {
+                        tracing::warn!("写入变体失败 {}: {e}", abs.display());
+                        continue;
                     }
-                };
-                let rel = format!("{dir_rel}/{sha16}-{tw}.{variant_ext}");
-                let abs = st.media_dir.join(&rel);
-                // 变体原子写（审计 #4）：半截变体文件不会被误引；失败仍跳过该档位（与其余档位独立）。
-                if let Err(e) = atomic_write(&abs, &buf) {
-                    tracing::warn!("写入变体失败 {}: {e}", abs.display());
-                    continue;
+                    variants.push(MediaVariant {
+                        fmt: variant_fmt_name.to_string(),
+                        w: tw,
+                        path: rel,
+                        bytes: buf.len() as u64,
+                    });
                 }
-                variants.push(MediaVariant {
-                    fmt: variant_fmt_name.to_string(),
-                    w: tw,
-                    path: rel,
-                    bytes: buf.len() as u64,
-                });
             }
             (ext.to_string(), encoded, w, h, variants)
         };
@@ -737,14 +808,30 @@ pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: 
     hmac_sha256_hex(secret.as_bytes(), raw.as_bytes())[..16].to_string()
 }
 
-/// 生成签名派生 URL（B1）。`ml` 取当前站点开关（仅 `fm=webp`）：开=1（微损有损）/关=0（无损）。
+/// 生成签名派生 URL（B1）。编码档位按站点设置 `media_image_mode`：
+/// - `original`：直接返回原图 URL（不走派生）；
+/// - `lossless`：`ml=0`（无损 WebP）；
+/// - `q90` / `q80`：`ml=1`，`q` 分别固定为 90 / 80（覆盖模板传入的默认 q=80）。
 #[allow(clippy::too_many_arguments)]
 pub fn derived_url(st: &AppState, src: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32) -> String {
     let trimmed = src.trim_start_matches('/');
     let rel = trimmed.strip_prefix("media/").unwrap_or(trimmed);
-    let ml = u8::from(fm == "webp" && st.site_opts().bool("media_micro_lossy", false));
-    let sig = derived_sig(&st.cfg.security.secret_key, rel, w, h, mode, anchor, fm, q, ml);
-    format!("/media/derived/{rel}?w={w}&h={h}&mode={mode}&anchor={anchor}&fm={fm}&q={q}&ml={ml}&s={sig}")
+    let imode = image_mode(st);
+    if imode == ImageMode::Original {
+        return format!("/media/{rel}");
+    }
+    let (ml, q_eff) = if fm == "webp" {
+        match imode {
+            ImageMode::Lossless => (0u8, q),
+            ImageMode::Q90 => (1u8, 90u32),
+            ImageMode::Q80 => (1u8, 80u32),
+            ImageMode::Original => unreachable!(),
+        }
+    } else {
+        (0u8, q)
+    };
+    let sig = derived_sig(&st.cfg.security.secret_key, rel, w, h, mode, anchor, fm, q_eff, ml);
+    format!("/media/derived/{rel}?w={w}&h={h}&mode={mode}&anchor={anchor}&fm={fm}&q={q_eff}&ml={ml}&s={sig}")
 }
 
 /// 派生输出扩展名与 MIME。
@@ -940,12 +1027,13 @@ fn attr_val<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     attr_span(tag, name).map(|(s, e)| &tag[s..e])
 }
 
-/// 微损压缩（正文图）：把正文 HTML 里站内 `/media/<rel>` 的 `<img src>` 改写为签名派生 URL
-/// （`fm=webp&q=<q>`，`w/h` 取原图尺寸 `fit`；不改尺寸，只换成有损 WebP 编码）。
+/// 图片压缩（正文图）：把正文 HTML 里站内 `/media/<rel>` 的 `<img src>` 按当前档位改写为签名派生 URL
+/// （`fm=webp`、`w/h` 取原图尺寸 `fit`，不改尺寸，只换编码）。
+/// 档位：`original` 不改写；`lossless` 仅改写 PNG（JPEG/WebP 保留原图，避免无损重编码更大）；`q90`/`q80` 改写全部非 SVG/GIF 图。
 /// 跳过：已在 `/media/derived/` 下的、SVG / GIF（不重编码）、外链、拿不到宽高的图。
 pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
-    // 微损压缩开关（站点设置 `media_micro_lossy`，默认关）：关 → 不改写，正文图保持原 URL / 原编码。
-    if !st.site_opts().bool("media_micro_lossy", false) {
+    let imode = image_mode(st);
+    if imode == ImageMode::Original {
         return html.to_string();
     }
     if !html.contains("<img") || !html.contains("/media/") {
@@ -957,7 +1045,7 @@ pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
         if html[i..].starts_with("<img") {
             if let Some(gt) = html[i..].find('>') {
                 let tag = &html[i..i + gt + 1];
-                match rewrite_one_img(st, tag, q).await {
+                match rewrite_one_img(st, tag, q, imode).await {
                     Some(new_tag) => out.push_str(&new_tag),
                     None => out.push_str(tag),
                 }
@@ -972,7 +1060,7 @@ pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
     out
 }
 
-async fn rewrite_one_img(st: &AppState, tag: &str, q: u32) -> Option<String> {
+async fn rewrite_one_img(st: &AppState, tag: &str, q: u32, imode: ImageMode) -> Option<String> {
     let (vs, ve) = attr_span(tag, "src")?;
     let src_owned = tag[vs..ve].replace("&amp;", "&");
     let pos = src_owned.find("/media/")?;
@@ -983,6 +1071,10 @@ async fn rewrite_one_img(st: &AppState, tag: &str, q: u32) -> Option<String> {
     let rel = rest.split(['?', '#']).next().unwrap_or(rest);
     let rel_lower = rel.to_ascii_lowercase();
     if rel.is_empty() || rel_lower.ends_with(".svg") || rel_lower.ends_with(".gif") {
+        return None;
+    }
+    // 无损档只压缩 PNG：JPEG/WebP 重编码为无损 WebP 通常反而变大。
+    if imode == ImageMode::Lossless && !rel_lower.ends_with(".png") {
         return None;
     }
     // 宽高优先用 <img> 的 width/height（保存时已按媒体库尺寸补），缺失再回查 media 表。
@@ -1032,6 +1124,26 @@ mod tests {
         assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
         assert_eq!(sniff_mime(b"\0\0\0\x18ftypavif"), Some("image/avif"));
         assert_eq!(sniff_mime(b"hello world!"), None);
+    }
+
+    #[test]
+    fn image_mode_parse_and_effective() {
+        assert_eq!(ImageMode::parse("original"), Some(ImageMode::Original));
+        assert_eq!(ImageMode::parse("lossless"), Some(ImageMode::Lossless));
+        assert_eq!(ImageMode::parse("Q90"), Some(ImageMode::Q90));
+        assert_eq!(ImageMode::parse("q80"), Some(ImageMode::Q80));
+        assert_eq!(ImageMode::parse("bogus"), None);
+        assert_eq!(ImageMode::Q90.quality(), Some(90));
+        assert_eq!(ImageMode::Q80.quality(), Some(80));
+        assert_eq!(ImageMode::Lossless.quality(), None);
+        assert!(ImageMode::Q90.is_lossy() && !ImageMode::Original.is_lossy());
+        // 新选项缺失/非法时回退旧布尔键：旧开=Q80，旧关=Lossless
+        assert_eq!(effective_image_mode("", true), ImageMode::Q80);
+        assert_eq!(effective_image_mode("", false), ImageMode::Lossless);
+        assert_eq!(effective_image_mode("q90", true), ImageMode::Q90);
+        assert_eq!(effective_image_mode("garbage", true), ImageMode::Q80);
+        assert_eq!(legacy_micro_flag(ImageMode::Q90), "1");
+        assert_eq!(legacy_micro_flag(ImageMode::Original), "0");
     }
 
     #[test]

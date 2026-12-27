@@ -5741,3 +5741,9 @@ input.q {
 .media-item details > summary:hover {
   color: var(--accent);
 }
+
+/* 图片压缩档位说明列表 */
+.media-mode-help{display:grid;gap:6px}
+.media-mode-help p{margin:0}
+.media-mode-help ul{margin:0;padding-left:1.15em;display:grid;gap:4px;list-style:disc}
+.media-mode-help li{line-height:1.6}
