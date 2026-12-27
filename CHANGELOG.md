@@ -2,7 +2,7 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
-## [Unreleased]
+## [0.9.28] - 2026-12-27
 
 **站点设置：图片压缩档位列出四档（原图 / 无损 / Q90 / Q80）并说明压缩比与效果**
 

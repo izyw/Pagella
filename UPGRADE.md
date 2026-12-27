@@ -30,6 +30,17 @@ Pagella 的版本号遵循语义化版本：`MAJOR.MINOR.PATCH`。数据库结�
 3. 验证：`curl -fsS http://127.0.0.1:8787/healthz`，确认 `version` 为新版本、`status=ok`。
 4. 回滚：换回旧二进制重启；若数据结构有变化，用升级前备份覆盖 `blog.db`（先停服务）。
 
+## 0.9.27 → 0.9.28：图片压缩四档、两步验证二维码与 Paper 2 响应式封面（无数据库迁移，schema 保持 11）
+
+本节对应 0.9.28（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；内含 Paper 2 2.4.3；不改 `config.toml` 结构，旧配置可直接用）。
+
+- **图片压缩档位（新增站点选项 `media_image_mode`）**：后台「设置 → 媒体与图片」由原来的「微损压缩开关」改为四档下拉——`original`（原图，不派生、不上传档位、正文不改写）、`lossless`（无损 WebP：封面派生 + 正文 PNG 无损；JPEG/WebP 正文保留原图）、`q90`（有损 WebP q90）、`q80`（有损 WebP q80，即原微损压缩），页面直接列出各档压缩比参考与画质效果。新站点默认 `lossless`（等价旧开关默认关）；旧 `media_micro_lossy` 选项保留兼容：原本开启（`1`）的站点升级后自动继续为 Q80，关闭（`0`）为 `lossless`；`/api/v1/options` 仍接受旧键并双向同步，也可直接读写上述新键。切换档位会自动重建静态页，但不会清 Cloudflare 缓存或旧派生文件（旧派生文件可留作切回时命中）。
+- **Paper 2 2.4.3 封面响应式选图**：卡片封面 `srcset` 为 320/480/640/720w、文章页封面 480/640/768/960w，`sizes` 按容器断点计算（桌面卡片最低 640w 保持清晰、移动端保留小档省流量）；`preload` 的 `imagesrcset`/`imagesizes` 与 `<img>` 对齐；`original` 档或 SVG 封面（`image()` 返回 `derived:false`）不输出 `srcset/sizes`，只预加载单个原图 URL。
+- **后台两步验证绑定页**：待绑定状态直接显示纯内联 SVG 二维码（`otpauth://`），用验证器 App 扫码即可；原手动输入密钥与 otpauth 链接保留；同时修复 otpauth 长串撑出横向滚动条。
+- **裸机 Nginx 片段与 TLS/QUIC 细节**：`deploy/native/install.sh` 生成的模板改为 include 版本自适应片段（`listen 443 ssl; http2 on;` 兼容 Nginx 1.25.1+、Brotli、HTTP/3、`quic_gso`、OpenSSL 后量子混合组 `X25519MLKEM768` 可用时启用）；无数据库或配置字段变更。用旧安装脚本装好的机器升级 0.9.28 可按常规替换二进制即可（无需重跑 `install.sh`；如需这些新片段，再执行 `sudo bash deploy/native/install.sh --domain <域名> --reconfigure` 并按原流程补回自定义 CF AOP 配置）。
+- **升级步骤**：① 备份：`pagella backup`（容器内 `docker compose exec -T app pagella backup`）；② 裸机：下载 0.9.28 包后替换 `/opt/pagella/bin/pagella` 并 `systemctl restart pagella`（或重跑 `get-native.sh` / `install.sh`），建议同时把仓库 `themes/paper2`、`themes/default` 同步到 `/opt/pagella/resources/themes/` 后 `pagella theme check paper2`；Docker：把 `.env` 的 `PAGELLA_IMAGE` 改为 `izyw/pagella:0.9.28` 后 `docker compose pull app && docker compose up -d app`；③ 验证 `curl -fsS http://127.0.0.1:8787/healthz` 的 `version` 为 `0.9.28`、`schema` 仍为 `11`；④ 执行 `pagella cache rebuild` 重建静态页；⑤ 若站点在 Cloudflare 后，清一次缓存让访客拿到新 HTML 与新主题资源；⑥ 打开后台「设置 → 媒体与图片」确认四档下拉与说明正常，原 Q80 站点应选中「有损 Q80」；打开两步验证绑定页确认二维码显示。
+- **回退**：裸机换回 0.9.27 二进制并重启（数据库 schema 未变，可直接回退）；Docker 把 `PAGELLA_IMAGE` 改回 `izyw/pagella:0.9.27` 后 `docker compose up -d app`。回退后旧版只识别 `media_micro_lossy`：0.9.28 保存 Q90/Q80 时已同步旧键为 `1`（旧版按 Q80 处理）、原图/无损同步为 `0`（旧版按无损处理），无需改数据。
+
 ## 0.9.26 → 0.9.27：裸机安装自动启用 Brotli 与 HTTP/3（无数据库迁移，schema 保持 11）
 
 本节对应 0.9.27（**无数据库迁移**：schema 仍为 **11**；公开 API / 主题接口 1 / 插件接口 1 兼容；仅安装脚本、Nginx 模板与文档变化，Rust 程序行为不变）。
