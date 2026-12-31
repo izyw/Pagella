@@ -317,7 +317,7 @@ docker compose up -d app
 
 主题就是 `resources/themes/<名称>/` 里一个文件夹：一个 `theme.toml`，加一些 MiniJinja 模板和静态资源。`theme.toml` 里定义的 settings 会自动变成后台的设置项；主题能继承，子主题只放和父主题不一样的文件。打包成 zip 能直接从后台上传，`pagella theme new` 能生成脚手架。
 
-插件放 `resources/plugins/<id>/`，用 `plugin.toml` 声明要挂哪些钩子。内置四个：`read-count`、`comment-notify`、`code-copy`、`comment-guard`，跟 Pagella 在同一个进程里跑，默认都不启用，不能删除；在后台插件页或者 `pagella plugin enable <id>` 启用。
+插件放 `resources/plugins/<id>/`，用 `plugin.toml` 声明要挂哪些钩子。内置五个：`read-count`、`comment-notify`、`code-copy`、`comment-guard`、`backup-mail`（每日定时把数据库 / 媒体 / 程序备份打包分卷，经 SMTP 发到指定邮箱），跟 Pagella 在同一个进程里跑，默认都不启用，不能删除；在后台插件页或者 `pagella plugin enable <id>` 启用。
 
 第三方插件是外部进程，Python、Node.js、PHP、Shell 或者任何可执行文件都能写。清单里写 `stream = true` 就起常驻工作进程复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），还能在请求处理时回调宿主的 KV、HTTP、邮件接口；不写就还是老样子，钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000 ms，连续失败会熔断，不再往下调。进程插件没有沙箱，权限和普通程序一样，只装信得过的。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好，执行引擎还没接上。
 

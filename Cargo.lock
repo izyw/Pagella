@@ -2257,11 +2257,15 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "zip",
 ]
 
 [[package]]
 name = "pagella-plugin-sdk"
 version = "0.9.28"
+dependencies = [
+ "pagella-core",
+]
 
 [[package]]
 name = "pagella-render"

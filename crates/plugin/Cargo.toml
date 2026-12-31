@@ -22,3 +22,4 @@ sqlx = { workspace = true }
 tokio = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
+zip = { workspace = true }

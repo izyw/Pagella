@@ -170,6 +170,7 @@ pub(crate) async fn plugin_admin_ext(a: &mut Actx, id: &str, rest: &[&str]) -> R
         "query": query,
         "body": String::from_utf8_lossy(&a.body).to_string(),
         "user_id": a.uid(),
+        "csrf": a.csrf,
     })
     .to_string();
     let Some(out) = a.st.plugins.admin_page(id, &a.st.db, &input).await else {
@@ -260,9 +261,19 @@ pub(crate) async fn plugin_detail_page(a: &Actx, id: &str) -> Response {
     // admin.page 扩展片段
     let admin_html = if p.hooks.iter().any(|h| h == "admin.page") {
         if p.enabled && p.runnable {
+            // 与 /admin/ext/<id>/ 同构的入参（含当前会话 CSRF 令牌，便于扩展页自带表单）
+            let card_input = json!({
+                "method": "GET",
+                "path": "",
+                "query": {},
+                "body": "",
+                "user_id": a.uid(),
+                "csrf": a.csrf,
+            })
+            .to_string();
             a.st
                 .plugins
-                .admin_page(&p.id, &a.st.db, "")
+                .admin_page(&p.id, &a.st.db, &card_input)
                 .await
                 .unwrap_or_else(|| "<p class=\"hint\">插件未返回内容。</p>".to_string())
         } else {

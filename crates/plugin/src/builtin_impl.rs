@@ -212,6 +212,7 @@ pub fn builtin_handler(id: &str) -> Option<Arc<dyn NativePlugin>> {
         "comment-notify" => Some(Arc::new(CommentNotify)),
         "code-copy" => Some(Arc::new(CodeCopy)),
         "comment-guard" => Some(Arc::new(comment_guard::CommentGuard)),
+        "backup-mail" => Some(Arc::new(backup_mail::BackupMail)),
         _ => None,
     }
 }

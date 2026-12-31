@@ -6,7 +6,7 @@
 
 | 后端 | 适用对象 | 入口 | 单次超时 |
 | --- | --- | --- | --- |
-| 原生内置 `native` | `resources/plugins/` 下的内置插件（read-count / comment-notify / code-copy / comment-guard） | Rust 代码，`entry = ""` | 50ms |
+| 原生内置 `native` | `resources/plugins/` 下的内置插件（read-count / comment-notify / code-copy / comment-guard / backup-mail） | Rust 代码，`entry = ""` | 50ms |
 | 外部进程 `process`（单次） | 第三方上传的插件，任意语言；清单不写 `stream` 或 `stream = false` | `entry` 指向 `.py` / `.js` / `.php` / `.sh` / 可执行文件 | 默认 2000ms，清单 `timeout_ms` 可在 100–5000 之间调整 |
 | 外部进程 `process`（常驻） | 同上，清单写 `stream = true` | 同上 | 同上 |
 | WASM 组件 `wasm` | 预留（当前版本未接入 wasmtime） | `runtime = "wasm"` 或 `entry = "*.wasm"` | 插件会被列出但 `runnable = false`，原因写明「WASM」 |
@@ -215,7 +215,7 @@ description = "演示 settings 如何传给插件"
 | `action.media.deleted` | `{media_id, path}` |
 | `action.theme.installed` | `{slug, version, source:"upload"}` |
 | `action.theme.deleted` | `{slug}` |
-| `admin.page` | `{method, path, query, body, user_id}` → `{"status": 200, "content-type": "text/html; charset=utf-8", "body": "<…>"}`，页面挂在 `/admin/ext/<插件 id>/<path>`（需声明 `admin_page` 权限） |
+| `admin.page` | `{method, path, query, body, user_id, csrf}` → `{"status": 200, "content-type": "text/html; charset=utf-8", "body": "<…>"}`，页面挂在 `/admin/ext/<插件 id>/<path>`（需声明 `admin_page` 权限）；`csrf` 是当前会话的 CSRF 令牌，插件在此页渲染的表单（POST 到 `/admin/ext/<id>/<path>`）须带隐藏字段 `csrf_token`（值即 `csrf`），宿主后台中间件统一校验 |
 | `lifecycle.activate` / `lifecycle.deactivate` | `{"plugin_id": "…"}`（后台启用/停用时触发） |
 | `action.cron.task` | `{name, registered: true\|false, payload, due_at, interval_sec}`（`plugin_tasks` 到期触发；需 `cron` 权限；注册任务名带 `reg:` 前缀） |
 | `api.route` | `{method, path, query, body, user: {id, name, role}}`（`/api/v1/ext/<plugin_id>/<path>` 转发；需 `api` 权限；输出直接作为 JSON 响应体，或 `{status, body}` 自定义状态码） |
@@ -319,8 +319,11 @@ description = "演示 settings 如何传给插件"
 | `comment-notify` | `action.comment.created` | `mail` | 新评论通知：写站内 outbox 与日志 |
 | `code-copy` | `filter.content`、`filter.head`、`filter.footer` | `assets` | 代码块一键复制（注入 `assets/code-copy.css` / `code-copy.js`） |
 | `comment-guard` | `filter.comment`、`admin.page` | `kv`、`admin_page` | 评论广告过滤（类似 Akismet / SmartSpam）：链接数、短链域名、关键词变体、手机号、灌水五类规则；可拒绝或转待审；后台扩展页看拦截统计与最近记录 |
+| `backup-mail` | `action.cron.daily`、`admin.page` | `cron`、`admin_page`、`kv`、`mail` | 每日定时把站点备份（数据库一致性快照、媒体 `var/media` 与程序文件 `bin/config/resources`）打包为若干独立可解压的 zip 分卷，经 SMTP（`config.toml [mail]`）作为附件发送到指定邮箱；后台扩展页查看最近记录并手动「立即备份并发送」 |
 
 启用内置 `comment-guard`：后台「插件」页找到「评论广告过滤（comment-guard）」点「启用」，或命令行 `pagella plugin enable comment-guard`（重启服务后生效）。规则与关键词在插件详情页设置；命中统计用原子自增写入插件 KV，并发下不丢计数；「最近记录」列表在极高并发下可能少记一条（不影响拦截与计数）。
+
+启用内置 `backup-mail`：后台「插件」页找到「备份邮件（backup-mail）」点「启用」，或命令行 `pagella plugin enable backup-mail`（重启服务后生效）。在插件详情页把「收件邮箱」填成目标邮箱（留空发给管理员邮箱），按需调整「每个分卷的上限（MB）」（默认 12）与三项备份开关（数据库 / 媒体 / 程序）。发信使用 `config.toml` 的 `[mail]` SMTP 配置——需先填好 `smtp_host` 等，否则任务直接失败并在「最近记录」里写明原因。每天站点时区 03:00 后自动执行一次（`action.cron.daily`），也可在扩展页点「立即备份并发送」（表单自带 CSRF 字段 `csrf_token`）。备份按文件原始大小分卷，每卷是一个可独立解压的 zip，单个超限文件独占一卷；每卷一封邮件、一个 `pagella-backup-<日期>-pN-ofM.zip` 附件。各卷只作为邮件附件发出、不在服务器留副本；结果（最近 10 次）存在插件 KV 并显示在扩展页。备份包含 `config.toml`（含 SMTP 密码与密钥），请确保收件邮箱可信。
 
 ## 6. 示例
 

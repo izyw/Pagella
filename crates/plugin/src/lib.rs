@@ -13,6 +13,7 @@
 //! `runtime = "wasm"` 或 `entry` 为 `.wasm` 的插件会被列出但标记 `runnable=false`
 //! （WASM 组件运行时尚未接入）。
 
+pub mod backup_mail;
 pub mod comment_guard;
 pub mod ext;
 pub mod httpc;
@@ -268,6 +269,21 @@ impl HostApi for HostCtx {
 
     fn has_cap(&self, cap: &str) -> bool {
         self.caps.contains(cap)
+    }
+
+    fn data_dir(&self) -> std::path::PathBuf {
+        self.data_dir.clone()
+    }
+
+    fn db(&self) -> Option<Db> {
+        Some(self.db.clone())
+    }
+
+    fn mail_config(&self) -> Option<MailConfig> {
+        if !self.caps.contains("mail") {
+            return None;
+        }
+        self.mail.clone()
     }
 }
 

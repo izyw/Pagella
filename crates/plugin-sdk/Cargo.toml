@@ -8,3 +8,4 @@ repository.workspace = true
 description = "Pagella 插件 SDK：钩子名、权限枚举、原生插件宿主契约（与 wit/pagella-plugin.wit 对应）"
 
 [dependencies]
+pagella-core = { path = "../core" }

@@ -190,6 +190,20 @@ pub trait HostApi: Send + Sync {
     fn extended<'a>(&'a self, _op: &'a str, _args_json: &'a str) -> BoxFut<'a, Result<String, String>> {
         Box::pin(async move { Err("宿主未实现扩展回调".to_string()) })
     }
+    /// 宿主数据目录（`var/`：数据库、媒体、缓存与静态页所在）。仅内置原生插件实现；
+    /// 外部进程插件不支持（恒为空路径），进程插件请用 `PAGELLA_PLUGIN_DIR` 定位自身目录。
+    fn data_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::new()
+    }
+    /// 宿主数据库句柄（可脱离本次钩子调用继续持有，供内置原生插件做一致性备份等长任务）。
+    /// 进程插件不支持，恒为 None。
+    fn db(&self) -> Option<pagella_core::db::Db> {
+        None
+    }
+    /// 宿主 SMTP 配置（`config.toml` 的 `[mail]`）。仅内置原生插件实现；未声明 `mail` 权限时为 None。
+    fn mail_config(&self) -> Option<pagella_core::config::MailConfig> {
+        None
+    }
 }
 
 /// 原生插件契约：对应 WIT `interface handler { call(hook, input) -> result<option<string>, string> }`。

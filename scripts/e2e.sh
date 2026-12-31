@@ -65,6 +65,7 @@ BASE="http://127.0.0.1:$PORT"
 SERVER_PID=""
 cleanup() {
   if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; fi
+  if [ -n "${MOCK_PID:-}" ]; then kill "$MOCK_PID" 2>/dev/null || true; fi
   if [ "${PAGELLA_E2E_KEEP:-0}" = "1" ]; then echo "保留临时目录：$TMP"; else rm -rf "$TMP"; fi
 }
 trap cleanup EXIT
@@ -89,6 +90,17 @@ else
 fi
 
 echo "[2/3] 启动 serve（127.0.0.1:$PORT）"
+# 备份邮件插件（backup-mail）的 e2e：本机起一个极简 SMTP 收信桩，serve 用环境变量把 [mail] 指过去。
+# 没有 python 时跳过该测试段（与其它 python 相关断言一样）。
+MOCK_PID=""
+SMTP_PORT=$((PORT + 1000))
+PY_SMTP=""
+if command -v python3 >/dev/null 2>&1; then PY_SMTP=python3; elif command -v python >/dev/null 2>&1; then PY_SMTP=python; fi
+if [ -n "$PY_SMTP" ]; then
+  "$PY_SMTP" "$ROOT/scripts/mock-smtp.py" "$SMTP_PORT" "$TMP/smtp" > "$TMP/mock-smtp.log" 2>&1 &
+  MOCK_PID=$!
+fi
+PAGELLA__MAIL__SMTP_HOST=127.0.0.1 PAGELLA__MAIL__SMTP_PORT="$SMTP_PORT" PAGELLA__MAIL__TLS=none PAGELLA__MAIL__FROM="backup@example.test" \
 "$BIN" --config "$TMP/config.toml" serve --bind "127.0.0.1:$PORT" > "$TMP/serve.log" 2>&1 &
 SERVER_PID=$!
 UP=0
@@ -1379,6 +1391,62 @@ need "评论列表每页条数下拉选中 10 条/页" "$(body)" '<option value=
 C=$(api GET "/admin/posts?per_page=10&status=draft" -b "$JAR")
 need "文章列表 per_page 与状态筛选共存" "$(body)" 'name="per_page" data-auto-submit'
 need "文章列表 per_page 保留 hidden status" "$(body)" 'type="hidden" name="status" value="draft"'
+
+echo "[备份邮件插件 backup-mail：备份打包 + SMTP 附件]"
+if [ -z "${PY_SMTP:-}" ]; then
+  skip "无 python，跳过 backup-mail 邮件附件断言"
+else
+  # 前面的评论通知测试也可能往本机 SMTP 桩里发过邮件；先清空，只等备份邮件
+  rm -f "$TMP"/smtp/msg-*.eml 2>/dev/null || true
+  OUT=$("$BIN" --config "$TMP/config.toml" plugin list 2>&1)
+  BM_LINE=$(printf '%s\n' "$OUT" | grep -F 'backup-mail' | head -1)
+  need "plugin list 含 backup-mail 且标为内置原生" "$BM_LINE" "内置原生"
+  C=$(api POST /admin/plugins/backup-mail/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "启用 backup-mail → 303" "$C" "303"
+  C=$(api GET /admin/plugins/backup-mail -b "$JAR")
+  need "backup-mail 详情页 → 200" "$C" "200"
+  need "扩展页含立即备份按钮" "$(body)" "立即备份并发送"
+  need "扩展页表单自带 CSRF 隐藏字段" "$(body)" 'name="csrf_token"'
+  C=$(api POST /admin/plugins/backup-mail/settings/save -b "$JAR" \
+    --data-urlencode "csrf_token=$TOK" \
+    --data-urlencode "s_to=backup@example.test" \
+    --data-urlencode "s_max_vol_mb=12" \
+    --data-urlencode "s_include_db=1" \
+    --data-urlencode "s_include_media=1" \
+    --data-urlencode "s_include_program=1")
+  need "保存 backup-mail 设置 → 303" "$C" "303"
+  C=$(api GET /admin/plugins/backup-mail -b "$JAR")
+  need "保存后详情页显示收件邮箱" "$(body)" "backup@example.test"
+  C=$(api POST /admin/ext/backup-mail/run -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "POST /admin/ext/backup-mail/run → 303" "$C" "303"
+  MSG=""
+  for _ in $(seq 1 60); do
+    MSG=$(ls "$TMP"/smtp/msg-*.eml 2>/dev/null | head -1)
+    if [ -n "$MSG" ] && [ -s "$MSG" ]; then break; fi
+    MSG=""
+    sleep 0.5
+  done
+  if [ -n "$MSG" ]; then
+    ok "本机 mock SMTP 收到备份邮件（$(wc -c < "$MSG" | tr -d ' ') 字节）"
+    need "备份邮件为 multipart/mixed" "$(cat "$MSG")" "Content-Type: multipart/mixed"
+    if CHK=$("$PY_SMTP" "$ROOT/scripts/check-backup-eml.py" "$MSG" 2>&1); then
+      ok "备份附件为合法 zip 且含 db/blog.db 与 program/resources/（$CHK）"
+    else
+      bad "备份附件校验失败：$CHK"
+    fi
+  else
+    bad "30 秒后 mock SMTP 仍未收到备份邮件"
+  fi
+  REC_OK=0
+  for _ in $(seq 1 30); do
+    C=$(api GET /admin/plugins/backup-mail -b "$JAR")
+    if [[ "$(body)" == *"成功"* ]]; then REC_OK=1; break; fi
+    sleep 0.5
+  done
+  [ "$REC_OK" = 1 ] && ok "详情页最近记录显示成功" || bad "详情页未显示成功记录"
+  C=$(api POST /admin/plugins/backup-mail/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
+  need "停用 backup-mail → 303" "$C" "303"
+fi
 
 # PJAX URL 分类回归：直接从两主题 theme.js / theme.min.js 提取 pjaxUsable 行为断言
 # （CI runner 自带 node；本地无 node 时跳过，不误报失败）

@@ -2,6 +2,17 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循语义化版本。
 
+## [Unreleased]
+
+**新增内置插件 `backup-mail`（备份邮件）：每日定时把站点备份发送到指定邮箱**
+
+- **每日备份**：启用后每天站点时区 03:00 之后自动执行一次（`action.cron.daily` + `cron` 权限），把站点备份打包为若干**独立可解压**的 zip 分卷，经 SMTP 作为附件发送到插件设置里的收件邮箱（留空发给管理员邮箱）；后台扩展页可查看最近 10 次记录并点「立即备份并发送」。原生内置（Rust，进程内），与其它内置插件一样默认不启用、不可删除。
+- **备份范围**：数据库（`VACUUM INTO` 一致性快照，zip 内 `db/blog.db`）、媒体（`var/media`）、程序文件（安装根 `bin/`、`config/`、`resources/`）。不包含可重建的静态页、派生图（`derived`）、缓存、证书与 `var/backups` 旧快照。插件设置可分别开关三项、调整「每个分卷的上限（MB）」（默认 12，范围 1–50）。
+- **分卷与压缩**：按文件原始字节之和分卷（单个超限的文件独占一卷），已压缩格式（jpg/png/webp/mp4/zip…）用 zip Stored 直存，其余 Deflate；同一时刻只允许一个备份任务（进程级单飞闸）。每卷一封邮件（`[站点名] 站点备份 YYYY-MM-DD（i/n）`），附件 base64 放进 `multipart/mixed`，正文列本卷文件、备份范围与恢复步骤。
+- **SMTP 附件发信（core）**：`crates/core/src/mail.rs` 新增 `Attachment`、`write_multipart_file`（流式写 base64 附件，不整封进内存）、`curl_config_timeout`（可配 curl `max-time`）与 `send_with_attachments(cfg, to, subject, body, attachments, max_time_secs)`；复用 `config.toml [mail]` 的 SMTPS / STARTTLS / 明文配置与系统 curl。
+- **宿主接口**：`pagella-plugin-sdk` 的 `HostApi` 新增仅原生插件实现的 `data_dir()`、`db()`、`mail_config()`（进程插件不受影响）；`admin.page` 入参新增 `csrf`（当前会话 CSRF 令牌），后台插件详情页嵌入的扩展片段与 `/admin/ext/<id>/` 同构传入，便于扩展页自带表单（POST 仍由宿主中间件统一校验 `csrf_token`）。
+- **测试**：`mail::tests::multipart_message_with_attachment`、`timeout_in_curl_config` 与 `backup_mail` 单测（分卷、打包解压校验、设置解析）；e2e 新增本机极简 SMTP 收信桩（`scripts/mock-smtp.py`）、附件校验脚本（`scripts/check-backup-eml.py`）与 backup-mail 全链路断言（启用 → 设置 → 立即备份 → 收到带 zip 附件的邮件 → 记录成功 → 停用）。
+
 ## [0.9.28] - 2026-12-27
 
 **站点设置：图片压缩档位列出四档（原图 / 无损 / Q90 / Q80）并说明压缩比与效果**
