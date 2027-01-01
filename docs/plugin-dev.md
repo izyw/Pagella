@@ -228,7 +228,7 @@ description = "演示 settings 如何传给插件"
 - `assets`：静态资源。内置与用户插件同在 `resources/plugins/<id>/assets/`，通过 `/assets/plugins/<id>/<文件名>` 访问；**仅当插件已启用且声明 `assets` 时**对外提供（带 br/gzip 压缩、ETag、`Cache-Control: public, max-age=3600`）。
 - `admin_page`：`admin.page` 钩子、`/admin/ext/<id>/…` 扩展页，以及后台界面钩子 `filter.admin_head` / `filter.admin_footer` / `filter.admin_menu` / `filter.admin_post_form` / `filter.admin_post_save`；未声明则不触发。
 - `cron`：`action.cron.daily`（每日）、`action.cron.hourly`（每小时）、`action.cron.task`（插件计划任务），以及回调 `task_schedule` / `task_cancel`；未声明则不触发 / 拒绝（与 `admin_page` 同一规则）。
-- `mail`：常驻模式回调 `mail_send`。0.8.1 起宿主内置 SMTP 发信（基于系统 `curl`，SMTPS / STARTTLS）：`config.toml` 的 `[mail] smtp_host` 非空且 `from` 合法时真实投递，发送失败回退写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志；未配置 SMTP 时只写 `outbox`。
+- `mail`：常驻模式回调 `mail_send`。宿主支持 SMTP（基于系统 `curl`，SMTPS / STARTTLS）与 Cloudflare Email Sending REST API（`[mail] provider = "cloudflare"`，需要 `cf_account_id` / `cf_api_token` / `from`）；`mail::is_configured()` 为真时真实投递，发送失败回退写入插件 KV 的 `outbox`（JSONL，保留最近 50 封）并记一条日志；未配置邮件通道时只写 `outbox`。
 - `content`：只读查询回调 `query_posts` / `get_post` / `list_terms` / `get_user`（只返回已发布的公开内容，列表不含正文大字段）。
 - `content_write`：写入内容自定义字段回调 `post_fields_set`（只改 `fields`，不改状态、模板、缓存与 `modified_at`）。
 - `api`：开放插件自有 JSON API：`/api/v1/ext/<plugin_id>/<path>` 与 `api.route` 钩子。
@@ -319,11 +319,11 @@ description = "演示 settings 如何传给插件"
 | `comment-notify` | `action.comment.created` | `mail` | 新评论通知：写站内 outbox 与日志 |
 | `code-copy` | `filter.content`、`filter.head`、`filter.footer` | `assets` | 代码块一键复制（注入 `assets/code-copy.css` / `code-copy.js`） |
 | `comment-guard` | `filter.comment`、`admin.page` | `kv`、`admin_page` | 评论广告过滤（类似 Akismet / SmartSpam）：链接数、短链域名、关键词变体、手机号、灌水五类规则；可拒绝或转待审；后台扩展页看拦截统计与最近记录 |
-| `backup-mail` | `action.cron.daily`、`admin.page` | `cron`、`admin_page`、`kv`、`mail` | 每日定时把站点备份（数据库一致性快照、媒体 `var/media` 与程序文件 `bin/config/resources`）打包为若干独立可解压的 zip 分卷，经 SMTP（`config.toml [mail]`）作为附件发送到指定邮箱；后台扩展页查看最近记录并手动「立即备份并发送」 |
+| `backup-mail` | `action.cron.daily`、`admin.page` | `cron`、`admin_page`、`kv`、`mail` | 每日定时把站点备份（数据库一致性快照、媒体 `var/media` 与程序文件 `bin/config/resources`）打包为若干独立可解压的 zip 分卷，先保存本机 `var/backups/backup-mail/`（按 `keep_runs` 保留最近 N 次），再经 Cloudflare Email Sending 或 SMTP 作为附件发送到指定邮箱；未配置邮件通道时只保存本机备份；后台扩展页查看最近记录并手动「立即备份并发送」 |
 
 启用内置 `comment-guard`：后台「插件」页找到「评论广告过滤（comment-guard）」点「启用」，或命令行 `pagella plugin enable comment-guard`（重启服务后生效）。规则与关键词在插件详情页设置；命中统计用原子自增写入插件 KV，并发下不丢计数；「最近记录」列表在极高并发下可能少记一条（不影响拦截与计数）。
 
-启用内置 `backup-mail`：后台「插件」页找到「备份邮件（backup-mail）」点「启用」，或命令行 `pagella plugin enable backup-mail`（重启服务后生效）。在插件详情页把「收件邮箱」填成目标邮箱（留空发给管理员邮箱），按需调整「每个分卷的上限（MB）」（默认 12）与三项备份开关（数据库 / 媒体 / 程序）。发信使用 `config.toml` 的 `[mail]` SMTP 配置——需先填好 `smtp_host` 等，否则任务直接失败并在「最近记录」里写明原因。每天站点时区 03:00 后自动执行一次（`action.cron.daily`），也可在扩展页点「立即备份并发送」（表单自带 CSRF 字段 `csrf_token`）。备份按文件原始大小分卷，每卷是一个可独立解压的 zip，单个超限文件独占一卷；每卷一封邮件、一个 `pagella-backup-<日期>-pN-ofM.zip` 附件。各卷只作为邮件附件发出、不在服务器留副本；结果（最近 10 次）存在插件 KV 并显示在扩展页。备份包含 `config.toml`（含 SMTP 密码与密钥），请确保收件邮箱可信。
+启用内置 `backup-mail`：后台「插件」页找到「备份邮件（backup-mail）」点「启用」，或命令行 `pagella plugin enable backup-mail`（重启服务后生效）。在插件详情页把「收件邮箱」填成目标邮箱（留空发给管理员邮箱），按需调整「每个分卷的上限（MB）」（默认 12，范围 1–16）、「本机保留最近几次备份」（默认 3，范围 1–30）与三项备份开关（数据库 / 媒体 / 程序）。邮件通道使用 `config.toml` 的 `[mail]`：推荐 `provider = "cloudflare"` + `cf_account_id` + `cf_api_token` + `from`（Cloudflare Email Sending REST API，无需 SMTP 服务器；也可保留旧版 SMTP 配置）；未配置邮件通道或收件人为空时只保存本机备份，不再失败。每天站点时区 03:00 后自动执行一次（`action.cron.daily`），也可在扩展页点「立即备份并发送」（表单自带 CSRF 字段 `csrf_token`）。备份按文件原始大小分卷，每卷是一个可独立解压的 zip，单个超限文件独占一卷；分卷先保存到 `<data_dir>/backups/backup-mail/<时间戳>/`（目录 0700、文件 0600），随后每卷一封邮件（`pagella-backup-<日期>-pN-ofM.zip` 附件）；更旧的本机备份按 `keep_runs` 自动清理。结果（最近 10 次，含 `local_dir` 与 `mail_sent`）存在插件 KV 并显示在扩展页。备份包含 `config.toml`（含邮件/Cloudflare Token 与密钥），请确保本机权限与收件邮箱可信。
 
 ## 6. 示例
 

@@ -109,12 +109,20 @@ pub struct SecurityConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MailConfig {
+    /// 邮件发送通道：`smtp`（默认，兼容旧配置）或 `cloudflare`（Cloudflare Email Sending REST API，无需 SMTP 服务器）。
+    pub provider: String,
     pub smtp_host: String,
     pub smtp_port: u16,
     pub smtp_user: String,
     pub smtp_pass: String,
     pub from: String,
     pub tls: String,
+    /// Cloudflare 账户 ID（`provider = "cloudflare"` 时必填）。
+    pub cf_account_id: String,
+    /// scoped Cloudflare API Token（需要 Email Sending 发送权限；`provider = "cloudflare"` 时必填）。
+    pub cf_api_token: String,
+    /// Cloudflare API 基地址；留空使用 `https://api.cloudflare.com/client/v4`。
+    pub cf_api_base: String,
     /// 新评论（含待审）时通知管理员（发往第一个可用管理员的邮箱）。
     pub notify_admin: bool,
     /// 回复评论时通知被回复者（其邮箱非空且与回复者不同）。
@@ -205,12 +213,16 @@ impl Default for SecurityConfig {
 impl Default for MailConfig {
     fn default() -> Self {
         Self {
+            provider: "smtp".into(),
             smtp_host: String::new(),
             smtp_port: 465,
             smtp_user: String::new(),
             smtp_pass: String::new(),
             from: String::new(),
             tls: "implicit".into(),
+            cf_account_id: String::new(),
+            cf_api_token: String::new(),
+            cf_api_base: "https://api.cloudflare.com/client/v4".into(),
             notify_admin: true,
             notify_commenter: false,
         }
@@ -397,7 +409,20 @@ pub const KNOWN_KEYS: &[(&str, &[&str])] = &[
     ),
     (
         "mail",
-        &["smtp_host", "smtp_port", "smtp_user", "smtp_pass", "from", "tls", "notify_admin", "notify_commenter"],
+        &[
+            "provider",
+            "smtp_host",
+            "smtp_port",
+            "smtp_user",
+            "smtp_pass",
+            "from",
+            "tls",
+            "cf_account_id",
+            "cf_api_token",
+            "cf_api_base",
+            "notify_admin",
+            "notify_commenter",
+        ],
     ),
     ("market", &["index_url", "public_key"]),
     ("update", &["feed_url", "enabled"]),

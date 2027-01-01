@@ -85,13 +85,23 @@ argon2_max_concurrency = 2
 secret_key = ""
 
 [mail]
+# 邮件通道：smtp（默认，走 SMTP + 系统 curl）或 cloudflare（Cloudflare Email Sending REST API，无需 SMTP 服务器）
+provider = "smtp"
+# ---- provider = "cloudflare" 时必填 ----
+# Cloudflare 账户 ID（32 位 hex）
+cf_account_id = ""
+# scoped API Token，需要 Email Sending 发送权限
+cf_api_token = ""
+# Cloudflare API 基地址，留空默认 https://api.cloudflare.com/client/v4
+cf_api_base = "https://api.cloudflare.com/client/v4"
+# ---- provider = "smtp" 时使用 ----
 # SMTP 服务器；留空时评论通知与密码重置邮件均不外发（密码重置链接直接在页面显示）
 # 发信通过系统 curl 完成（SMTPS / STARTTLS），服务器需安装 curl
 smtp_host = ""
 smtp_port = 465
 smtp_user = ""
 smtp_pass = ""
-# 发件人地址，如 "Pagella <noreply@example.com>"
+# 发件人地址，如 "Pagella <noreply@example.com>"（cloudflare 通道必填）
 from = ""
 # implicit = SMTPS(465)；starttls = 先明文再升级(587)
 tls = "implicit"

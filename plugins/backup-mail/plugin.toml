@@ -3,7 +3,7 @@ name = "备份邮件（backup-mail）"
 version = "0.1.0"
 api = 1
 author = "Pagella"
-description = "每日定时把站点备份（数据库一致性快照、媒体库与程序文件）打包成分卷 zip 附件，经 SMTP 发送到指定邮箱；后台可查看最近记录并手动立即备份。原生内置，默认不启用。"
+description = "每日定时把站点备份（数据库一致性快照、媒体库与程序文件）打包成分卷 zip：先保存在本机 var/backups/backup-mail/（按设置保留最近几次），再通过 Cloudflare Email Sending API 或 SMTP 发到指定邮箱；未配置邮件通道也可本机备份。后台可查看最近记录并手动立即备份。原生内置，默认不启用。"
 entry = ""
 hooks = ["action.cron.daily", "admin.page"]
 capabilities = ["cron", "admin_page", "kv", "mail"]
@@ -13,14 +13,21 @@ key = "to"
 type = "text"
 label = "收件邮箱（多个用英文逗号分隔；留空发给管理员邮箱）"
 default = ""
-description = "每日备份邮件（每卷一封）的收件地址。留空时发给站点管理员账号的邮箱。"
+description = "每日备份邮件的收件地址（留空发给管理员账号邮箱）；未配置邮件通道或留空时只保存本机备份。"
 
 [[settings]]
 key = "max_vol_mb"
 type = "number"
 label = "每个分卷的上限（MB）"
 default = 12
-description = "每卷是一个独立可解压的 zip，按文件原始字节之和凑到不超过该值（单个超大文件独占一卷）。附件 base64 后约膨胀 1/3，建议 12–15；多数邮箱单封上限 25MB。"
+description = "每卷是一个独立可解压的 zip，按文件原始字节之和凑到不超过该值（单个超大文件独占一卷）。附件 base64 后约膨胀 1/3，Cloudflare Email Sending 单封上限 25MiB（本插件上限 16MB，建议 12–15）。"
+
+[[settings]]
+key = "keep_runs"
+type = "number"
+label = "本机保留最近几次备份"
+default = 3
+description = "本机 var/backups/backup-mail/ 下按时间戳保留最近 N 次分卷（1–30，默认 3）；更旧的自动清理。即使不配置邮件通道，本机备份也能独立完成。"
 
 [[settings]]
 key = "include_db"
@@ -41,4 +48,4 @@ key = "include_program"
 type = "bool"
 label = "包含程序文件（bin / config / resources）"
 default = 1
-description = "程序二进制、config.toml 与主题/插件资源。注意 config.toml 含 SMTP 密码与密钥，请确保收件邮箱可信。"
+description = "程序二进制、config.toml 与主题/插件资源。注意 config.toml 含邮件/Cloudflare Token 与密钥，请确保收件邮箱可信。"

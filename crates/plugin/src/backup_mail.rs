@@ -1,4 +1,6 @@
-//! 内置插件 `backup-mail`：每天定时把站点备份（数据库 / 媒体 / 程序文件）打包分卷，并通过 SMTP 发到指定邮箱。
+//! 内置插件 `backup-mail`：每天定时把站点备份（数据库 / 媒体 / 程序文件）打包分卷，
+//! 先保留在本机 `data/backups/backup-mail/<时间戳>/`（按设置保留最近 N 次），
+//! 邮件通道可用时再通过 Cloudflare Email Sending REST API 或 SMTP 发到指定邮箱；未配置邮件通道也能完成本机备份。
 //!
 //! - **触发**：`action.cron.daily`（宿主每天在站点时区 03:00 之后触发一次）与后台扩展页的「立即备份并发送」。
 //!   原生插件单次钩子调用只有 50ms 超时，所以钩子里只做校验并 `tokio::spawn` 后台任务；
@@ -7,8 +9,8 @@
 //!   程序 `<root>/bin`、`<root>/config`、`<root>/resources`。不含可重建的静态页 / 派生图 / 缓存 / 证书。
 //! - **打包**：按文件原始大小分卷（`assign_volumes`），每卷是完整可独立解压的 zip；
 //!   已压缩的媒体（jpg/png/webp…）用 Stored 直接存，避免 deflate 白耗 CPU 且不破坏「原始字节 ≤ 卷上限」的估算。
-//! - **发信**：每卷一封邮件、一个 zip 附件（base64 multipart/mixed，见 [`pagella_core::mail::send_with_attachments`]），
-//!   使用 `config.toml [mail]` 的 SMTP 配置。
+//! - **发信**：每卷一封邮件、一个 zip 附件（Cloudflare Email Sending REST API 或旧版 SMTP，见 [`pagella_core::mail::send_with_attachments`]）；
+//!   未配置邮件通道（或收件人为空）时只保留本机备份，不再让每日任务失败。
 //! - **记录**：结果写入插件 KV（`last` / `history` 最近 10 次），后台扩展页展示。
 
 use std::fs::{self, File};
@@ -17,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use pagella_core::config::MailConfig;
 use pagella_core::db::Db;
-use pagella_core::mail::{send_with_attachments, Attachment};
+use pagella_core::mail::{self, send_with_attachments, Attachment};
 use pagella_core::{repo, util};
 use pagella_plugin_sdk as sdk;
 use pagella_plugin_sdk::{BoxFut, HostApi, NativePlugin};
@@ -29,7 +31,9 @@ const KV_LAST: &str = "last";
 const KV_HISTORY: &str = "history";
 const HISTORY_MAX: usize = 10;
 const DEFAULT_VOL_MB: u64 = 12;
-const MAX_VOL_MB: u64 = 50;
+const MAX_VOL_MB: u64 = 16;
+const DEFAULT_KEEP_RUNS: u64 = 3;
+const MAX_KEEP_RUNS: u64 = 30;
 
 /// 单飞闸：同一时刻只允许一个备份任务（cron 与手动可能相撞）。
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -52,6 +56,7 @@ fn plog(data_dir: &Path, level: &str, msg: &str) {
 struct JobSettings {
     to: Vec<String>,
     max_vol_bytes: u64,
+    keep_runs: usize,
     include_db: bool,
     include_media: bool,
     include_program: bool,
@@ -89,9 +94,15 @@ fn parse_settings(host: &dyn HostApi, admin_mail: &str) -> JobSettings {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(DEFAULT_VOL_MB)
         .clamp(1, MAX_VOL_MB);
+    let keep_runs = host
+        .setting("keep_runs")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEP_RUNS)
+        .clamp(1, MAX_KEEP_RUNS) as usize;
     JobSettings {
         to,
         max_vol_bytes: mb * 1024 * 1024,
+        keep_runs,
         include_db: parse_bool(host.setting("include_db"), true),
         include_media: parse_bool(host.setting("include_media"), true),
         include_program: parse_bool(host.setting("include_program"), true),
@@ -140,9 +151,16 @@ async fn run_job(job: Job) {
     let time_text = util::fmt_local(ts, tz, "%Y-%m-%d %H:%M:%S");
     let date_text = util::fmt_local(ts, tz, "%Y-%m-%d");
     let work = job.data_dir.join("cache").join("backup-mail").join(&stamp);
+    let local_root = job.data_dir.join("backups").join("backup-mail");
+    let local_dir = local_root.join(&stamp);
     plog(&job.data_dir, "info", &format!("开始备份（{time_text}）"));
 
-    let outcome = run_backup(&job, &work, &tz_name, &time_text, &date_text, &stamp).await;
+    let outcome = run_backup(&job, &tz_name, &time_text, &date_text, &stamp).await;
+    let local_dir_text = if local_dir.is_dir() {
+        local_dir.to_string_lossy().to_string()
+    } else {
+        String::new()
+    };
 
     let entry = match &outcome {
         Ok(s) => json!({
@@ -153,6 +171,8 @@ async fn run_job(job: Job) {
             "bytes": s.bytes,
             "files": s.files,
             "recipients": s.recipients,
+            "local_dir": s.local_dir,
+            "mail_sent": s.mail_sent,
             "error": "",
             "vols": s.vols,
         }),
@@ -164,6 +184,8 @@ async fn run_job(job: Job) {
             "bytes": 0,
             "files": 0,
             "recipients": job.settings.to.join(", "),
+            "local_dir": local_dir_text,
+            "mail_sent": false,
             "error": e,
         }),
     };
@@ -172,7 +194,13 @@ async fn run_job(job: Job) {
         Ok(s) => plog(
             &job.data_dir,
             "info",
-            &format!("备份完成并发送：{} 卷 · 压缩后 {} · 收件人 {}", s.parts, fmt_size(s.bytes), s.recipients),
+            &format!(
+                "备份完成：{} 卷 · 压缩后 {} · 本机 {} · 邮件{}",
+                s.parts,
+                fmt_size(s.bytes),
+                s.local_dir,
+                if s.mail_sent { format!("已发送给 {}", s.recipients) } else { "未发送（未配置邮件通道或收件人为空）".to_string() }
+            ),
         ),
         Err(e) => plog(&job.data_dir, "error", &format!("备份失败：{e}")),
     }
@@ -184,23 +212,26 @@ struct Summary {
     bytes: u64,
     files: usize,
     recipients: String,
+    local_dir: String,
+    mail_sent: bool,
     vols: Vec<Value>,
 }
 
 async fn run_backup(
     job: &Job,
-    work: &Path,
     tz_name: &str,
     time_text: &str,
     date_text: &str,
     stamp: &str,
 ) -> Result<Summary, String> {
-    if job.settings.to.is_empty() {
-        return Err("没有收件邮箱：请在插件设置里填写「收件邮箱」，或为管理员账号设置邮箱".into());
-    }
-    let Some(cfg) = job.mail.as_ref().filter(|c| !c.smtp_host.trim().is_empty()) else {
-        return Err("未配置 SMTP：请在 config.toml 的 [mail] 填写 smtp_host / smtp_port / smtp_user / smtp_pass / from 并重启".into());
-    };
+    let work = job.data_dir.join("cache").join("backup-mail").join(stamp);
+    let local_root = job.data_dir.join("backups").join("backup-mail");
+    let local_dir = local_root.join(stamp);
+    let work = work.as_path();
+    let local_root = local_root.as_path();
+    let local_dir = local_dir.as_path();
+    let mail_cfg = job.mail.as_ref().filter(|c| mail::is_configured(c));
+    let send_mail = mail_cfg.is_some() && !job.settings.to.is_empty();
     fs::create_dir_all(work).map_err(|e| format!("创建临时目录失败：{e}"))?;
 
     // 1) 数据库一致性快照（VACUUM INTO，单文件、无 WAL 残留）
@@ -248,47 +279,99 @@ async fn run_backup(
     let limit = job.settings.max_vol_bytes;
     let prefix = format!("pagella-backup-{stamp}");
     let work_buf = work.to_path_buf();
-    let vols = tokio::task::spawn_blocking(move || pack_volumes(&srcs, &work_buf, limit, &prefix))
+    let mut vols = tokio::task::spawn_blocking(move || pack_volumes(&srcs, &work_buf, limit, &prefix))
         .await
         .map_err(|e| format!("打包任务异常：{e}"))?
         .map_err(|e| format!("打包失败：{e}"))?;
     let total = vols.len();
-    plog(&job.data_dir, "info", &format!("打包完成：{total} 卷，开始发信"));
+    plog(&job.data_dir, "info", &format!("打包完成：{total} 卷，保存本机备份"));
 
-    // 4) 逐卷发信（每卷一封）
-    let ctx = MailCtx {
-        site_name: job.site.get("site_name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or("Pagella"),
-        site_url: job.site.get("site_url").and_then(|v| v.as_str()).unwrap_or(""),
-        tz_name,
-        time_text,
-        date_text,
-        file_count,
-        raw_bytes,
-        vols: &vols,
-        settings: &job.settings,
-    };
-    let mut vols_json: Vec<Value> = Vec::with_capacity(total);
-    let mut bytes_total = 0u64;
-    for (i, v) in vols.iter().enumerate() {
-        bytes_total += v.bytes;
-        let subject = format!("[{}] 站点备份 {}（{}/{total}）", ctx.site_name, ctx.date_text, i + 1);
-        let body = compose_mail_body(&ctx, i);
-        let att = Attachment { filename: v.filename.clone(), path: v.path.clone() };
-        // 附件体积越大，给 curl 的 max-time 越宽：约 16KB/s 余量，夹在 120–900 秒。
-        let max_time = (60 + v.bytes / 16384).clamp(120, 900);
-        for to in &job.settings.to {
-            send_with_attachments(cfg, to, &subject, &body, std::slice::from_ref(&att), max_time)
-                .await
-                .map_err(|e| format!("第 {}/{total} 卷发送到 {to} 失败：{e}", i + 1))?;
+    // 4) 先把分卷搬到本机备份目录（保留最近 keep_runs 次）；失败也不丢临时文件
+    fs::create_dir_all(local_dir).map_err(|e| format!("创建本机备份目录失败（{}）：{e}", local_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(local_dir, fs::Permissions::from_mode(0o700));
+    }
+    for v in vols.iter_mut() {
+        let dest = local_dir.join(&v.filename);
+        move_file(&v.path, &dest)?;
+        v.path = dest;
+    }
+    match prune_local_backups(local_root, job.settings.keep_runs, stamp) {
+        Ok(removed) if !removed.is_empty() => {
+            plog(&job.data_dir, "info", &format!("清理旧本机备份：{}", removed.join(", ")));
         }
-        vols_json.push(json!({ "name": v.filename, "bytes": v.bytes, "files": v.files.len() }));
+        Ok(_) => {}
+        Err(e) => plog(&job.data_dir, "warn", &format!("清理旧本机备份失败（不影响本次备份）：{e}")),
+    }
+    let local_dir_text = local_dir.to_string_lossy().to_string();
+
+    // 5) 邮件通道可用时逐卷发信（每卷一封）；未配置/收件人为空则仅保留本机备份
+    let mut mail_sent = false;
+    let recipients = if send_mail { job.settings.to.join(", ") } else { String::new() };
+    if let (Some(cfg), true) = (mail_cfg, send_mail) {
+        let ctx = MailCtx {
+            site_name: job.site.get("site_name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or("Pagella"),
+            site_url: job.site.get("site_url").and_then(|v| v.as_str()).unwrap_or(""),
+            tz_name,
+            time_text,
+            date_text,
+            file_count,
+            raw_bytes,
+            vols: &vols,
+            settings: &job.settings,
+        };
+        let mut vols_json: Vec<Value> = Vec::with_capacity(total);
+        for (i, v) in vols.iter().enumerate() {
+            let subject = format!("[{}] 站点备份 {}（{}/{total}）", ctx.site_name, ctx.date_text, i + 1);
+            let body = compose_mail_body(&ctx, i);
+            let att = Attachment { filename: v.filename.clone(), path: v.path.clone() };
+            // 附件体积越大，给 curl 的 max-time 越宽：约 16KB/s 余量，夹在 120–900 秒。
+            let max_time = (60 + v.bytes / 16384).clamp(120, 900);
+            for to in &job.settings.to {
+                send_with_attachments(cfg, to, &subject, &body, std::slice::from_ref(&att), max_time)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "第 {}/{total} 卷发送到 {to} 失败：{e}；本机备份已保留在 {}",
+                            i + 1,
+                            local_dir.display()
+                        )
+                    })?;
+            }
+            vols_json.push(json!({ "name": v.filename, "bytes": v.bytes, "files": v.files.len() }));
+        }
+        mail_sent = true;
+        let bytes_total: u64 = vols.iter().map(|v| v.bytes).sum();
+        return Ok(Summary {
+            parts: total,
+            bytes: bytes_total,
+            files: file_count,
+            recipients,
+            local_dir: local_dir_text,
+            mail_sent,
+            vols: vols_json,
+        });
     }
 
+    if mail_cfg.is_some() && job.settings.to.is_empty() {
+        plog(&job.data_dir, "warn", "已配置邮件通道但没有收件邮箱，本次仅保存本机备份");
+    } else if mail_cfg.is_none() {
+        plog(&job.data_dir, "info", "未配置邮件通道，本次仅保存本机备份（不发信）");
+    }
+    let bytes_total: u64 = vols.iter().map(|v| v.bytes).sum();
+    let vols_json: Vec<Value> = vols
+        .iter()
+        .map(|v| json!({ "name": v.filename, "bytes": v.bytes, "files": v.files.len() }))
+        .collect();
     Ok(Summary {
         parts: total,
         bytes: bytes_total,
         files: file_count,
-        recipients: job.settings.to.join(", "),
+        recipients,
+        local_dir: local_dir_text,
+        mail_sent,
         vols: vols_json,
     })
 }
@@ -389,6 +472,41 @@ fn assign_volumes(sizes: &[u64], limit: u64) -> Vec<Vec<usize>> {
         groups.push(cur);
     }
     groups
+}
+
+fn move_file(src: &Path, dst: &Path) -> Result<(), String> {
+    if fs::rename(src, dst).is_err() {
+        fs::copy(src, dst).map_err(|e| format!("保存本机备份失败（{}→{}）：{e}", src.display(), dst.display()))?;
+        let _ = fs::remove_file(src);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dst, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 只保留最近 `keep` 次本机备份目录（按时间戳目录名倒序）；返回被删除的目录名。
+fn prune_local_backups(root: &Path, keep: usize, current: &str) -> Result<Vec<String>, String> {
+    let keep = keep.max(1);
+    let mut dirs: Vec<(String, PathBuf)> = fs::read_dir(root)
+        .map_err(|e| format!("读取本机备份目录失败：{e}"))?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .collect();
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = Vec::new();
+    for (idx, (name, path)) in dirs.into_iter().enumerate() {
+        if idx < keep || name == current {
+            continue;
+        }
+        if fs::remove_dir_all(&path).is_ok() {
+            removed.push(name);
+        }
+    }
+    Ok(removed)
 }
 
 fn pack_volumes(srcs: &[SrcFile], out_dir: &Path, limit: u64, prefix: &str) -> Result<Vec<Vol>, String> {
@@ -550,14 +668,10 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
     let csrf = inp.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
     let running = RUNNING.load(Ordering::SeqCst);
 
-    let mail_hint = match host.mail_config() {
-        Some(c) if !c.smtp_host.trim().is_empty() => format!(
-            "已配置 SMTP（{}:{}）",
-            esc(c.smtp_host.trim()),
-            if c.smtp_port == 0 { 465 } else { c.smtp_port }
-        ),
-        _ => "未配置 SMTP —— 请在 config.toml 的 [mail] 填写 smtp_host 等并重启".to_string(),
-    };
+    let mail_hint = esc(&match host.mail_config() {
+        Some(c) => mail::hint(&c),
+        None => "未配置邮件通道（只保存本机备份）".to_string(),
+    });
     let admin_mail = serde_json::from_str::<Value>(&host.site_info())
         .ok()
         .and_then(|v| v.get("admin_mail").and_then(|x| x.as_str()).map(|s| s.to_string()))
@@ -576,13 +690,22 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
     let last_line = match &last {
         Some(l) => {
             let ok = l.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mail_sent = l.get("mail_sent").and_then(|v| v.as_bool()).unwrap_or(false);
+            let local_dir = l.get("local_dir").and_then(|v| v.as_str()).unwrap_or("");
             format!(
-                "上次运行：{} · {} · {} 卷 · {}",
+                "上次运行：{} · {} · {} 卷 · {} · 邮件：{} · 本机：{}",
                 esc(l.get("time").and_then(|v| v.as_str()).unwrap_or("")),
                 if ok { "成功" } else { "失败" },
                 l.get("parts").and_then(|v| v.as_u64()).unwrap_or(0),
-                esc(l.get("error").and_then(|v| v.as_str()).unwrap_or(""))
-            )
+                fmt_size(l.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
+                if mail_sent { "已发送" } else { "未发送（仅本机）" },
+                if local_dir.is_empty() { "（无）".to_string() } else { esc(local_dir) },
+            ) + &l
+                .get("error")
+                .and_then(|v| v.as_str())
+                .filter(|e| !e.is_empty())
+                .map(|e| format!(" · {}", esc(e)))
+                .unwrap_or_default()
         }
         None => "尚未运行过（每天 03:00 后自动执行一次）".to_string(),
     };
@@ -590,13 +713,14 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
     let mut rows = String::new();
     for h in history.iter().rev() {
         let ok = h.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+        let recipients = h.get("recipients").and_then(|v| v.as_str()).unwrap_or("");
         rows.push_str(&format!(
             "<tr><td class=\"mono\">{}</td><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td><td>{}</td></tr>",
             esc(h.get("time").and_then(|v| v.as_str()).unwrap_or("")),
             if ok { "成功" } else { "失败" },
             h.get("parts").and_then(|v| v.as_u64()).unwrap_or(0),
             fmt_size(h.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0)),
-            esc(h.get("recipients").and_then(|v| v.as_str()).unwrap_or("")),
+            if recipients.is_empty() { "仅本机".to_string() } else { esc(recipients) },
             esc(&util::take_chars(h.get("error").and_then(|v| v.as_str()).unwrap_or(""), 120)),
         ));
     }
@@ -604,14 +728,20 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
         rows.push_str("<tr><td colspan=\"6\" class=\"muted\">暂无记录</td></tr>");
     }
 
+    let local_root = host.data_dir().join("backups").join("backup-mail").to_string_lossy().to_string();
+    let keep_runs_show = host
+        .setting("keep_runs")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEP_RUNS)
+        .clamp(1, MAX_KEEP_RUNS);
     let disabled = if running { " disabled" } else { "" };
     let btn_label = if running { "正在备份并发送…" } else { "立即备份并发送" };
     let status = if running { "<b>正在备份并发送…</b>" } else { "空闲" };
     let body = format!(
         concat!(
             "<div class=\"card\"><h2>备份邮件（backup-mail）</h2>",
-            "<p class=\"small\">每天 03:00（站点时区）之后自动备份一次并发送到指定邮箱：数据库一致性快照、媒体库与程序文件（bin / config / resources）。静态页、派生图与缓存不备份（可自动重建）。每卷一封邮件，附件是一个独立可解压的 zip。</p>",
-            "<p class=\"small\">SMTP：{mail_hint} ｜ 收件人：{to_show} ｜ 状态：{status}</p>",
+            "<p class=\"small\">每天 03:00（站点时区）之后自动备份一次：数据库一致性快照、媒体库与程序文件（bin / config / resources）。静态页、派生图与缓存不备份（可自动重建）。分卷先保存到本机数据目录 backups/backup-mail/（保留最近 {keep_runs_show} 次）；有邮件通道时再按每卷一封发送到指定邮箱，每卷是一个独立可解压的 zip。</p>",
+            "<p class=\"small\">邮件通道：{mail_hint} ｜ 收件人：{to_show} ｜ 状态：{status}</p>",
             "<p class=\"small\">{last_line}</p>",
             "<form method=\"post\" action=\"/admin/ext/backup-mail/run\" class=\"form\">",
             "<input type=\"hidden\" name=\"csrf_token\" value=\"{csrf}\">",
@@ -619,7 +749,7 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
             "<h3>最近记录（最多 10 次）</h3>",
             "<table class=\"table\"><thead><tr><th>时间</th><th>结果</th><th>卷数</th><th>大小</th><th>收件人</th><th>备注</th></tr></thead>",
             "<tbody>{rows}</tbody></table>",
-            "<p class=\"muted small\">收件邮箱、每卷上限与备份项在下方「插件设置」修改；发信使用 config.toml 的 [mail] SMTP 配置，未配置时运行会失败并在此显示原因。备份各卷不保留在服务器上。</p></div>"
+            "<p class=\"muted small\">收件邮箱、每卷上限、本机保留次数与备份项在下方「插件设置」修改；邮件通道支持 config.toml [mail] 的 Cloudflare Email Sending（provider=\"cloudflare\"）或 SMTP，未配置时只保存本机备份，不再失败。本机备份目录：{local_root}。</p></div>"
         ),
         mail_hint = mail_hint,
         to_show = esc(&to_show),
@@ -629,6 +759,8 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
         disabled = disabled,
         btn_label = btn_label,
         rows = rows,
+        keep_runs_show = keep_runs_show,
+        local_root = esc(&local_root),
     );
     Ok(body)
 }
@@ -698,6 +830,24 @@ mod tests {
         assert!(!is_precompressed("program/bin/pagella"));
         assert!(!is_precompressed("db/blog.db"));
         assert!(!is_precompressed("program/config/config.toml"));
+    }
+
+    #[test]
+    fn prune_local_backups_keeps_latest() {
+        let dir = std::env::temp_dir().join(format!("pagella-backup-prune-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["20260101-000000", "20260102-000000", "20260103-000000"] {
+            let sub = dir.join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("part.zip"), b"zip").unwrap();
+        }
+        let removed = prune_local_backups(&dir, 2, "20260103-000000").unwrap();
+        assert_eq!(removed, vec!["20260101-000000"]);
+        assert!(!dir.join("20260101-000000").exists());
+        assert!(dir.join("20260102-000000").exists());
+        assert!(dir.join("20260103-000000").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

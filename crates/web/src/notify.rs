@@ -1,4 +1,4 @@
-//! 0.8.1 邮件通知：配置了 `[mail] smtp_host` 时经系统 curl SMTP 发送
+//! 0.8.1 邮件通知：配置了 `[mail]` 邮件通道（SMTP 或 Cloudflare Email Sending）时发送
 //! （评论通知管理员 / 回复通知被回复者；失败只记日志，不影响请求结果）。
 
 use std::sync::Arc;
@@ -21,7 +21,7 @@ pub async fn comment_submitted(
     parent_mail: Option<String>,
 ) {
     let cfg = &st.cfg.mail;
-    if cfg.smtp_host.trim().is_empty() {
+    if !pagella_core::mail::is_configured(cfg) {
         return;
     }
     let site = st.site_opts();

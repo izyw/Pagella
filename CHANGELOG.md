@@ -4,14 +4,21 @@
 
 ## [Unreleased]
 
+**backup-mail 完善：本机留存 + Cloudflare Email Sending，不再依赖外部 SMTP**
+
+- **两层交付**：分卷先保存到站点数据目录 `var/backups/backup-mail/<时间戳>/`（目录 0700、文件 0600；插件设置 `keep_runs` 默认保留最近 3 次、范围 1–30，自动清理更旧目录），随后在邮件通道可用时逐卷发送；未配置邮件通道或收件人为空时只保留本机备份并把任务记为成功，不再让每日备份因 SMTP 缺失而失败。结果/最近记录会显示 `local_dir` 与 `mail_sent`。
+- **Cloudflare Email Sending（core）**：`MailConfig` 新增 `provider`（`smtp` 默认 / `cloudflare`）、`cf_account_id`、`cf_api_token`、`cf_api_base`、`from`；`mail::is_configured()` / `mail::hint()` 统一判断/展示；`send()` 与 `send_with_attachments()` 在 `provider = "cloudflare"` 时调用 Cloudflare Email Sending REST API（`POST /accounts/{id}/email/sending/send`，附件 JSON base64，单封 25MiB 上限），仍复用系统 curl 作为 HTTP 传输，不再需要 SMTP 服务器；SMTP 通道保持兼容。`backup-mail` 分卷上限由 50MB 收紧为 16MB（base64 后不超 25MiB）。
+- **后台/认证同步**：扩展页显示邮件通道类型/提示、本机备份目录、保留次数、上次运行的本机目录与邮件状态；登录邮箱验证码、找回密码与评论通知判断邮件能力统一走 `mail::is_configured()`。
+- **验证**：新增 `mail::tests::cloudflare_provider_and_payload` / `cloudflare_payload_rejects_bad_input` 与 `backup_mail::tests::prune_local_backups_keeps_latest`；`cargo clippy -p pagella-web --all-targets -- -D warnings`、`cargo test -p pagella-core -p pagella-plugin --lib`、`cargo test -p pagella-web --lib` 全过；线上实际备份 5 卷/38.5MB 已本机留存并经 Cloudflare Email Sending 发送成功。
+
 **新增内置插件 `backup-mail`（备份邮件）：每日定时把站点备份发送到指定邮箱**
 
-- **每日备份**：启用后每天站点时区 03:00 之后自动执行一次（`action.cron.daily` + `cron` 权限），把站点备份打包为若干**独立可解压**的 zip 分卷，经 SMTP 作为附件发送到插件设置里的收件邮箱（留空发给管理员邮箱）；后台扩展页可查看最近 10 次记录并点「立即备份并发送」。原生内置（Rust，进程内），与其它内置插件一样默认不启用、不可删除。
-- **备份范围**：数据库（`VACUUM INTO` 一致性快照，zip 内 `db/blog.db`）、媒体（`var/media`）、程序文件（安装根 `bin/`、`config/`、`resources/`）。不包含可重建的静态页、派生图（`derived`）、缓存、证书与 `var/backups` 旧快照。插件设置可分别开关三项、调整「每个分卷的上限（MB）」（默认 12，范围 1–50）。
-- **分卷与压缩**：按文件原始字节之和分卷（单个超限的文件独占一卷），已压缩格式（jpg/png/webp/mp4/zip…）用 zip Stored 直存，其余 Deflate；同一时刻只允许一个备份任务（进程级单飞闸）。每卷一封邮件（`[站点名] 站点备份 YYYY-MM-DD（i/n）`），附件 base64 放进 `multipart/mixed`，正文列本卷文件、备份范围与恢复步骤。
-- **SMTP 附件发信（core）**：`crates/core/src/mail.rs` 新增 `Attachment`、`write_multipart_file`（流式写 base64 附件，不整封进内存）、`curl_config_timeout`（可配 curl `max-time`）与 `send_with_attachments(cfg, to, subject, body, attachments, max_time_secs)`；复用 `config.toml [mail]` 的 SMTPS / STARTTLS / 明文配置与系统 curl。
+- **每日备份**：启用后每天站点时区 03:00 之后自动执行一次（`action.cron.daily` + `cron` 权限），把站点备份打包为若干**独立可解压**的 zip 分卷，先存入本机再经 Cloudflare Email Sending 或 SMTP 作为附件发送到插件设置里的收件邮箱（留空发给管理员邮箱）；后台扩展页可查看最近 10 次记录并点「立即备份并发送」。原生内置（Rust，进程内），与其它内置插件一样默认不启用、不可删除。
+- **备份范围**：数据库（`VACUUM INTO` 一致性快照，zip 内 `db/blog.db`）、媒体（`var/media`）、程序文件（安装根 `bin/`、`config/`、`resources/`）。不包含可重建的静态页、派生图（`derived`）、缓存、证书与旧 `var/backups` 快照。插件设置可分别开关三项、调整「每个分卷的上限（MB）」（默认 12，范围 1–16）与本机保留次数（默认 3）。
+- **分卷与压缩**：按文件原始字节之和分卷（单个超限的文件独占一卷），已压缩格式（jpg/png/webp/mp4/zip…）用 zip Stored 直存，其余 Deflate；同一时刻只允许一个备份任务（进程级单飞闸）。每卷一封邮件（`[站点名] 站点备份 YYYY-MM-DD（i/n）`），附件 base64（Cloudflare API JSON / SMTP multipart），正文列本卷文件、备份范围与恢复步骤。
+- **附件发信（core）**：`crates/core/src/mail.rs` 新增 `Attachment`、`write_multipart_file`、`curl_config_timeout`、`send_with_attachments` 与 Cloudflare Email Sending 分支；SMTP 复用 `[mail]` 的 SMTPS / STARTTLS / 明文配置与系统 curl。
 - **宿主接口**：`pagella-plugin-sdk` 的 `HostApi` 新增仅原生插件实现的 `data_dir()`、`db()`、`mail_config()`（进程插件不受影响）；`admin.page` 入参新增 `csrf`（当前会话 CSRF 令牌），后台插件详情页嵌入的扩展片段与 `/admin/ext/<id>/` 同构传入，便于扩展页自带表单（POST 仍由宿主中间件统一校验 `csrf_token`）。
-- **测试**：`mail::tests::multipart_message_with_attachment`、`timeout_in_curl_config` 与 `backup_mail` 单测（分卷、打包解压校验、设置解析）；e2e 新增本机极简 SMTP 收信桩（`scripts/mock-smtp.py`）、附件校验脚本（`scripts/check-backup-eml.py`）与 backup-mail 全链路断言（启用 → 设置 → 立即备份 → 收到带 zip 附件的邮件 → 记录成功 → 停用）。
+- **测试**：`mail` 与 `backup_mail` 单测（分卷、打包解压校验、设置解析、Cloudflare payload、本机留存清理）；e2e 新增本机极简 SMTP 收信桩（`scripts/mock-smtp.py`）、附件校验脚本（`scripts/check-backup-eml.py`）与 backup-mail 全链路断言（启用 → 设置 → 立即备份 → 收到带 zip 附件的邮件 → 记录成功 → 停用）。
 
 ## [0.9.28] - 2026-12-27
 

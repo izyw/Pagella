@@ -191,13 +191,13 @@ impl HostApi for HostCtx {
     ) -> BoxFut<'a, Result<(), String>> {
         Box::pin(async move {
             self.require("mail")?;
-            let smtp_ready = self
+            let mail_ready = self
                 .mail
                 .as_ref()
-                .map(|c| !c.smtp_host.trim().is_empty())
+                .map(pagella_core::mail::is_configured)
                 .unwrap_or(false);
             let mut smtp_err: Option<String> = None;
-            if smtp_ready {
+            if mail_ready {
                 let cfg = self.mail.as_ref().unwrap();
                 match pagella_core::mail::send(cfg, to, subject, body).await {
                     Ok(()) => {
@@ -205,7 +205,7 @@ impl HostApi for HostCtx {
                             &self.data_dir,
                             &self.plugin_id,
                             "info",
-                            &format!("mail-send（SMTP 已发送）to={to} subject={subject}"),
+                            &format!("mail-send（邮件通道已发送）to={to} subject={subject}"),
                         );
                         return Ok(());
                     }
@@ -214,13 +214,13 @@ impl HostApi for HostCtx {
                             &self.data_dir,
                             &self.plugin_id,
                             "error",
-                            &format!("mail-send 经 SMTP 发送失败，回退 outbox：{e}"),
+                            &format!("mail-send 经邮件通道发送失败，回退 outbox：{e}"),
                         );
                         smtp_err = Some(e);
                     }
                 }
             }
-            // 未配置 SMTP（或 SMTP 失败）：邮件写入插件 outbox（kv JSONL，上限 50 条）并记日志。
+            // 未配置邮件通道（或发送失败）：邮件写入插件 outbox（kv JSONL，上限 50 条）并记日志。
             let rec = serde_json::json!({
                 "ts": now(),
                 "to": to,
@@ -249,7 +249,7 @@ impl HostApi for HostCtx {
                     &self.data_dir,
                     &self.plugin_id,
                     "info",
-                    &format!("mail-send（未配置 SMTP，已写入 outbox）to={to} subject={subject}"),
+                    &format!("mail-send（未配置邮件通道，已写入 outbox）to={to} subject={subject}"),
                 );
             }
             Ok(())

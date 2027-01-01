@@ -11,7 +11,7 @@ pub(crate) fn login_page(a: &Actx) -> Response {
         "2" => "<p class=\"flash err\">失败次数过多，已临时锁定 15 分钟。</p>",
         "3" => "<p class=\"flash err\">表单校验失败，请重试。</p>",
         "4" => "<p class=\"flash err\">服务繁忙，请稍后再试。</p>",
-        "5" => "<p class=\"flash err\">登录第二步不可用：本站要求邮箱验证码登录，但未配置 SMTP 或账号未填邮箱。请联系管理员处理。</p>",
+        "5" => "<p class=\"flash err\">登录第二步不可用：本站要求邮箱验证码登录，但未配置邮件服务或账号未填邮箱。请联系管理员处理。</p>",
         "denied" => {
             let r = a.query.get("r").map(|s| s.as_str()).unwrap_or("").trim().chars().take(100).collect::<String>();
             if r.is_empty() {
@@ -283,9 +283,9 @@ pub(crate) async fn login_submit(a: &mut Actx) -> Response {
         // 不降级为仅密码登录，也不把验证码显示在页面上（那等于没有第二步）。
         let mail_ok = !user.mail.trim().is_empty()
             && user.mail.contains('@')
-            && !a.st.cfg.mail.smtp_host.trim().is_empty();
+            && pagella_core::mail::is_configured(&a.st.cfg.mail);
         if !mail_ok {
-            let _ = repo::audit(&a.st.db, user.id, "login.failed", &user.name, &a.ip, "邮箱验证码不可用（邮箱为空或 SMTP 未配置）").await;
+            let _ = repo::audit(&a.st.db, user.id, "login.failed", &user.name, &a.ip, "邮箱验证码不可用（邮箱为空或邮件通道未配置）").await;
             emit_login_failed(a, &user.name, "email_code_unavailable").await;
             return a.redirect("/admin/login?e=5");
         }
@@ -589,14 +589,14 @@ pub(crate) async fn forgot_submit(a: &mut Actx) -> Response {
                 user.id,
                 percent_encoding::utf8_percent_encode(&token, percent_encoding::NON_ALPHANUMERIC)
             );
-            if a.st.cfg.mail.smtp_host.trim().is_empty() || user.mail.trim().is_empty() {
-                // 未配置 SMTP 或用户没有邮箱：直接把链接显示出来（仅自建/开发环境合适），便于无邮件通道时完成重置
+            if !pagella_core::mail::is_configured(&a.st.cfg.mail) || user.mail.trim().is_empty() {
+                // 未配置邮件通道或用户没有邮箱：直接把链接显示出来（仅自建/开发环境合适），便于无邮件通道时完成重置
                 link_html = format!(
-                    "<div class=\"card\"><p class=\"muted\">站点尚未配置 SMTP 邮件服务（或该账号未填邮箱），以下为重置链接（30 分钟内有效）：</p><p class=\"code-line break\"><a href=\"{l}\">{l}</a></p></div>",
+                    "<div class=\"card\"><p class=\"muted\">站点尚未配置邮件服务（或该账号未填邮箱），以下为重置链接（30 分钟内有效）：</p><p class=\"code-line break\"><a href=\"{l}\">{l}</a></p></div>",
                     l = esc(&link)
                 );
             } else {
-                // 0.8.1：配置了 SMTP 时发重置邮件（标题带站点名，正文含 30 分钟有效的重置链接）
+                // 已配置邮件通道时发重置邮件（标题带站点名，正文含 30 分钟有效的重置链接）
                 let subject = format!("[{site_name}] 重置密码", site_name = site.get_or("site_name", "Pagella"));
                 let mail_body = format!(
                     "你好 {name}：\n\n请在 30 分钟内打开以下链接重置密码：\n{link}\n\n如非本人操作，请忽略此邮件。\n",

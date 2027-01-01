@@ -317,7 +317,7 @@ docker compose up -d app
 
 主题就是 `resources/themes/<名称>/` 里一个文件夹：一个 `theme.toml`，加一些 MiniJinja 模板和静态资源。`theme.toml` 里定义的 settings 会自动变成后台的设置项；主题能继承，子主题只放和父主题不一样的文件。打包成 zip 能直接从后台上传，`pagella theme new` 能生成脚手架。
 
-插件放 `resources/plugins/<id>/`，用 `plugin.toml` 声明要挂哪些钩子。内置五个：`read-count`、`comment-notify`、`code-copy`、`comment-guard`、`backup-mail`（每日定时把数据库 / 媒体 / 程序备份打包分卷，经 SMTP 发到指定邮箱），跟 Pagella 在同一个进程里跑，默认都不启用，不能删除；在后台插件页或者 `pagella plugin enable <id>` 启用。
+插件放 `resources/plugins/<id>/`，用 `plugin.toml` 声明要挂哪些钩子。内置五个：`read-count`、`comment-notify`、`code-copy`、`comment-guard`、`backup-mail`（每日定时把数据库 / 媒体 / 程序备份打包分卷，先保留本机 `var/backups/backup-mail/`，再经 Cloudflare Email Sending 或 SMTP 发到指定邮箱；未配置邮件通道也能本机备份），跟 Pagella 在同一个进程里跑，默认都不启用，不能删除；在后台插件页或者 `pagella plugin enable <id>` 启用。
 
 第三方插件是外部进程，Python、Node.js、PHP、Shell 或者任何可执行文件都能写。清单里写 `stream = true` 就起常驻工作进程复用（逐行 JSON 往返，空闲 120 秒回收，最多 4 个并发），还能在请求处理时回调宿主的 KV、HTTP、邮件接口；不写就还是老样子，钩子每触发一次起一个子进程，单次一个 JSON，默认超时 2000 ms，连续失败会熔断，不再往下调。进程插件没有沙箱，权限和普通程序一样，只装信得过的。WASM 插件的接口（`wit/pagella-plugin.wit`）已经定好，执行引擎还没接上。
 
@@ -325,7 +325,7 @@ docker compose up -d app
 
 - **主题**：模板里多了 `query_posts`、`get_post`、`query_terms`、`get_terms`、`get_user`、`menu`、`theme_region`、`widget_area` 这些数据函数。后台「外观」多了「菜单」「小工具」「内容类型」页：菜单按行填「标签 | 链接」，小工具能给首页顶部 / 底部、侧栏、页脚勾搜索、最新文章、分类、标签、归档或自定义 HTML。插件还能用 `filter.theme_region` 往主题插槽里塞内容。默认主题接上了菜单和小工具，`<head>` 里输出 Open Graph、Twitter Card 和 JSON-LD。
 - **插件**：加了 `filter.register`（声明自定义内容类型、字段、自定义分类法和周期任务）、`filter.admin_post_save`、`filter.theme_region`、`action.cron.task`、`api.route`、`lifecycle.install / upgrade / uninstall`，一共 56 个钩子；新增 `api` 能力。常驻插件能回调宿主查内容、术语、用户，读写术语和评论的扩展键值，排计划任务，发起 HTTPS 请求。卸载时先跑清理生命周期，再删它留下的任务和选项。插件注册的自定义内容类型，后台会自动出现「内容 → <类型名>」，前台也有 `/<base>/` 归档和单篇页。
-- **内容和互动**：定时发布（`scheduled`，到点自动上线并重建静态页）、置顶；分类支持父子层级（分类页聚合后代文章）；多了作者归档 `/author/<slug>/`；后台评论能改正文，能以管理员身份回复（自动发通知邮件）；媒体能填标题、替代文本、说明；`[mail]` 配 SMTP 真发信（用系统 `curl`，`notify_admin` / `notify_commenter` 两个开关，忘记密码也能发重置邮件）。
+- **内容和互动**：定时发布（`scheduled`，到点自动上线并重建静态页）、置顶；分类支持父子层级（分类页聚合后代文章）；多了作者归档 `/author/<slug>/`；后台评论能改正文，能以管理员身份回复（自动发通知邮件）；媒体能填标题、替代文本、说明；`[mail]` 配 Cloudflare Email Sending（`provider = "cloudflare"`，无需 SMTP 服务器）或 SMTP 真发信（`notify_admin` / `notify_commenter` 两个开关，忘记密码也能发重置邮件）。
 - **扩展市场**：后台「外观 → 扩展市场」读 `[market] index_url`（默认是仓库里的 `catalog/index.json`），列出能装的主题 / 插件、检查更新，能按地址装 zip（校验 `sha256`，配了 `[market] public_key` 还用 `openssl` 验签名，缺校验一律拒绝）。就是个带签名的目录加更新提示，不是商业插件生态。
 
 写主题、写插件，或者想从 WordPress / Typecho 搬过来，看 [docs/theme-dev.md](docs/theme-dev.md)、[docs/plugin-dev.md](docs/plugin-dev.md)、[docs/api-dev.md](docs/api-dev.md)。最小的例子在 `examples/theme-mini` 和 `examples/plugin-demo`（常驻进程加回调）。评论广告过滤（对标 Akismet / SmartSpam）内置成了 `comment-guard`，开了就用；`examples/plugin-comment-guard` 是它的 Python 常驻写法。

@@ -15,6 +15,45 @@ use tokio::process::Command;
 use crate::config::MailConfig;
 use crate::util::{now, random_hex};
 
+/// 当前配置的邮件通道：`cloudflare`（Cloudflare Email Sending REST API）或 `smtp`（默认，兼容旧配置）。
+pub fn provider(cfg: &MailConfig) -> &'static str {
+    if cfg.provider.trim().eq_ignore_ascii_case("cloudflare") {
+        "cloudflare"
+    } else {
+        "smtp"
+    }
+}
+
+/// 邮件通道是否已配置到可发送的最低要求（后台/评论通知/找回密码等共用判断）。
+pub fn is_configured(cfg: &MailConfig) -> bool {
+    if provider(cfg) == "cloudflare" {
+        !cfg.cf_account_id.trim().is_empty()
+            && !cfg.cf_api_token.trim().is_empty()
+            && cfg.from.trim().contains('@')
+    } else {
+        !cfg.smtp_host.trim().is_empty()
+    }
+}
+
+/// 后台展示用的邮件通道提示（不泄露 token/密码）。
+pub fn hint(cfg: &MailConfig) -> String {
+    if provider(cfg) == "cloudflare" {
+        if is_configured(cfg) {
+            "Cloudflare Email Sending（已配置）".to_string()
+        } else {
+            "未配置 Cloudflare Email Sending —— 请在 config.toml 的 [mail] 填写 provider=\"cloudflare\"、cf_account_id、cf_api_token、from 并重启".to_string()
+        }
+    } else if cfg.smtp_host.trim().is_empty() {
+        "未配置 SMTP —— 请在 config.toml 的 [mail] 填写 smtp_host 等并重启；或改用 provider=\"cloudflare\"".to_string()
+    } else {
+        format!(
+            "已配置 SMTP（{}:{}）",
+            cfg.smtp_host.trim(),
+            if cfg.smtp_port == 0 { 465 } else { cfg.smtp_port }
+        )
+    }
+}
+
 /// 简单 RFC 2047 编码（非 ASCII 时整串 Base64）。
 fn encode_word(s: &str) -> String {
     if s.is_ascii() && !s.contains(['\r', '\n']) {
@@ -252,8 +291,183 @@ fn write_private(path: &PathBuf, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Cloudflare Email Sending REST API（provider = "cloudflare"）
+// ---------------------------------------------------------------------------
+
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn cf_api_base(cfg: &MailConfig) -> Result<String, String> {
+    let base = if cfg.cf_api_base.trim().is_empty() {
+        "https://api.cloudflare.com/client/v4"
+    } else {
+        cfg.cf_api_base.trim().trim_end_matches('/')
+    };
+    if !(base.starts_with("https://") || base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost")) {
+        return Err("mail.cf_api_base 必须以 https:// 开头".to_string());
+    }
+    Ok(base.to_string())
+}
+
+/// 构造 Cloudflare Email Sending REST API 的 JSON 请求体（附件用 base64）。
+/// 单独暴露便于单测；发送路径见 [`send_cloudflare`]。
+pub fn build_cloudflare_payload(
+    cfg: &MailConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    attachments: &[Attachment],
+) -> Result<Vec<u8>, String> {
+    let from_raw = cfg.from.trim();
+    let from_addr = extract_addr(from_raw);
+    if !from_addr.contains('@') || from_raw.contains(['\r', '\n']) {
+        return Err("发件人地址未配置或不合法（请在 config.mail.from 填写邮箱）".to_string());
+    }
+    let to = to.trim();
+    if to.is_empty() || !to.contains('@') || to.contains(['\r', '\n', ' ', '\t']) {
+        return Err("收件人邮箱不合法".to_string());
+    }
+    let acct = cfg.cf_account_id.trim();
+    if acct.is_empty() || !acct.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+        return Err("Cloudflare 账户 ID 未配置或不合法（mail.cf_account_id）".to_string());
+    }
+    let token = cfg.cf_api_token.trim();
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return Err("Cloudflare API Token 未配置或不合法（mail.cf_api_token）".to_string());
+    }
+    let mut atts: Vec<serde_json::Value> = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let raw = std::fs::read(&att.path)
+            .map_err(|e| format!("读取附件失败（{}）：{e}", att.path.display()))?;
+        let name = safe_filename(&att.filename);
+        let ct = if name.to_ascii_lowercase().ends_with(".zip") {
+            "application/zip"
+        } else {
+            "application/octet-stream"
+        };
+        atts.push(serde_json::json!({
+            "content": base64::engine::general_purpose::STANDARD.encode(&raw),
+            "filename": name,
+            "type": ct,
+            "disposition": "attachment",
+        }));
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("to".into(), serde_json::json!([to]));
+    obj.insert("from".into(), serde_json::json!(from_addr));
+    obj.insert("subject".into(), serde_json::json!(subject));
+    obj.insert("text".into(), serde_json::json!(body));
+    obj.insert(
+        "html".into(),
+        serde_json::json!(format!(
+            "<pre style=\"white-space:pre-wrap;font-family:ui-monospace,monospace\">{}</pre>",
+            html_escape(body)
+        )),
+    );
+    if !atts.is_empty() {
+        obj.insert("attachments".into(), serde_json::Value::Array(atts));
+    }
+    let payload = serde_json::to_vec(&serde_json::Value::Object(obj))
+        .map_err(|e| format!("构造邮件 JSON 失败：{e}"))?;
+    const LIMIT: usize = 25 * 1024 * 1024;
+    if payload.len() > LIMIT {
+        return Err(format!(
+            "邮件总大小 {} 超过 Cloudflare Email Sending 25 MiB 上限；请调小「每个分卷的上限（MB）」",
+            payload.len()
+        ));
+    }
+    Ok(payload)
+}
+
+async fn send_cloudflare(
+    cfg: &MailConfig,
+    to: &str,
+    subject: &str,
+    body: &str,
+    attachments: &[Attachment],
+    max_time_secs: u64,
+) -> Result<(), String> {
+    let max_time_secs = max_time_secs.clamp(10, 1800);
+    let base = cf_api_base(cfg)?;
+    let payload = build_cloudflare_payload(cfg, to, subject, body, attachments)?;
+    let acct = cfg.cf_account_id.trim();
+    let token = cfg.cf_api_token.trim();
+    let url = format!("{base}/accounts/{acct}/email/sending/send");
+    let dir = std::env::temp_dir();
+    let tag = format!("pagella-cfmail-{}-{}", now(), random_hex(6));
+    let payload_path = dir.join(format!("{tag}.json"));
+    let conf_path = dir.join(format!("{tag}.curl"));
+    write_private(&payload_path, &payload)?;
+    let mut conf = String::new();
+    conf.push_str(&format!("url = {}\n", quote_conf(&url)));
+    conf.push_str(&format!("header = {}\n", quote_conf(&format!("Authorization: Bearer {token}"))));
+    conf.push_str(&format!("header = {}\n", quote_conf("Content-Type: application/json")));
+    conf.push_str("silent\nshow-error\n");
+    conf.push_str(&format!("max-time = {max_time_secs}\n"));
+    if let Err(e) = write_private(&conf_path, conf.as_bytes()) {
+        let _ = std::fs::remove_file(&payload_path);
+        return Err(e);
+    }
+    let mut cmd = Command::new("curl");
+    cmd.kill_on_drop(true);
+    cmd.arg("-sS")
+        .arg("-K")
+        .arg(&conf_path)
+        .arg("-X")
+        .arg("POST")
+        .arg("--data-binary")
+        .arg(format!("@{}", payload_path.to_string_lossy()))
+        .arg("-w")
+        .arg("\n%{http_code}");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let res = tokio::time::timeout(std::time::Duration::from_secs(max_time_secs + 15), cmd.output()).await;
+    let _ = std::fs::remove_file(&payload_path);
+    let _ = std::fs::remove_file(&conf_path);
+    match res {
+        Err(_) => Err(format!("Cloudflare Email Sending 发送超时（{} 秒）", max_time_secs + 15)),
+        Ok(Err(e)) => Err(format!("未找到 curl 命令（发送邮件依赖系统 curl）：{e}")),
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let (body_text, code) = match stdout.rsplit_once('\n') {
+                Some((b, c)) => (b.trim(), c.trim().to_string()),
+                None => (stdout.trim(), String::new()),
+            };
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                let msg: String = err.trim().chars().take(300).collect();
+                return Err(format!("Cloudflare Email Sending 请求失败（curl 退出码 {:?}）：{msg}", out.status.code()));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(body_text).unwrap_or(serde_json::Value::Null);
+            if code.starts_with('2') && parsed.get("success").and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(());
+            }
+            let mut msgs: Vec<String> = Vec::new();
+            if let Some(errs) = parsed.get("errors").and_then(|v| v.as_array()) {
+                for e in errs {
+                    let c = e.get("code").and_then(|v| v.as_u64()).map(|n| n.to_string()).unwrap_or_default();
+                    let m = e.get("message").and_then(|v| v.as_str()).unwrap_or("");
+                    if !c.is_empty() || !m.is_empty() {
+                        msgs.push(format!("{c} {m}").trim().to_string());
+                    }
+                }
+            }
+            let detail = if msgs.is_empty() {
+                body_text.chars().take(300).collect::<String>()
+            } else {
+                msgs.join("; ")
+            };
+            Err(format!("Cloudflare Email Sending 失败（HTTP {}）：{detail}", if code.is_empty() { "?" } else { &code }))
+        }
+    }
+}
+
 /// 发送纯文本邮件。`cfg.from` 为空时以 `smtp_user`（若像邮箱）作为发件人。
 pub async fn send(cfg: &MailConfig, to: &str, subject: &str, body: &str) -> Result<(), String> {
+    if provider(cfg) == "cloudflare" {
+        return send_cloudflare(cfg, to, subject, body, &[], 25).await;
+    }
     if cfg.smtp_host.trim().is_empty() {
         return Err("未配置 SMTP（config.mail.smtp_host）".to_string());
     }
@@ -312,6 +526,9 @@ pub async fn send_with_attachments(
     attachments: &[Attachment],
     max_time_secs: u64,
 ) -> Result<(), String> {
+    if provider(cfg) == "cloudflare" {
+        return send_cloudflare(cfg, to, subject, body, attachments, max_time_secs).await;
+    }
     if cfg.smtp_host.trim().is_empty() {
         return Err("未配置 SMTP（config.mail.smtp_host）".to_string());
     }
@@ -433,5 +650,57 @@ mod tests {
         assert!(conf.contains("max-time = 300"));
         let (conf2, _) = curl_config(&c, "no-reply@example.com", "a@b.c", "/tmp/x.eml").unwrap();
         assert!(conf2.contains("max-time = 20"));
+    }
+
+    #[test]
+    fn cloudflare_provider_and_payload() {
+        let mut c = cfg();
+        assert_eq!(provider(&c), "smtp");
+        assert!(!is_configured(&c));
+        c.provider = "cloudflare".into();
+        assert!(!is_configured(&c));
+        c.cf_account_id = "acct123".into();
+        c.cf_api_token = "test-token".into();
+        c.from = "Pagella <no-reply@example.com>".into();
+        assert_eq!(provider(&c), "cloudflare");
+        assert!(is_configured(&c));
+        assert!(hint(&c).contains("Cloudflare Email Sending"));
+
+        let dir = std::env::temp_dir().join(format!("pagella-cfmail-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let att = dir.join("part.zip");
+        std::fs::write(&att, b"PK\x03\x04hello").unwrap();
+        let payload = build_cloudflare_payload(
+            &c,
+            "u@example.com",
+            "站点备份",
+            "正文 <hello>",
+            &[Attachment { filename: "backup-p1-of-2.zip".into(), path: att.clone() }],
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(v["to"][0], "u@example.com");
+        assert_eq!(v["from"], "no-reply@example.com");
+        assert_eq!(v["subject"], "站点备份");
+        assert_eq!(v["attachments"][0]["filename"], "backup-p1-of-2.zip");
+        assert_eq!(v["attachments"][0]["type"], "application/zip");
+        assert_eq!(v["attachments"][0]["content"], "UEsDBGhlbGxv");
+        assert!(v["html"].as_str().unwrap().contains("&lt;hello&gt;"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cloudflare_payload_rejects_bad_input() {
+        let mut c = cfg();
+        c.provider = "cloudflare".into();
+        c.from = "no-reply@example.com".into();
+        c.cf_account_id = "acct123".into();
+        c.cf_api_token = "tok".into();
+        assert!(build_cloudflare_payload(&c, "bad\r\ncc: x@example.com", "s", "b", &[]).is_err());
+        c.cf_account_id = "bad/acct".into();
+        assert!(build_cloudflare_payload(&c, "u@example.com", "s", "b", &[]).is_err());
+        assert!(cf_api_base(&c).is_ok());
+        c.cf_api_base = "http://evil.example".into();
+        assert!(cf_api_base(&c).is_err());
     }
 }
