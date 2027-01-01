@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+**backup-mail 再完善：一次备份只发一封邮件（单附件）**
+
+- **单封合并附件**：此前每卷单独发一封（当前站 5 卷 = 5 封），现在每次备份只调用一次邮件发送：生成一个 `pagella-backup-<stamp>.zip` 合并附件（数据库快照 + 媒体原图（跳过 `-320/-640/...` 等上传尺寸档位）+ `program/config` + `program/resources`），一封邮件发给每个收件人；程序二进制与上传尺寸档位仍完整保存在本机分卷 `var/backups/backup-mail/<stamp>/`（不丢数据）。
+- **25MiB 兜底**：Cloudflare Email Sending 单封 25MiB（base64 后体积约 4/3）；合并附件 zip 原始大小超过 18MiB 时自动退化为不含媒体的精简附件，仍保持一封邮件；再极端超限则发一封无附件通知（完整备份仍在本机）。
+- **测试/文档**：新增 `backup_mail::tests::single_mail_zip_merges_one_attachment`；插件页/plugin.toml/README/plugin-dev 文案同步“每次备份一封邮件”。
+
 **backup-mail 完善：本机留存 + Cloudflare Email Sending，不再依赖外部 SMTP**
 
 - **两层交付**：分卷先保存到站点数据目录 `var/backups/backup-mail/<时间戳>/`（目录 0700、文件 0600；插件设置 `keep_runs` 默认保留最近 3 次、范围 1–30，自动清理更旧目录），随后在邮件通道可用时逐卷发送；未配置邮件通道或收件人为空时只保留本机备份并把任务记为成功，不再让每日备份因 SMTP 缺失而失败。结果/最近记录会显示 `local_dir` 与 `mail_sent`。

@@ -34,6 +34,8 @@ const DEFAULT_VOL_MB: u64 = 12;
 const MAX_VOL_MB: u64 = 16;
 const DEFAULT_KEEP_RUNS: u64 = 3;
 const MAX_KEEP_RUNS: u64 = 30;
+/// 单封邮件附件原始 zip 大小上限（Cloudflare Email Sending 单封 25MiB；base64 膨胀约 1/3，留约 1MB 余量）。
+const MAIL_ONE_MAX_BYTES: u64 = 18 * 1024 * 1024;
 
 /// 单飞闸：同一时刻只允许一个备份任务（cron 与手动可能相撞）。
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -279,6 +281,7 @@ async fn run_backup(
     let limit = job.settings.max_vol_bytes;
     let prefix = format!("pagella-backup-{stamp}");
     let work_buf = work.to_path_buf();
+    let mail_srcs = srcs.clone();
     let mut vols = tokio::task::spawn_blocking(move || pack_volumes(&srcs, &work_buf, limit, &prefix))
         .await
         .map_err(|e| format!("打包任务异常：{e}"))?
@@ -307,10 +310,16 @@ async fn run_backup(
     }
     let local_dir_text = local_dir.to_string_lossy().to_string();
 
-    // 5) 邮件通道可用时逐卷发信（每卷一封）；未配置/收件人为空则仅保留本机备份
+    // 5) 邮件通道可用时一次备份只发一封邮件（单个合并附件；完整分卷仍在本地保留）
     let mut mail_sent = false;
     let recipients = if send_mail { job.settings.to.join(", ") } else { String::new() };
     if let (Some(cfg), true) = (mail_cfg, send_mail) {
+        let work_buf = work.to_path_buf();
+        let stamp_owned = stamp.to_string();
+        let pkg = tokio::task::spawn_blocking(move || build_single_mail_zip(&mail_srcs, &work_buf, &stamp_owned))
+            .await
+            .map_err(|e| format!("构造邮件附件任务异常：{e}"))?
+            .map_err(|e| format!("构造邮件附件失败：{e}"))?;
         let ctx = MailCtx {
             site_name: job.site.get("site_name").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()).unwrap_or("Pagella"),
             site_url: job.site.get("site_url").and_then(|v| v.as_str()).unwrap_or(""),
@@ -322,28 +331,44 @@ async fn run_backup(
             vols: &vols,
             settings: &job.settings,
         };
-        let mut vols_json: Vec<Value> = Vec::with_capacity(total);
-        for (i, v) in vols.iter().enumerate() {
-            let subject = format!("[{}] 站点备份 {}（{}/{total}）", ctx.site_name, ctx.date_text, i + 1);
-            let body = compose_mail_body(&ctx, i);
-            let att = Attachment { filename: v.filename.clone(), path: v.path.clone() };
-            // 附件体积越大，给 curl 的 max-time 越宽：约 16KB/s 余量，夹在 120–900 秒。
-            let max_time = (60 + v.bytes / 16384).clamp(120, 900);
-            for to in &job.settings.to {
-                send_with_attachments(cfg, to, &subject, &body, std::slice::from_ref(&att), max_time)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "第 {}/{total} 卷发送到 {to} 失败：{e}；本机备份已保留在 {}",
-                            i + 1,
-                            local_dir.display()
-                        )
-                    })?;
-            }
-            vols_json.push(json!({ "name": v.filename, "bytes": v.bytes, "files": v.files.len() }));
+        match &pkg {
+            Some(p) => plog(
+                &job.data_dir,
+                "info",
+                &format!(
+                    "单封邮件附件：{}（{}），含媒体原图={}，含程序配置/资源={}",
+                    p.filename,
+                    fmt_size(p.bytes),
+                    p.has_media,
+                    p.has_program
+                ),
+            ),
+            None => plog(&job.data_dir, "warn", "单封邮件附件超过上限，本次改发无附件通知；完整备份在本机"),
+        }
+        let subject = format!("[{}] 站点备份 {}（单封邮件）", ctx.site_name, ctx.date_text);
+        let body = compose_single_mail_body(&ctx, &local_dir_text, pkg.as_ref());
+        for to in &job.settings.to {
+            let res = if let Some(p) = &pkg {
+                let att = Attachment { filename: p.filename.clone(), path: p.path.clone() };
+                // 附件体积越大，给 curl 的 max-time 越宽：约 16KB/s 余量，夹在 120–900 秒。
+                let max_time = (60 + p.bytes / 16384).clamp(120, 900);
+                send_with_attachments(cfg, to, &subject, &body, std::slice::from_ref(&att), max_time).await
+            } else {
+                mail::send(cfg, to, &subject, &body).await
+            };
+            res.map_err(|e| {
+                format!(
+                    "邮件发送到 {to} 失败：{e}；本机备份已保留在 {}",
+                    local_dir.display()
+                )
+            })?;
         }
         mail_sent = true;
         let bytes_total: u64 = vols.iter().map(|v| v.bytes).sum();
+        let vols_json: Vec<Value> = vols
+            .iter()
+            .map(|v| json!({ "name": v.filename, "bytes": v.bytes, "files": v.files.len() }))
+            .collect();
         return Ok(Summary {
             parts: total,
             bytes: bytes_total,
@@ -548,6 +573,92 @@ fn pack_volumes(srcs: &[SrcFile], out_dir: &Path, limit: u64, prefix: &str) -> R
 // 邮件正文
 // ---------------------------------------------------------------------------
 
+struct MailPackage {
+    filename: String,
+    path: PathBuf,
+    bytes: u64,
+    has_media: bool,
+    has_program: bool,
+}
+
+/// 判断 media/ 下的文件是否为上传时生成的分尺寸档位（如 `hash-1280.webp`），不是原始上传文件。
+fn is_media_variant(zip_name: &str) -> bool {
+    if !zip_name.starts_with("media/") {
+        return false;
+    }
+    let name = zip_name.rsplit('/').next().unwrap_or("");
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext.to_ascii_lowercase().as_str(), "webp" | "jpg" | "jpeg" | "png" | "avif") {
+        return false;
+    }
+    let Some((prefix, num)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    if prefix.is_empty() || num.is_empty() {
+        return false;
+    }
+    num.parse::<u32>()
+        .map(|w| (100..=4096).contains(&w) && w % 16 == 0)
+        .unwrap_or(false)
+}
+
+fn write_zip_subset(srcs: &[SrcFile], out_path: &Path, keep: impl Fn(&SrcFile) -> bool) -> Result<Option<u64>, String> {
+    let selected: Vec<&SrcFile> = srcs.iter().filter(|s| keep(s)).collect();
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    let f = File::create(out_path).map_err(|e| format!("创建邮件附件失败（{}）：{e}", out_path.display()))?;
+    let mut zw = zip::ZipWriter::new(f);
+    for s in selected {
+        let method = if is_precompressed(&s.zip_name) {
+            zip::CompressionMethod::Stored
+        } else {
+            zip::CompressionMethod::Deflated
+        };
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(method)
+            .unix_permissions(0o644);
+        zw.start_file(s.zip_name.as_str(), opts)
+            .map_err(|e| format!("写入邮件附件条目失败（{}）：{e}", s.zip_name))?;
+        let mut fh = File::open(&s.path).map_err(|e| format!("读取源文件失败（{}）：{e}", s.path.display()))?;
+        std::io::copy(&mut fh, &mut zw).map_err(|e| format!("写入邮件附件条目失败（{}）：{e}", s.zip_name))?;
+    }
+    let f = zw.finish().map_err(|e| format!("封邮件附件 zip 失败：{e}"))?;
+    let bytes = f.metadata().map(|m| m.len()).unwrap_or(0);
+    drop(f);
+    Ok(Some(bytes))
+}
+
+/// 一次备份只生成一个邮件附件 zip（放入 DB、媒体原图、程序配置/resources；不含程序二进制与上传档位）。
+/// 若合并后仍超过单封邮件上限，则自动退化为更小的精简附件（去掉媒体，仍保持只发一封邮件）。
+fn build_single_mail_zip(srcs: &[SrcFile], out_dir: &Path, stamp: &str) -> Result<Option<MailPackage>, String> {
+    let filename = format!("pagella-backup-{stamp}.zip");
+    let path = out_dir.join(&filename);
+    for (with_media, with_program) in [(true, true), (false, true), (false, false)] {
+        let keep = |s: &SrcFile| {
+            s.zip_name.starts_with("db/")
+                || (with_media && s.zip_name.starts_with("media/") && !is_media_variant(&s.zip_name))
+                || (with_program
+                    && (s.zip_name.starts_with("program/config/") || s.zip_name.starts_with("program/resources/")))
+        };
+        match write_zip_subset(srcs, &path, keep)? {
+            Some(bytes) if bytes <= MAIL_ONE_MAX_BYTES => {
+                return Ok(Some(MailPackage { filename, path, bytes, has_media: with_media, has_program: with_program }));
+            }
+            Some(_) => {
+                let _ = fs::remove_file(&path);
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    let _ = fs::remove_file(&path);
+    Ok(None)
+}
+
 struct MailCtx<'a> {
     site_name: &'a str,
     site_url: &'a str,
@@ -560,9 +671,8 @@ struct MailCtx<'a> {
     settings: &'a JobSettings,
 }
 
-fn compose_mail_body(ctx: &MailCtx, idx: usize) -> String {
+fn compose_single_mail_body(ctx: &MailCtx, local_dir: &str, pkg: Option<&MailPackage>) -> String {
     let total = ctx.vols.len();
-    let vol = &ctx.vols[idx];
     let zip_bytes: u64 = ctx.vols.iter().map(|v| v.bytes).sum();
     let mut s = String::new();
     s.push_str(&format!("{} 站点自动备份\n", ctx.site_name));
@@ -571,46 +681,57 @@ fn compose_mail_body(ctx: &MailCtx, idx: usize) -> String {
     }
     s.push_str(&format!("备份时间：{}（{}）\n", ctx.time_text, ctx.tz_name));
     s.push_str(&format!(
-        "本卷：第 {}/{} 卷 · 附件 {}（{}）\n",
-        idx + 1,
-        total,
-        vol.filename,
-        fmt_size(vol.bytes)
-    ));
-    s.push_str(&format!(
-        "总计：{} 个文件 · 原始 {} · 压缩后 {}（{} 卷）\n\n",
+        "本次备份：{} 个文件 · 原始 {} · 本机压缩后 {}（{} 个分卷）\n\n",
         ctx.file_count,
         fmt_size(ctx.raw_bytes),
         fmt_size(zip_bytes),
         total
     ));
-    s.push_str("本卷文件：\n");
-    const MAX_LIST: usize = 20;
-    for (name, size) in vol.files.iter().take(MAX_LIST) {
-        s.push_str(&format!("  - {name}（{}）\n", fmt_size(*size)));
+    match pkg {
+        Some(p) => {
+            s.push_str(&format!(
+                "邮件附件（仅 1 个，本次备份只发这一封邮件）：{}\n",
+                p.filename
+            ));
+            s.push_str(&format!("附件大小：{}\n", fmt_size(p.bytes)));
+            let mut parts: Vec<String> = Vec::new();
+            if ctx.settings.include_db {
+                parts.push("数据库一致性快照 db/blog.db".to_string());
+            }
+            if p.has_media {
+                parts.push("媒体原图 media/（不含可重建的上传尺寸档位）".to_string());
+            } else if ctx.settings.include_media {
+                parts.push("媒体因体积原因未放入附件（完整媒体见本机备份）".to_string());
+            }
+            if p.has_program {
+                parts.push("程序配置与资源 program/config、program/resources".to_string());
+            }
+            s.push_str(&format!("附件内容：{}\n", parts.join("；")));
+        }
+        None => {
+            s.push_str("邮件未带附件：合并后的备份仍超过单封邮件上限；数据已完整保存在本机备份目录，本邮件仅作通知。\n");
+        }
     }
-    if vol.files.len() > MAX_LIST {
-        s.push_str(&format!("  … 其余 {} 个文件\n", vol.files.len() - MAX_LIST));
+    s.push_str(&format!("\n本机完整备份目录：{}（保留最近 {} 次）\n", local_dir, ctx.settings.keep_runs));
+    s.push_str("本机完整分卷（含程序二进制与上传尺寸档位）：\n");
+    for v in ctx.vols.iter().take(12) {
+        s.push_str(&format!("  - {}（{}）\n", v.filename, fmt_size(v.bytes)));
     }
-    s.push_str("\n包含内容：\n");
+    if ctx.vols.len() > 12 {
+        s.push_str(&format!("  … 其余 {} 卷\n", ctx.vols.len() - 12));
+    }
+    s.push_str("\n包含范围：\n");
     s.push_str(&format!(
-        "  数据库 db/blog.db：{}\n",
-        if ctx.settings.include_db { "包含（SQLite 一致性快照）" } else { "不包含（已在插件设置关闭）" }
+        "  数据库：{} · 媒体：{} · 程序：{}（静态页、派生图、缓存、证书不备份，可自动重建）\n\n",
+        if ctx.settings.include_db { "包含" } else { "关闭" },
+        if ctx.settings.include_media { "包含" } else { "关闭" },
+        if ctx.settings.include_program { "包含" } else { "关闭" },
     ));
-    s.push_str(&format!(
-        "  媒体 media/：{}\n",
-        if ctx.settings.include_media { "包含" } else { "不包含（已在插件设置关闭）" }
-    ));
-    s.push_str(&format!(
-        "  程序 program/（bin、config、resources）：{}\n",
-        if ctx.settings.include_program { "包含" } else { "不包含（已在插件设置关闭）" }
-    ));
-    s.push_str("  不包含：静态页、派生图（derived）、缓存、证书与 var/backups 旧快照（均可自动重建）。\n\n");
-    s.push_str(&format!("恢复方法（收齐全部 {total} 个 zip 后）：\n"));
-    s.push_str("1. 把每个 zip 解压到同一目录，得到 db/、program/（bin、config、resources）、media/。\n");
+    s.push_str("恢复方法：\n");
+    s.push_str("1. 解压邮件附件 zip（若有）与本机完整分卷到同一目录，得到 db/、media/、program/。\n");
     s.push_str("2. 数据库：停止 Pagella，用备份的 db/blog.db 替换安装根 var/blog.db（先留底原文件）。\n");
-    s.push_str("3. 程序：把 program/bin、program/config、program/resources 复制回安装根（如 /opt/pagella/）对应目录。\n");
-    s.push_str("4. 媒体：把 media/ 复制回安装根 var/media/。\n");
+    s.push_str("3. 媒体：把 media/ 复制回安装根 var/media/；程序配置/资源：把 program/config、program/resources 复制回安装根对应目录。\n");
+    s.push_str("4. 程序二进制 program/bin/pagella 可从本机完整分卷或 GitHub 发布补齐；上传尺寸档位等其余文件也从本机完整分卷恢复。\n");
     s.push_str("5. 静态页、派生图与缓存无需恢复，重启后自动重建。\n");
     s
 }
@@ -740,7 +861,7 @@ async fn handle_admin_page(host: &dyn HostApi, input: &str) -> Result<String, St
     let body = format!(
         concat!(
             "<div class=\"card\"><h2>备份邮件（backup-mail）</h2>",
-            "<p class=\"small\">每天 03:00（站点时区）之后自动备份一次：数据库一致性快照、媒体库与程序文件（bin / config / resources）。静态页、派生图与缓存不备份（可自动重建）。分卷先保存到本机数据目录 backups/backup-mail/（保留最近 {keep_runs_show} 次）；有邮件通道时再按每卷一封发送到指定邮箱，每卷是一个独立可解压的 zip。</p>",
+            "<p class=\"small\">每天 03:00（站点时区）之后自动备份一次：数据库一致性快照、媒体库与程序文件（bin / config / resources）。静态页、派生图与缓存不备份（可自动重建）。分卷先保存到本机数据目录 backups/backup-mail/（保留最近 {keep_runs_show} 次）；有邮件通道时每次备份只发一封邮件（单个合并附件 zip；完整分卷仍留存本机）。</p>",
             "<p class=\"small\">邮件通道：{mail_hint} ｜ 收件人：{to_show} ｜ 状态：{status}</p>",
             "<p class=\"small\">{last_line}</p>",
             "<form method=\"post\" action=\"/admin/ext/backup-mail/run\" class=\"form\">",
@@ -830,6 +951,44 @@ mod tests {
         assert!(!is_precompressed("program/bin/pagella"));
         assert!(!is_precompressed("db/blog.db"));
         assert!(!is_precompressed("program/config/config.toml"));
+    }
+
+    #[test]
+    fn single_mail_zip_merges_one_attachment() {
+        let dir = std::env::temp_dir().join(format!("pagella-backup-mailzip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("db/blog.db", b"dbdata".as_slice()),
+            ("media/abc.png", b"\x89PNGorig".as_slice()),
+            ("media/abc-1280.webp", b"variant".as_slice()),
+            ("program/bin/pagella", b"bin".as_slice()),
+            ("program/config/config.toml", b"cfg".as_slice()),
+            ("program/resources/theme/x.html", b"res".as_slice()),
+        ];
+        let mut srcs = Vec::new();
+        for (name, data) in files {
+            let p = dir.join(name.replace('/', "_"));
+            fs::write(&p, data).unwrap();
+            srcs.push(SrcFile { zip_name: name.to_string(), path: p, size: data.len() as u64 });
+        }
+        let pkg = build_single_mail_zip(&srcs, &dir, "20270101-000000").unwrap().expect("should build email zip");
+        assert!(pkg.has_media && pkg.has_program);
+        assert!(pkg.bytes <= MAIL_ONE_MAX_BYTES);
+        let f = File::open(&pkg.path).unwrap();
+        let z = zip::ZipArchive::new(f).unwrap();
+        let names: Vec<String> = z.file_names().filter_map(|s| s.ok()).map(|s| s.to_string()).collect();
+        assert!(names.contains(&"db/blog.db".to_string()));
+        assert!(names.contains(&"media/abc.png".to_string()));
+        assert!(!names.contains(&"media/abc-1280.webp".to_string()));
+        assert!(!names.contains(&"program/bin/pagella".to_string()));
+        assert!(names.contains(&"program/config/config.toml".to_string()));
+        assert!(names.contains(&"program/resources/theme/x.html".to_string()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(is_media_variant("media/x/hash-1280.webp"));
+        assert!(is_media_variant("media/x/hash-320.png"));
+        assert!(!is_media_variant("media/x/hash-2024.png"));
+        assert!(!is_media_variant("program/x-1280.webp"));
     }
 
     #[test]
