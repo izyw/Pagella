@@ -31,7 +31,7 @@ chrono-tz = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 image = { workspace = true }
-image-webp = { workspace = true }
+libwebp-sys = { workspace = true }
 qrcode = { workspace = true }
 zip = { workspace = true }
 percent-encoding = "2"

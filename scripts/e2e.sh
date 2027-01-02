@@ -1035,7 +1035,7 @@ else
   need "批量删除后页码夹回有效页（page=2→1）" "$(hdr location)" "/admin/media?view=list&m=batch_done"
   need "媒体批量操作写入审计" "$(db_one "select count(*) from audit_log where action='media.batch' and target='batch:delete'")" "1"
   # 图片压缩档位（默认无损）+ 正文图改写 + 派生图缓存落盘（T2.3 / T2.4）
-  "$PYEXE" - "$TMP/probe400.png" "$TMP/probe401.png" "$TMP/probe402.png" "$TMP/probe403.png" <<'PY'
+  "$PYEXE" - "$TMP/probe400.png" "$TMP/probe401.png" "$TMP/probe402.png" "$TMP/probe403.png" "$TMP/probe404.png" <<'PY'
 import sys, zlib, struct
 def make(w, h, path):
     rows = [b"\x00" + b"".join(bytes([(x * 255 // w) & 255, (y * 255 // h) & 255, (x ^ y) & 255]) for x in range(w)) for y in range(h)]
@@ -1047,9 +1047,11 @@ make(400, 200, sys.argv[1])
 make(401, 200, sys.argv[2])
 make(402, 200, sys.argv[3])
 make(403, 200, sys.argv[4])
+make(1200, 600, sys.argv[5])
 PY
   wchunk() { "$PYEXE" -c 'import sys; d=open(sys.argv[1],"rb").read(16); print(d[12:16].decode("latin1") if len(d)>=16 else "")' "$1" 2>/dev/null; }
   first_derived() { printf '%s' "$1" | "$PYEXE" -c 'import sys,re,html; m=re.search(r"src=\"(/media/derived/[^\"]+)\"", sys.stdin.read()); print(html.unescape(m.group(1)) if m else "")'; }
+  media_img_tag() { printf '%s' "$1" | "$PYEXE" -c 'import sys,re; m=re.search(r"<img\b[^>]*/media/derived/[^>]*>", sys.stdin.read()); print(m.group(0) if m else "")'; }
   C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe400.png;type=image/png")
   need "上传 400x200 PNG（无损档默认）→ 303" "$C" "303"
   IMID_M=$(db_one "select max(id) from media")
@@ -1101,7 +1103,7 @@ PY
   SECRET_E2E=$(awk -F'"' '/^[[:space:]]*secret_key[[:space:]]*=/{print $2; exit}' "$TMP/config.toml")
   SIG_ML0=$(SECRET_E2E="$SECRET_E2E" MPATH_M="$MPATH_M" "$PYEXE" - <<'PY'
 import hashlib, hmac, os
-raw = f"derived|{os.environ['MPATH_M']}|400|200|fit|center|webp|80|ml=0"
+raw = f"derived-v2|{os.environ['MPATH_M']}|400|200|fit|center|webp|80|ml=0"
 print(hmac.new(os.environ['SECRET_E2E'].encode(), raw.encode(), hashlib.sha256).hexdigest()[:16])
 PY
 )
@@ -1144,6 +1146,9 @@ PY
   BODY_Q90=$(body)
   need "Q90：正文派生 URL 带 q=90" "$BODY_Q90" "q=90"
   need "Q90：正文派生 URL 带 ml=1" "$BODY_Q90" "ml=1"
+  IMG_Q90=$(media_img_tag "$BODY_Q90")
+  if [[ "$IMG_Q90" == *'loading="lazy"'* && "$IMG_Q90" == *'decoding="async"'* ]]; then ok "正文图保留 loading=lazy/decoding=async"; else bad "正文图缺少 lazy/async：$IMG_Q90"; fi
+  if [[ "$IMG_Q90" == *'fetchpriority'* ]]; then bad "lazy 正文图仍带 fetchpriority（应移除）"; else ok "lazy 正文图不带冲突的 fetchpriority"; fi
   DURL_Q90=$(first_derived "$BODY_Q90")
   need "Q90：从正文解析出派生 URL" "$DURL_Q90" "/media/derived/"
   C=$(api GET "$DURL_Q90")
@@ -1155,6 +1160,35 @@ PY
   VS_M3=$(db_one "select variants from media where id=$IMID_M3")
   VREL_M3=$("$PYEXE" -c 'import json,sys; v=json.loads(sys.argv[1]); print(v[0]["path"] if v else "")' "$VS_M3")
   need "Q90：新上传档位为有损 VP8" "$(wchunk "$TMP/data/media/$VREL_M3")" "VP8 "
+  # 正文响应式图片：1200×600 → srcset 480/768/1024/1200 + sizes
+  C=$(api POST /admin/media/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/probe404.png;type=image/png")
+  need "上传 1200x600 宽图（Q90）→ 303" "$C" "303"
+  IMID_M5=$(db_one "select max(id) from media")
+  MPATH_M5=$(db_one "select path from media where id=$IMID_M5")
+  C=$(api POST /admin/posts/save -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "id=0" --data-urlencode "type=post" \
+    --data-urlencode "title=响应式正文图探针" --data-urlencode "slug=img-srcset-probe" \
+    --data-urlencode "text=![宽图](/media/$MPATH_M5)" --data-urlencode "status=publish")
+  need "建响应式正文图探针文章 → 303" "$C" "303"
+  MPOST_M5=$(db_one "select id from posts where slug='img-srcset-probe'")
+  C=$(api GET /img-srcset-probe/)
+  need "响应式正文图文章页 → 200" "$C" "200"
+  BODY_SS=$(body)
+  need "宽正文图输出 srcset" "$BODY_SS" 'srcset="'
+  need "srcset 含 480w 档" "$BODY_SS" " 480w,"
+  need "srcset 含 768w 档" "$BODY_SS" " 768w,"
+  need "srcset 含 1024w 档" "$BODY_SS" " 1024w,"
+  need "srcset 含原宽 1200w 档" "$BODY_SS" " 1200w"
+  need "宽正文图 sizes 对齐正文列宽" "$BODY_SS" 'sizes="(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, (max-width: 1047px) calc(100vw - 48px), (max-width: 1119px) calc(100vw - 384px), 736px"'
+  need "宽正文图 src 回落原宽 1200" "$BODY_SS" "w=1200&amp;h=600&amp;mode=fit"
+  DURL_768=$(printf '%s' "$BODY_SS" | "$PYEXE" -c 'import sys,re,html; s=re.search(r"srcset=\"([^\"]+)\"", sys.stdin.read()); c=html.unescape(s.group(1)) if s else ""; print(next((u for u,w in re.findall(r"([^, ]+) (\d+)w", c) if w=="768"), ""))')
+  DURL_WIDE=$(first_derived "$BODY_SS")
+  need "从 srcset 解析 768w URL" "$DURL_768" "w=768"
+  need "从正文解析 src 回落 URL" "$DURL_WIDE" "w=1200"
+  C=$(api GET "$DURL_768"); need "768w 派生 URL → 200" "$C" "200"; need "768w 派生图为有损 VP8" "$(wchunk "$TMP/body")" "VP8 "
+  SZ768=$(wc -c < "$TMP/body")
+  C=$(api GET "$DURL_WIDE"); need "1200w 派生 URL → 200" "$C" "200"
+  SZ1200=$(wc -c < "$TMP/body")
+  if [ "$SZ768" -gt 0 ] && [ "$SZ768" -lt "$SZ1200" ]; then ok "768w 体积小于 1200w（$SZ768 B < $SZ1200 B）"; else bad "srcset 档位体积异常：768w=$SZ768 1200w=$SZ1200"; fi
   # 原图档：不派生、不生成上传档位，正文恢复原图 URL；并把旧开关同步为 0
   C=$(api PUT /api/v1/options -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" --data-binary '{"media_image_mode":"original"}')
   need "API 切到原图档 → 200" "$C" "200"
@@ -1179,12 +1213,12 @@ PY
   need "切回无损档：正文派生 URL 带 fm=webp" "$(body)" "fm=webp"
   C=$(api GET "$DURL_ML0"); need "切回无损档后 ml=0 派生 URL 仍为无损 VP8L" "$(wchunk "$TMP/body")" "VP8L"
   C=$(api GET "$DURL"); need "切回无损档后 ml=1 派生 URL 仍为有损 VP8" "$(wchunk "$TMP/body")" "VP8 "
-  for mid in "$IMID_M4" "$IMID_M3" "$IMID_M2" "$IMID_M"; do
+  for mid in "$IMID_M5" "$IMID_M4" "$IMID_M3" "$IMID_M2" "$IMID_M"; do
     C=$(api POST "/admin/media/$mid/delete" -b "$JAR" --data-urlencode "csrf_token=$TOK")
     need "删除探针媒体 #$mid → 303" "$C" "303"
   done
-  C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=delete" --data-urlencode "ids=$MPOST_M")
-  need "删除压缩档位探针文章 → 303" "$C" "303"
+  C=$(api POST /admin/posts/batch -b "$JAR" --data-urlencode "csrf_token=$TOK" --data-urlencode "action=delete" --data-urlencode "ids=$MPOST_M,$MPOST_M5")
+  need "删除图片探针文章 → 303" "$C" "303"
   # 主题（安装 → 删除）
   if pack_zip "$TMP/theme-probe.zip" "$ROOT/examples/theme-mini"; then
     C=$(api POST /admin/themes/upload -b "$JAR" -F "csrf_token=$TOK" -F "file=@$TMP/theme-probe.zip")

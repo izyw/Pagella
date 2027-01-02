@@ -67,7 +67,7 @@ pub async fn render_feed(st: &Arc<AppState>, atom: bool, nonce: &str) -> Result<
                 }
             }
         }
-        let feed_html = crate::media::rewrite_content_imgs(st, &p.html, st.cfg.media.webp_quality).await;
+        let feed_html = crate::media::rewrite_content_imgs(st, &p.html, st.cfg.media.webp_quality, false).await;
         items.push(json!({
             "title": title,
             "url": url,

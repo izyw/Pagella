@@ -26,6 +26,13 @@
 - **宿主接口**：`pagella-plugin-sdk` 的 `HostApi` 新增仅原生插件实现的 `data_dir()`、`db()`、`mail_config()`（进程插件不受影响）；`admin.page` 入参新增 `csrf`（当前会话 CSRF 令牌），后台插件详情页嵌入的扩展片段与 `/admin/ext/<id>/` 同构传入，便于扩展页自带表单（POST 仍由宿主中间件统一校验 `csrf_token`）。
 - **测试**：`mail` 与 `backup_mail` 单测（分卷、打包解压校验、设置解析、Cloudflare payload、本机留存清理）；e2e 新增本机极简 SMTP 收信桩（`scripts/mock-smtp.py`）、附件校验脚本（`scripts/check-backup-eml.py`）与 backup-mail 全链路断言（启用 → 设置 → 立即备份 → 收到带 zip 附件的邮件 → 记录成功 → 停用）。
 
+**图片管线优化（第一批）：libwebp 编码 + 正文响应式 srcset + lazy 优先级修正**
+
+- **WebP 编码器改用 libwebp**：`crates/web/src/media.rs` 的 `encode_webp_lossy` 与新增 `encode_webp_lossless` 直接调用 `libwebp-sys`（有损 `quality=q`、`method=6`、`use_sharp_yuv=1`；无损预设 9 档），替换纯 Rust `image-webp` 精简有损编码器（固定 DC 预测、无模式搜索/去块滤波，同质量体积约大 2 倍）。实测 1600×900 PNG Q90：193,194 B → 88,794 B（−54%）；720×405 封面 Q90：57,316 B → 约 32 KB（−44%）；无损档同样更紧凑（与 `cwebp -lossless -z 9` 同口径）。派生签名升代际为 `derived-v2|…`（旧签名 URL 一律 403；升级后需 `pagella cache rebuild`、清旧 `var/derived/` 孤儿缓存并清 CF）。
+- **正文图片响应式 `srcset`/`sizes`**：`media::rewrite_content_imgs` 为文章/页面正文站内图片生成 `480/768/1024/1280/1600/2048w`（只取 ≤ 原宽，末档补原宽封顶 4096）+ 正文列宽 `sizes`；Feed 仍保持单图 URL。实测 1600×900 信息图正文图：线上单档 1600w 193 KB → 768w Q90 约 31 KB（与 libwebp 合计 **−84%**），桌面/移动常用屏宽直接省 3/4 以上图片流量；`ammonia` 白名单已含 `srcset`/`sizes`。
+- **修正 lazy/fetchpriority 冲突**：`crates/render/src/lib.rs` 不再给 `loading="lazy"` 的正文首图追加 `fetchpriority="high"`（封面/首屏 LCP 由主题 `preload` 负责）；宽度/高度防 CLS 与 `decoding="async"` 保持。
+- 测试：新增 libwebp 有损/无损（VP8/VP8L、可解码）与 `content_srcset_dims` 单元测试；e2e 新增 srcset/sizes 档位、768w 体积小于 1200w、lazy 图无 fetchpriority 等断言（本地 `PASS=604 FAIL=0`）。
+
 ## [0.9.28] - 2026-12-27
 
 **站点设置：图片压缩档位列出四档（原图 / 无损 / Q90 / Q80）并说明压缩比与效果**

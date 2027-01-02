@@ -8,6 +8,11 @@ use std::io::Cursor;
 use std::path::Path;
 
 use anyhow::{anyhow, bail, Context, Result};
+use libwebp_sys::{
+    WebPConfig, WebPConfigLosslessPreset, WebPEncode, WebPMemoryWrite, WebPMemoryWriter,
+    WebPMemoryWriterClear, WebPMemoryWriterInit, WebPPicture, WebPPictureFree,
+    WebPPictureImportRGB, WebPPictureImportRGBA, WebPValidateConfig,
+};
 use serde::{Deserialize, Serialize};
 use pagella_core::repo;
 use pagella_core::util::{atomic_write, fmt_local, hmac_sha256_hex, now, sha256_hex};
@@ -564,6 +569,9 @@ fn decode_limits() -> image::Limits {
 }
 
 fn encode(dynimg: &image::DynamicImage, fmt: image::ImageFormat) -> Result<Vec<u8>> {
+    if matches!(fmt, image::ImageFormat::WebP) {
+        return encode_webp_lossless(dynimg);
+    }
     let mut buf = Vec::new();
     let mut cur = Cursor::new(&mut buf);
     dynimg
@@ -572,32 +580,77 @@ fn encode(dynimg: &image::DynamicImage, fmt: image::ImageFormat) -> Result<Vec<u
     Ok(buf)
 }
 
-/// 微损压缩：把 `DynamicImage` 按质量 `q`（1..=100）有损 WebP 编码（对应 cwebp `-q q`）。
-///
-/// 为什么不用 `image` facade 的 `write_to(WebP)`：它走 image-webp 默认参数（`use_lossy = false`），
-/// 只会输出无损 VP8L，URL 的 `q` 完全不生效（0.9.22 及之前的派生图/档位因此全是 100KB 级无损）。
-/// 这里直接设置 `EncoderParams { use_lossy: true, lossy_quality: q }` 得到有损 VP8。
-pub fn encode_webp_lossy(img: &image::DynamicImage, q: u32) -> Result<Vec<u8>> {
+/// 用 libwebp 的完整编码管线编码单帧 WebP（与 Hugo 的 `imaging.webp` 一样走 libwebp，
+/// 而不是纯 Rust `image-webp` 的精简有损编码器——后者宏块固定 DC 预测、无模式搜索、
+/// 无 in-loop 滤波，同质量体积大 ~2 倍）。
+fn webp_encode(img: &image::DynamicImage, cfg: &WebPConfig) -> Result<Vec<u8>> {
     let width = img.width();
     let height = img.height();
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
         bail!("图片尺寸非法：{width}x{height}");
     }
-    let mut params = image_webp::EncoderParams::default();
-    params.use_lossy = true;
-    params.lossy_quality = q.clamp(1, 100) as u8;
-    let mut out: Vec<u8> = Vec::new();
-    let mut enc = image_webp::WebPEncoder::new(&mut out);
-    enc.set_params(params);
-    let res = if img.color().has_alpha() {
-        let rgba = img.to_rgba8();
-        enc.encode(rgba.as_raw(), width, height, image_webp::ColorType::Rgba8)
+    if unsafe { WebPValidateConfig(cfg) } == 0 {
+        bail!("WebP 编码参数非法");
+    }
+    let alpha = img.color().has_alpha();
+    let data: Vec<u8> = if alpha {
+        img.to_rgba8().into_raw()
     } else {
-        let rgb = img.to_rgb8();
-        enc.encode(rgb.as_raw(), width, height, image_webp::ColorType::Rgb8)
+        img.to_rgb8().into_raw()
     };
-    res.map_err(|e| anyhow!("WebP 有损编码失败: {e}"))?;
-    Ok(out)
+    let stride = (width as i32) * if alpha { 4 } else { 3 };
+    let mut pic = WebPPicture::new().map_err(|_| anyhow!("WebPPicture 初始化失败"))?;
+    pic.width = width as i32;
+    pic.height = height as i32;
+    pic.use_argb = 1;
+    let imported = unsafe {
+        if alpha {
+            WebPPictureImportRGBA(&mut pic, data.as_ptr(), stride)
+        } else {
+            WebPPictureImportRGB(&mut pic, data.as_ptr(), stride)
+        }
+    };
+    if imported == 0 {
+        let err = pic.error_code;
+        unsafe { WebPPictureFree(&mut pic) };
+        bail!("WebP 导入像素失败: {err:?}");
+    }
+    let mut writer = WebPMemoryWriter { mem: std::ptr::null_mut(), size: 0, max_size: 0, pad: [0] };
+    unsafe { WebPMemoryWriterInit(&mut writer) };
+    pic.writer = Some(WebPMemoryWrite);
+    pic.custom_ptr = std::ptr::addr_of_mut!(writer).cast();
+    let ok = unsafe { WebPEncode(cfg, &mut pic) };
+    let err = pic.error_code;
+    let res: Result<Vec<u8>> = if ok != 0 && !writer.mem.is_null() && writer.size > 0 {
+        Ok(unsafe { std::slice::from_raw_parts(writer.mem, writer.size) }.to_vec())
+    } else {
+        Err(anyhow!("WebP 编码失败: {err:?}"))
+    };
+    unsafe {
+        WebPPictureFree(&mut pic);
+        WebPMemoryWriterClear(&mut writer);
+    }
+    res
+}
+
+/// 有损 WebP（q 1..=100）：libwebp `quality=q`、`method=6`（最高压缩率）、`use_sharp_yuv=1`
+/// （对应 cwebp `-q q -m 6 -sharp_yuv`；与 CSS 之外的模板 q=80/90 同档语义）。
+pub fn encode_webp_lossy(img: &image::DynamicImage, q: u32) -> Result<Vec<u8>> {
+    let mut cfg = WebPConfig::new().map_err(|_| anyhow!("WebPConfig 初始化失败"))?;
+    cfg.quality = q.clamp(1, 100) as f32;
+    cfg.method = 6;
+    cfg.use_sharp_yuv = 1;
+    webp_encode(img, &cfg)
+}
+
+/// 无损 WebP（VP8L）：libwebp 无损预设 9 档（对应 cwebp `-lossless -z 9`，比 image-webp 的
+/// 无损编码更紧凑；像素逐位一致）。
+pub fn encode_webp_lossless(img: &image::DynamicImage) -> Result<Vec<u8>> {
+    let mut cfg = WebPConfig::new().map_err(|_| anyhow!("WebPConfig 初始化失败"))?;
+    if unsafe { WebPConfigLosslessPreset(&mut cfg, 9) } == 0 {
+        bail!("WebP 无损预设初始化失败");
+    }
+    webp_encode(img, &cfg)
 }
 
 /// 处理上传图片并写盘（在 `spawn_blocking` 中执行 CPU 密集步骤，这里整体同步实现）。
@@ -794,15 +847,16 @@ pub fn derived_dir(st: &AppState) -> std::path::PathBuf {
     st.data_dir.join("derived")
 }
 
-/// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived|path|w|h|mode|anchor|fm|q|ml=<0|1>")` 前 16 位。
-/// `ml` 是 WebP 编码模式（1=微损有损，0=无损；非 WebP 恒 0）——编码模式纳入签名与缓存键，
-/// 开关切换后无损/有损派生各用各的签名与缓存文件，互不串用（旧签名原料缺 `ml`，旧 URL 一律 403）。
+/// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived-v2|path|w|h|mode|anchor|fm|q|ml=<0|1>")` 前 16 位。
+/// `v2` 是编码器代际（WebP 改用 libwebp 后同参数产物体积约减半）；
+/// `ml` 是 WebP 编码模式（1=有损，0=无损；非 WebP 恒 0）。
+/// 改签名原料/编码器代际后旧派生 URL 一律 403，派生图按新签名重新生成（旧缓存文件成为孤儿，可 `derived gc` 清）。
 /// （审计 #6：旧裸 `sha256(secret|...)` 有长度扩展面；改 HMAC 后签名不可延拓伪造。）
 /// 注意：改签名原料后旧签名 URL 全部失效，派生图按新签名重新生成（旧缓存文件成为孤儿可清）。
 #[allow(clippy::too_many_arguments)]
 pub fn derived_sig(secret: &str, rel: &str, w: u32, h: u32, mode: &str, anchor: &str, fm: &str, q: u32, ml: u8) -> String {
     let raw = format!(
-        "derived|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}|ml={}",
+        "derived-v2|{rel}|{w}|{h}|{mode}|{anchor}|{fm}|{q}|ml={}",
         u8::from(ml != 0)
     );
     hmac_sha256_hex(secret.as_bytes(), raw.as_bytes())[..16].to_string()
@@ -968,12 +1022,7 @@ pub fn render_derived(
         if ml != 0 {
             encode_webp_lossy(&out_img, q)?
         } else {
-            let mut buf = Vec::new();
-            let mut cur = Cursor::new(&mut buf);
-            out_img
-                .write_to(&mut cur, fmt)
-                .map_err(|e| anyhow!("派生图编码失败: {e}"))?;
-            buf
+            encode_webp_lossless(&out_img)?
         }
     } else {
         let mut buf = Vec::new();
@@ -1027,11 +1076,51 @@ fn attr_val<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     attr_span(tag, name).map(|(s, e)| &tag[s..e])
 }
 
+/// 历史正文（0.9.28 及更早保存的 c.html）里首图曾同时带 `loading="lazy"` 与
+/// `fetchpriority="high"`，两者语义冲突；渲染输出时剥掉 lazy 图上的 high（仅处理 `<img>`，
+/// 不动主题 `<link rel=preload>` 的 fetchpriority）。
+fn strip_lazy_fetchpriority(html: &str) -> String {
+    if !html.contains("fetchpriority") {
+        return html.to_string();
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while let Some(rel) = html[i..].find("<img") {
+        let start = i + rel;
+        let Some(gt) = html[start..].find('>') else {
+            out.push_str(&html[i..]);
+            return out;
+        };
+        let end = start + gt + 1;
+        let tag = &html[start..end];
+        out.push_str(&html[i..start]);
+        if tag.contains("loading=\"lazy\"") || tag.contains("loading='lazy'") {
+            out.push_str(
+                &tag.replace(" fetchpriority=\"high\"", "")
+                    .replace(" fetchpriority='high'", ""),
+            );
+        } else {
+            out.push_str(tag);
+        }
+        i = end;
+    }
+    out.push_str(&html[i..]);
+    out
+}
+
 /// 图片压缩（正文图）：把正文 HTML 里站内 `/media/<rel>` 的 `<img src>` 按当前档位改写为签名派生 URL
 /// （`fm=webp`、`w/h` 取原图尺寸 `fit`，不改尺寸，只换编码）。
+/// `responsive=true`（文章/页面正文）时额外生成 480/768/1024/1280/1600/2048w 响应式 `srcset` +
+/// 正文列宽 `sizes`（只取 ≤ 原宽的档位，最后补原宽封顶 4096 档）；Feed 传 false 保持单图 URL。
 /// 档位：`original` 不改写；`lossless` 仅改写 PNG（JPEG/WebP 保留原图，避免无损重编码更大）；`q90`/`q80` 改写全部非 SVG/GIF 图。
 /// 跳过：已在 `/media/derived/` 下的、SVG / GIF（不重编码）、外链、拿不到宽高的图。
-pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
+pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32, responsive: bool) -> String {
+    let cleaned = if html.contains("fetchpriority") {
+        Some(strip_lazy_fetchpriority(html))
+    } else {
+        None
+    };
+    let html = cleaned.as_deref().unwrap_or(html);
     let imode = image_mode(st);
     if imode == ImageMode::Original {
         return html.to_string();
@@ -1045,7 +1134,7 @@ pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
         if html[i..].starts_with("<img") {
             if let Some(gt) = html[i..].find('>') {
                 let tag = &html[i..i + gt + 1];
-                match rewrite_one_img(st, tag, q, imode).await {
+                match rewrite_one_img(st, tag, q, imode, responsive).await {
                     Some(new_tag) => out.push_str(&new_tag),
                     None => out.push_str(tag),
                 }
@@ -1060,7 +1149,32 @@ pub async fn rewrite_content_imgs(st: &AppState, html: &str, q: u32) -> String {
     out
 }
 
-async fn rewrite_one_img(st: &AppState, tag: &str, q: u32, imode: ImageMode) -> Option<String> {
+/// 正文图片响应式候选宽度（宽于原宽的不生成；最后补原宽 ≤ 4096 的一档）。
+const CONTENT_SRCSET_WIDTHS: &[u32] = &[480, 768, 1024, 1280, 1600, 2048];
+
+/// 正文图片 `sizes`（与 Paper 2 文章正文列宽断点一致；默认主题单栏 720–760px 也适用）。
+pub const CONTENT_IMG_SIZES: &str = "(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, (max-width: 1047px) calc(100vw - 48px), (max-width: 1119px) calc(100vw - 384px), 736px";
+
+fn content_srcset_dims(w: u32, h: u32) -> Vec<(u32, u32)> {
+    let max_w = w.min(DERIVED_MAX_DIM).max(1);
+    let scale_h = |cw: u32| -> u32 {
+        let ch = ((u64::from(h) * u64::from(cw) + u64::from(w.max(1)) / 2) / u64::from(w.max(1))).max(1);
+        (ch.min(u64::from(DERIVED_MAX_DIM)) as u32).max(1)
+    };
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &cw in CONTENT_SRCSET_WIDTHS {
+        if cw >= max_w {
+            break;
+        }
+        out.push((cw, scale_h(cw)));
+    }
+    if out.last().map(|(cw, _)| *cw) != Some(max_w) {
+        out.push((max_w, scale_h(max_w)));
+    }
+    out
+}
+
+async fn rewrite_one_img(st: &AppState, tag: &str, q: u32, imode: ImageMode, responsive: bool) -> Option<String> {
     let (vs, ve) = attr_span(tag, "src")?;
     let src_owned = tag[vs..ve].replace("&amp;", "&");
     let pos = src_owned.find("/media/")?;
@@ -1094,21 +1208,34 @@ async fn rewrite_one_img(st: &AppState, tag: &str, q: u32, imode: ImageMode) -> 
     if w == 0 || h == 0 {
         return None;
     }
-    let url = derived_url(
-        st,
-        rel,
-        w.min(DERIVED_MAX_DIM),
-        h.min(DERIVED_MAX_DIM),
-        "fit",
-        "center",
-        "webp",
-        q,
-    );
+    let dims = content_srcset_dims(w, h);
+    let &(max_w, max_h) = dims.last()?;
+    let url = derived_url(st, rel, max_w, max_h, "fit", "center", "webp", q);
     let escaped = url.replace('&', "&amp;");
-    let mut out = String::with_capacity(tag.len() + escaped.len());
+    let mut out = String::with_capacity(tag.len() + escaped.len() + 256);
     out.push_str(&tag[..vs]);
     out.push_str(&escaped);
     out.push_str(&tag[ve..]);
+    if responsive && dims.len() > 1 && attr_span(tag, "srcset").is_none() && attr_span(tag, "sizes").is_none() {
+        let mut srcset = String::new();
+        for (idx, &(cw, ch)) in dims.iter().enumerate() {
+            if idx > 0 {
+                srcset.push_str(", ");
+            }
+            let u = derived_url(st, rel, cw, ch, "fit", "center", "webp", q);
+            srcset.push_str(&u.replace('&', "&amp;"));
+            srcset.push_str(&format!(" {cw}w"));
+        }
+        if let Some(pos) = out.rfind('>') {
+            let before = &out[..pos];
+            let trimmed = before.trim_end();
+            let insert_at = if trimmed.ends_with('/') { trimmed.len() - 1 } else { pos };
+            out.insert_str(
+                insert_at,
+                &format!(" srcset=\"{srcset}\" sizes=\"{CONTENT_IMG_SIZES}\""),
+            );
+        }
+    }
     Some(out)
 }
 
@@ -1169,6 +1296,10 @@ mod tests {
         // 且换密钥签名必变（密钥真正在起作用）。
         let old_style = sha256_hex(b"sec|2026/a.png|640|480|fill|top|webp|80")[..16].to_string();
         assert_ne!(a, old_style, "应已切换为 HMAC 口径");
+        // 旧代际（derived| 无 v2）的 HMAC 签名与新签名不同（编码器换 libwebp 后强制换缓存键）。
+        let v1_raw = "derived|2026/a.png|640|480|fill|top|webp|80|ml=0";
+        let v1_sig = hmac_sha256_hex(b"sec", v1_raw.as_bytes())[..16].to_string();
+        assert_ne!(a, v1_sig, "编码器代际 v2 应换签名");
         assert_ne!(a, derived_sig("other-secret", "2026/a.png", 640, 480, "fill", "top", "webp", 80, 0));
         assert_eq!(derived_ext_mime("jpg"), ("jpg", "image/jpeg"));
         assert_eq!(derived_ext_mime("png"), ("png", "image/png"));
@@ -1320,6 +1451,51 @@ mod tests {
         assert!(lo.len() < hi.len(), "低质量应更小：lo={} hi={}", lo.len(), hi.len());
         let dec = image::load_from_memory(&hi).unwrap();
         assert_eq!((dec.width(), dec.height()), (64, 64));
+    }
+
+    #[test]
+    fn webp_lossless_encoder_emits_vp8l_and_decodes() {
+        let mut img = image::RgbaImage::new(32, 24);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([(x * 7) as u8, (y * 9) as u8, ((x ^ y) * 3) as u8, 180]);
+        }
+        let dimg = image::DynamicImage::ImageRgba8(img);
+        let out = encode_webp_lossless(&dimg).unwrap();
+        assert!(out.starts_with(b"RIFF") && &out[8..12] == b"WEBP");
+        assert!(out.windows(4).any(|w| w == b"VP8L"), "应为无损 VP8L 块");
+        let dec = image::load_from_memory(&out).unwrap();
+        assert_eq!((dec.width(), dec.height()), (32, 24));
+        assert!(dec.color().has_alpha());
+    }
+
+    #[test]
+    fn content_srcset_dims_cap_and_include_original() {
+        assert_eq!(content_srcset_dims(400, 200), vec![(400, 200)]);
+        assert_eq!(
+            content_srcset_dims(1600, 900),
+            vec![(480, 270), (768, 432), (1024, 576), (1280, 720), (1600, 900)]
+        );
+        assert_eq!(
+            content_srcset_dims(5000, 2500),
+            vec![
+                (480, 240),
+                (768, 384),
+                (1024, 512),
+                (1280, 640),
+                (1600, 800),
+                (2048, 1024),
+                (4096, 2048)
+            ]
+        );
+    }
+
+    #[test]
+    fn strip_lazy_fetchpriority_only_on_lazy_img() {
+        let h = r#"<img src="/a" loading="lazy" decoding="async" fetchpriority="high"><img src="/b" loading="eager" fetchpriority="high"><link rel="preload" fetchpriority="high">"#;
+        assert_eq!(
+            strip_lazy_fetchpriority(h),
+            r#"<img src="/a" loading="lazy" decoding="async"><img src="/b" loading="eager" fetchpriority="high"><link rel="preload" fetchpriority="high">"#
+        );
     }
 
     #[test]

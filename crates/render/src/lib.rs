@@ -2,7 +2,7 @@
 //!
 //! 管线：pulldown-cmark（tables/footnotes/strikethrough/tasklists/heading attributes）
 //! → 标题锚点 id + TOC(h2/h3) → syntect 高亮（InspiredGitHub，按 sha256(代码+语言+主题)
-//! 缓存上限 1000）→ 图片后处理（lazy/decoding、首图 fetchpriority=high）
+//! 缓存上限 1000）→ 图片后处理（lazy/decoding、站内媒体图补 width/height 防 CLS）
 //! → ammonia 白名单。渲染只在写路径发生。
 
 #![allow(clippy::type_complexity)]
@@ -370,11 +370,9 @@ fn has_attr(tag: &str, name: &str) -> bool {
 
 pub(crate) fn img_with_attrs_with<'a>(
     tag: &'a str,
-    img_index: &mut usize,
+    _img_index: &mut usize,
     media_size: Option<&dyn Fn(&str) -> Option<(i64, i64)>>,
 ) -> String {
-    let first = *img_index == 0;
-    *img_index += 1;
     // 图片宽高预留（宽高比盒子 + 等比占位）：站内媒体图若缺宽高，
     // 按 src 查媒体库尺寸补上 width/height，浏览器据此算 aspect-ratio，
     // 图片到达前就预留高度，避免 Layout Shift（CLS）。外链图保持原样。
@@ -402,9 +400,6 @@ pub(crate) fn img_with_attrs_with<'a>(
             let mut out = String::with_capacity(tag.len() + 96);
             out.push_str(head.trim_end());
             out.push_str(&format!(" width=\"{w}\" height=\"{h}\" loading=\"lazy\" decoding=\"async\""));
-            if first {
-                out.push_str(" fetchpriority=\"high\"");
-            }
             out.push(' ');
             out.push_str(tail);
             return out;
@@ -419,10 +414,8 @@ pub(crate) fn img_with_attrs_with<'a>(
     };
     let mut out = String::with_capacity(tag.len() + 64);
     out.push_str(head.trim_end());
+    // 正文图一律 lazy：lazy 图不能再带 fetchpriority=high（两者语义冲突，且封面/首屏已由 preload 负责）。
     out.push_str(" loading=\"lazy\" decoding=\"async\"");
-    if first {
-        out.push_str(" fetchpriority=\"high\"");
-    }
     out.push(' ');
     out.push_str(tail);
     out
@@ -715,11 +708,9 @@ mod tests {
     }
 
     #[test]
-    fn image_gets_lazy_and_first_high_priority() {
+    fn image_gets_lazy_and_no_conflicting_fetchpriority() {
         let r = render_markdown("![a](/media/a.png)\n\n![b](/media/b.png)\n");
-        let first = r.html.find("fetchpriority=\"high\"").unwrap();
-        let second = r.html.rfind("fetchpriority=\"high\"").unwrap();
-        assert_eq!(first, second);
+        assert_eq!(r.html.matches("fetchpriority=\"high\"").count(), 0, "lazy 图不应带 fetchpriority=high");
         assert_eq!(r.html.matches("loading=\"lazy\"").count(), 2);
         assert_eq!(r.html.matches("decoding=\"async\"").count(), 2);
     }
