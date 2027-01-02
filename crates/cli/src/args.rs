@@ -52,6 +52,11 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         op: CacheCmd,
     },
+    /// 派生图片缓存管理（清理未被静态页引用的孤儿派生图）
+    Derived {
+        #[command(subcommand)]
+        op: DerivedCmd,
+    },
     /// 生成压测数据集（文章 + 评论）
     Seed(SeedArgs),
     /// 用户管理
@@ -198,6 +203,19 @@ pub(crate) enum CacheCmd {
     Rebuild {
         #[arg(long)]
         stats: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum DerivedCmd {
+    /// 清理未被当前静态页引用的派生图缓存（Hugo --gc 思路；派生图可按需重生，不影响原图/数据库）
+    Gc {
+        /// 只统计不删除
+        #[arg(long)]
+        dry_run: bool,
+        /// 未被引用但最近 N 天内修改过的文件也保留（默认 0 = 全部可删）
+        #[arg(long, default_value_t = 0)]
+        keep_days: u64,
     },
 }
 

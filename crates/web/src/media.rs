@@ -3,9 +3,11 @@
 //! 实现说明：用 `image` crate 替代 libvips；不产出 AVIF（未链接 ravif），
 //! 档位统一输出 WebP（微损压缩：有损编码，`media.webp_quality`，默认 80）或 JPEG。SVG 原样存储（不重编码）、不生成位图档位。
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::Cursor;
 use std::path::Path;
+use std::time::SystemTime;
 
 use anyhow::{anyhow, bail, Context, Result};
 use libwebp_sys::{
@@ -847,6 +849,123 @@ pub fn derived_dir(st: &AppState) -> std::path::PathBuf {
     st.data_dir.join("derived")
 }
 
+/// 派生缓存 GC 统计（`pagella derived gc`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DerivedGcStats {
+    /// 扫描的 `derived/` 文件总数
+    pub scanned: usize,
+    /// 被当前静态页引用的文件数（保留）
+    pub referenced: usize,
+    /// 未被引用但在 `--keep-days N` 窗口内的文件数（保留）
+    pub kept_recent: usize,
+    /// 已删除（或 dry-run 下可删除）的文件数
+    pub removed: usize,
+    /// 已删除（或可删除）的字节数
+    pub bytes_removed: u64,
+}
+
+fn collect_ref_sigs_bytes(bytes: &[u8], out: &mut HashSet<String>) {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                i += 1;
+            }
+            if i - start == 16 {
+                out.insert(String::from_utf8_lossy(&bytes[start..i]).to_ascii_lowercase());
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn collect_static_refs(dir: &Path, refs: &mut HashSet<String>, files: &mut usize) -> Result<()> {
+    for ent in fs::read_dir(dir)? {
+        let ent = ent?;
+        let ft = ent.file_type()?;
+        if ft.is_dir() {
+            collect_static_refs(&ent.path(), refs, files)?;
+        } else if ft.is_file() {
+            *files += 1;
+            let bytes = fs::read(ent.path())?;
+            collect_ref_sigs_bytes(&bytes, refs);
+        }
+    }
+    Ok(())
+}
+
+/// 清理派生图缓存中不再被任何静态页引用的孤儿文件（Hugo `--gc` 思路）：
+/// - 先扫描 `static_dir` 的所有文件，收集 16 位签名（派生 URL 的 `s=`）；
+/// - `derived_dir` 中文件名为 `<sig>.<ext>`，签名被引用则保留；
+/// - 未被引用但 mtime 在 `keep_days` 天内（`--keep-days N`）也保留；
+/// - 其余删除（`dry_run=true` 只统计不动盘）；`static_dir` 不存在或为空时拒绝执行，避免误清空。
+/// 派生图只是缓存：删错的 URL 下次访问会按媒体原图重新生成，不会影响原图与数据库。
+pub fn gc_derived(
+    static_dir: &Path,
+    derived_dir: &Path,
+    dry_run: bool,
+    keep_days: u64,
+) -> Result<DerivedGcStats> {
+    if !derived_dir.is_dir() {
+        return Ok(DerivedGcStats::default());
+    }
+    if !static_dir.is_dir() {
+        bail!("静态页目录不存在：{}（请先执行 pagella cache rebuild）", static_dir.display());
+    }
+    let mut refs: HashSet<String> = HashSet::new();
+    let mut static_files = 0usize;
+    collect_static_refs(static_dir, &mut refs, &mut static_files)?;
+    if static_files == 0 {
+        bail!("静态页目录为空：{}（拒绝清理派生缓存，请先重建静态页）", static_dir.display());
+    }
+    let mut stats = DerivedGcStats::default();
+    let keep_secs = keep_days.saturating_mul(86_400);
+    let now = SystemTime::now();
+    for ent in fs::read_dir(derived_dir)? {
+        let ent = ent?;
+        let p = ent.path();
+        if !p.is_file() {
+            continue;
+        }
+        stats.scanned += 1;
+        let fname = ent.file_name();
+        let fname_s = fname.to_string_lossy();
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !stem.is_empty() && refs.contains(&stem) {
+            stats.referenced += 1;
+            continue;
+        }
+        let is_tmp = fname_s.contains(".tmp-");
+        if !is_tmp && keep_secs > 0 {
+            if let Ok(md) = ent.metadata() {
+                if let Ok(mt) = md.modified() {
+                    let age_ok = now.duration_since(mt).map(|d| d.as_secs() < keep_secs).unwrap_or(true);
+                    if age_ok {
+                        stats.kept_recent += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let size = ent.metadata().map(|m| m.len()).unwrap_or(0);
+        if !dry_run {
+            if let Err(e) = fs::remove_file(&p) {
+                tracing::warn!("清理派生缓存失败 {}: {e}", p.display());
+                continue;
+            }
+        }
+        stats.removed += 1;
+        stats.bytes_removed += size;
+    }
+    Ok(stats)
+}
+
 /// 派生参数签名（防止任意尺寸刷盘）：`HMAC-SHA256(secret, "derived-v2|path|w|h|mode|anchor|fm|q|ml=<0|1>")` 前 16 位。
 /// `v2` 是编码器代际（WebP 改用 libwebp 后同参数产物体积约减半）；
 /// `ml` 是 WebP 编码模式（1=有损，0=无损；非 WebP 恒 0）。
@@ -1496,6 +1615,58 @@ mod tests {
             strip_lazy_fetchpriority(h),
             r#"<img src="/a" loading="lazy" decoding="async"><img src="/b" loading="eager" fetchpriority="high"><link rel="preload" fetchpriority="high">"#
         );
+    }
+
+    #[test]
+    fn gc_derived_removes_only_unreferenced_orphans() {
+        let base = std::env::temp_dir().join(format!("pagella-gc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let static_dir = base.join("static");
+        let derived = base.join("derived");
+        fs::create_dir_all(static_dir.join("sub")).unwrap();
+        fs::create_dir_all(&derived).unwrap();
+        let kept_sig = "0123456789abcdef";
+        let orphan = "fedcba9876543210";
+        fs::write(
+            static_dir.join("index.html"),
+            format!(r#"<img srcset="/media/derived/a.png?w=1&s={kept_sig} 1w">"#),
+        )
+        .unwrap();
+        fs::write(
+            static_dir.join("sub/p.html"),
+            format!(r#"<img src="/media/derived/a.png?w=2&amp;s={kept_sig}">"#),
+        )
+        .unwrap();
+        fs::write(derived.join(format!("{kept_sig}.webp")), b"12345").unwrap();
+        fs::write(derived.join(format!("{orphan}.webp")), b"123").unwrap();
+        fs::write(derived.join(".tmp-abc"), b"1").unwrap();
+
+        let dry = gc_derived(&static_dir, &derived, true, 0).unwrap();
+        assert_eq!(dry.scanned, 3);
+        assert_eq!(dry.referenced, 1);
+        assert_eq!(dry.removed, 2);
+        assert_eq!(dry.bytes_removed, 4);
+        assert!(derived.join(format!("{orphan}.webp")).exists());
+
+        // --keep-days 保留近期孤儿（tmp 文件不受保护，仍清掉）
+        let keep = gc_derived(&static_dir, &derived, false, 7).unwrap();
+        assert_eq!(keep.referenced, 1);
+        assert_eq!(keep.kept_recent, 1);
+        assert_eq!(keep.removed, 1);
+        assert!(derived.join(format!("{orphan}.webp")).exists());
+
+        let real = gc_derived(&static_dir, &derived, false, 0).unwrap();
+        assert_eq!(real.referenced, 1);
+        assert_eq!(real.removed, 1);
+        assert!(!derived.join(format!("{orphan}.webp")).exists());
+        assert!(derived.join(format!("{kept_sig}.webp")).exists());
+
+        // 静态页目录缺失/为空时拒绝清理
+        assert!(gc_derived(&base.join("nope"), &derived, true, 0).is_err());
+        let empty = base.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(gc_derived(&empty, &derived, true, 0).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

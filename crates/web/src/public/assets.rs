@@ -106,7 +106,7 @@ pub(crate) async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &He
     //                             （仅已启用且声明 assets 权限的插件可访问，否则 404）
     //   /assets/themes/<slug>/x → resources/themes/<slug>/x（默认主题与用户主题同在此目录）
     if let Some(name) = rel_raw.strip_prefix("admin/") {
-        return serve_admin_asset(name, headers).await;
+        return serve_admin_asset(name, headers, query).await;
     }
     let (rel, p) = if let Some(rest) = rel_raw.strip_prefix("plugins/") {
         let mut it = rest.splitn(2, '/');
@@ -186,14 +186,15 @@ pub(crate) async fn serve_share_file(st: &Arc<AppState>, rel: &str, headers: &He
     }
 }
 
-/// 内嵌后台静态资源（不读盘）：按名字 + 版本号进缓存，同样做 br/gzip 与 ETag。
-pub(crate) async fn serve_admin_asset(name: &str, headers: &HeaderMap) -> Response {
+/// 内嵌后台静态资源（不读盘）：按名字 + 内容指纹进缓存，同样做 br/gzip 与 ETag。
+pub(crate) async fn serve_admin_asset(name: &str, headers: &HeaderMap, query: &str) -> Response {
     let Some(bytes) = crate::builtin::admin_asset(name) else {
         return text_response(StatusCode::NOT_FOUND, "404");
     };
     let ae = headers.get(header::ACCEPT_ENCODING).and_then(|v| v.to_str().ok()).unwrap_or("");
     let enc = pick_encoding(ae);
-    let key = format!("admin/{name}|{}|{enc}", pagella_core::version::APP_VERSION);
+    let ver = crate::builtin::admin_asset_version(name).unwrap_or(pagella_core::version::APP_VERSION);
+    let key = format!("admin/{name}|{ver}|{enc}");
     let asset = share_cache()
         .try_get_with(key, async move {
             let mut enc_used: &'static str = "";
@@ -220,15 +221,20 @@ pub(crate) async fn serve_admin_asset(name: &str, headers: &HeaderMap) -> Respon
             Ok::<Arc<ShareAsset>, String>(Arc::new(ShareAsset { enc: enc_used, body: Bytes::from(body), etag }))
         })
         .await;
+    let versioned = query.split('&').any(|p| p.strip_prefix("v=") == Some(ver));
     match asset {
-        Ok(a) => asset_response(&a, name, headers, false),
+        Ok(a) => asset_response(&a, name, headers, versioned),
         Err(_) => text_response(StatusCode::NOT_FOUND, "404"),
     }
 }
 
 fn asset_response(asset: &ShareAsset, ext_path: &str, headers: &HeaderMap, versioned: bool) -> Response {
-    // 主题/插件资源带 A5 资源指纹（?v=<sha8>）时才可安全长缓存；未带指纹的裸 URL 仍走 1 小时回访。
-    let cache_ctl = if versioned && (ext_path.starts_with("themes/") || ext_path.starts_with("plugins/")) {
+    // 主题/插件/后台资源带内容指纹（?v=<sha8>）时才可安全长缓存；未带指纹的裸 URL 仍走 1 小时回访。
+    let cache_ctl = if versioned
+        && (ext_path.starts_with("themes/")
+            || ext_path.starts_with("plugins/")
+            || matches!(ext_path, "admin.css" | "admin.js"))
+    {
         "public, max-age=31536000, immutable"
     } else {
         "public, max-age=3600, stale-while-revalidate=604800"

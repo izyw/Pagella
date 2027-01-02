@@ -74,6 +74,29 @@ pub(crate) async fn cmd_cache(cfg: &Config, op: CacheCmd) -> Result<()> {
     }
 }
 
+pub(crate) async fn cmd_derived(cfg: &Config, op: DerivedCmd) -> Result<()> {
+    match op {
+        DerivedCmd::Gc { dry_run, keep_days } => {
+            let static_dir = std::path::PathBuf::from(&cfg.cache.static_dir);
+            let derived_dir = cfg.data_dir().join("derived");
+            let s = pagella_web::media::gc_derived(&static_dir, &derived_dir, dry_run, keep_days)?;
+            let kept = s.scanned.saturating_sub(s.removed);
+            if dry_run {
+                println!(
+                    "✓ [dry-run] 派生缓存清理演练：扫描 {} 个；保留 {} 个（引用 {} / {} 天内 {}）；可删除 {} 个（{} 字节）",
+                    s.scanned, kept, s.referenced, keep_days, s.kept_recent, s.removed, s.bytes_removed
+                );
+            } else {
+                println!(
+                    "✓ 派生缓存清理完成：扫描 {} 个；保留 {} 个（引用 {} / {} 天内 {}）；已删除 {} 个（{} 字节）",
+                    s.scanned, kept, s.referenced, keep_days, s.kept_recent, s.removed, s.bytes_removed
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn cmd_config(cfg: &Config, cfg_path: &Path, op: ConfigCmd) -> Result<()> {
     let ConfigCmd::Show { json } = op;
     let mut v = serde_json::to_value(cfg).context("配置序列化失败")?;

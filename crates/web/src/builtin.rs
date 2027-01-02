@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use pagella_core::util::sha256_hex;
@@ -27,6 +28,19 @@ pub fn admin_asset(name: &str) -> Option<&'static [u8]> {
         "admin.js" => Some(ADMIN_JS),
         _ => None,
     }
+}
+
+/// 后台内嵌资源的内容指纹（sha256 前 8 位）：URL `?v=<指纹>` 随内容变化，避免同版本热修时
+/// 浏览器继续命中旧缓存（与主题 `theme_asset` 的 `?v=<sha8>` 口径一致）。
+pub fn admin_asset_version(name: &str) -> Option<&'static str> {
+    static CSS: OnceLock<String> = OnceLock::new();
+    static JS: OnceLock<String> = OnceLock::new();
+    let v = match name {
+        "admin.css" => CSS.get_or_init(|| sha256_hex(ADMIN_CSS)[..8].to_string()),
+        "admin.js" => JS.get_or_init(|| sha256_hex(ADMIN_JS)[..8].to_string()),
+        _ => return None,
+    };
+    Some(v.as_str())
 }
 
 /// 释放内嵌的默认主题与内置插件到 `resources_dir`（幂等）。

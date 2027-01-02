@@ -87,7 +87,7 @@ Pagella 最在意的事只有一件：快。整套程序是用 Rust 写的，前
 
 **2、链接和搜索。** 文章链接既能设整站模板，也能给单篇单独指定，改过地址旧链接自动 301。站内搜索用 SQLite FTS5 的 trigram 分词，就是按连续三个字符切词，对中文友好。RSS、Atom 和 sitemap 自动输出。
 
-**3、评论和图片。** 评论要审核，可以嵌套回复。上传的图片自动生成五档缩略图，还能转 WebP——后台站点设置的「图片压缩档位」可选四档：**原图**（不压缩）、**无损**（WebP 无损）、**有损 Q90**、**有损 Q80**（微损压缩），设置页直接列出各档的压缩比与画质效果说明。原图档封面/正文直接使用上传原图；无损档把 PNG 压为无损 WebP（正文 JPEG/WebP 留原图避免变大）；Q90/Q80 会把缩略图和正文内图片自动改写为对应质量的 WebP 派生 URL；GIF 和 SVG 保留原文件，SVG 不生成缩略图。SVG 上传会先过安全检查，带脚本这类主动内容的直接拒绝。
+**3、评论和图片。** 评论要审核，可以嵌套回复。上传的图片自动生成五档缩略图，还能转 WebP（libwebp 编码）——后台站点设置的「图片压缩档位」可选四档：**原图**（不压缩）、**无损**（WebP 无损）、**有损 Q90**、**有损 Q80**（微损压缩），设置页直接列出各档的压缩比与画质效果说明。原图档封面/正文直接使用上传原图；无损档把 PNG 压为无损 WebP（正文 JPEG/WebP 留原图避免变大）；Q90/Q80 会把缩略图和正文内图片自动改写为对应质量的 WebP 派生 URL，正文图片还会按屏宽输出多档 `srcset` 自动选图；GIF 和 SVG 保留原文件，SVG 不生成缩略图。SVG 上传会先过安全检查，带脚本这类主动内容的直接拒绝。
 
 ### 后台、账号和接口
 
@@ -265,6 +265,7 @@ docker compose up -d app
 | `pagella health` | 请求 `/healthz` 探活 |
 | `pagella backup [--keep N]` | 用 `VACUUM INTO` 生成一致性备份；`--keep N` 只保留最近 N 份 `blog-*.db` 备份（`pre-migrate-*` / `pre-restore-*` 手工留底不动）；一键脚本的每日定时任务带 `--keep 14` |
 | `pagella cache rebuild \| flush` | 重建全部静态页并预热 / 只清空进程内缓存 |
+| `pagella derived gc [--dry-run] [--keep-days N]` | 清理未被当前静态页引用的派生图缓存（保留最近 N 天内的孤儿；派生图可按需重生，不影响原图/数据库） |
 | `pagella user add \| passwd \| list` | 维护管理员账号 |
 | `pagella theme list \| check \| activate` | 检查、列出和切换主题 |
 | `pagella plugin list \| enable \| disable \| install \| remove` | 插件的查看、启停、从 zip 安装与删除（内置插件不可删除） |

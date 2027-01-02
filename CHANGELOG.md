@@ -33,6 +33,12 @@
 - **修正 lazy/fetchpriority 冲突**：`crates/render/src/lib.rs` 不再给 `loading="lazy"` 的正文首图追加 `fetchpriority="high"`（封面/首屏 LCP 由主题 `preload` 负责）；宽度/高度防 CLS 与 `decoding="async"` 保持。
 - 测试：新增 libwebp 有损/无损（VP8/VP8L、可解码）与 `content_srcset_dims` 单元测试；e2e 新增 srcset/sizes 档位、768w 体积小于 1200w、lazy 图无 fetchpriority 等断言（本地 `PASS=604 FAIL=0`）。
 
+**图片管线优化（第二批）：后台资源内容指纹 + `pagella derived gc`**
+
+- **后台 `admin.css` / `admin.js` 改用内容指纹**：`builtin::admin_asset_version` 对内嵌资源取 sha256 前 8 位，后台布局（含登录页）URL 改为 `?v=<sha8>`（不再用 `APP_VERSION`）；`serve_admin_asset` 缓存键改用内容指纹，且 `v=` 与当前指纹一致时返回 `public, max-age=31536000, immutable`（不带 `v=` 的裸 URL 仍走 1 小时回访）。同版本热修后台 CSS/JS 不再被浏览器旧缓存挡住。
+- **`pagella derived gc` 清理孤儿派生缓存**：新增 `media::gc_derived` 与 CLI 子命令 `pagella derived gc [--dry-run] [--keep-days N]`：扫描静态页收集 16 位派生签名，保留被引用文件与最近 N 天内修改的孤儿（`.tmp-*` 不受保护），删除其余；`--dry-run` 只统计不动盘；静态页目录缺失或为空时拒绝清理（避免误删全部）。派生图只是缓存，删掉后下次访问会按原图重新生成。
+- 测试：`media::tests::gc_derived_removes_only_unreferenced_orphans`；e2e 新增后台 CSS 指纹 8 位 hex + immutable / 裸 URL 1h、`derived gc --dry-run` 不删、实际清理删孤儿且保留静态页引用的 768w 缓存等断言（本地 `PASS=617 FAIL=0`）。
+
 ## [0.9.28] - 2026-12-27
 
 **站点设置：图片压缩档位列出四档（原图 / 无损 / Q90 / Q80）并说明压缩比与效果**

@@ -92,6 +92,10 @@ fn main() {
                 let cfg = Config::load(&cfg_path)?;
                 cmd_cache(&cfg, op).await
             }
+            Cmd::Derived { op } => {
+                let cfg = Config::load(&cfg_path)?;
+                cmd_derived(&cfg, op).await
+            }
             Cmd::Seed(args) => {
                 let cfg = Config::load(&cfg_path)?;
                 cmd_seed(&cfg, args).await

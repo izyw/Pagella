@@ -306,13 +306,15 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
     if !a.plugin_menu.is_empty() {
         nav_all.push_str(&format!("<hr><p class=\"side-group\">扩展</p>{}", a.plugin_menu));
     }
+    let css_v = crate::builtin::admin_asset_version("admin.css").unwrap_or(APP_VERSION);
+    let js_v = crate::builtin::admin_asset_version("admin.js").unwrap_or(APP_VERSION);
     format!(
         concat!(
             "<!DOCTYPE html><html lang=\"zh-CN\" data-admin-skin=\"{skin}\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella 后台</title>",
-            "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css?v={ver}\">",
-            "<script src=\"/assets/admin/admin.js?v={ver}\" defer nonce=\"{n}\"></script>{phead}",
+            "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css?v={css_v}\">",
+            "<script src=\"/assets/admin/admin.js?v={js_v}\" defer nonce=\"{n}\"></script>{phead}",
             "</head><body class=\"admin\">",
             "<a class=\"skip\" href=\"#main\">跳到主内容</a>",
             "<aside class=\"side\">",
@@ -334,6 +336,8 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
         cg = esc(crumb_group),
         n = esc(&a.nonce),
         ver = esc(APP_VERSION),
+        css_v = esc(css_v),
+        js_v = esc(js_v),
         skin = ADMIN_SKIN_ID,
         new_post = new_post,
         toggle = THEME_TOGGLE,
@@ -347,13 +351,15 @@ pub(crate) fn layout(a: &Actx, title: &str, active: &str, body: &str) -> String 
 }
 
 pub(crate) fn auth_layout(nonce: &str, title: &str, body: &str) -> String {
+    let css_v = crate::builtin::admin_asset_version("admin.css").unwrap_or(APP_VERSION);
+    let js_v = crate::builtin::admin_asset_version("admin.js").unwrap_or(APP_VERSION);
     format!(
         concat!(
             "<!DOCTYPE html><html lang=\"zh-CN\" data-admin-skin=\"{skin}\"><head><meta charset=\"utf-8\">",
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">",
             "<meta name=\"robots\" content=\"noindex\"><title>{t} · Pagella</title>",
-            "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css?v={ver}\">",
-            "<script src=\"/assets/admin/admin.js?v={ver}\" defer nonce=\"{n}\"></script>",
+            "<link rel=\"stylesheet\" href=\"/assets/admin/admin.css?v={css_v}\">",
+            "<script src=\"/assets/admin/admin.js?v={js_v}\" defer nonce=\"{n}\"></script>",
             "</head><body class=\"admin auth\"><main class=\"auth-card\">",
             "<div class=\"auth-brand\"><span class=\"seal\" aria-hidden=\"true\">纸</span>",
             "<span class=\"brand-name\">Pagella</span><span class=\"brand-sub\">管理后台</span></div>",
@@ -361,7 +367,8 @@ pub(crate) fn auth_layout(nonce: &str, title: &str, body: &str) -> String {
         ),
         t = esc(title),
         n = esc(nonce),
-        ver = esc(APP_VERSION),
+        css_v = esc(css_v),
+        js_v = esc(js_v),
         skin = ADMIN_SKIN_ID,
         body = body,
     )

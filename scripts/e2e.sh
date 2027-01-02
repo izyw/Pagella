@@ -467,6 +467,16 @@ PY
   need "档位选项列出 Q80" "$OPTB" 'value="q80"'
   need "档位说明含压缩比与效果" "$OPTB" "约为无损档的 20~40%"
   need "档位说明含实测示例" "$OPTB" "Q80 约 18.5KB（−86%）"
+  CSS_URL=$(printf '%s' "$OPTB" | grep -o '/assets/admin/admin.css?v=[a-f0-9]*' | head -1)
+  need "后台 CSS URL 带内容指纹" "$CSS_URL" "admin.css?v="
+  CSS_HASH=${CSS_URL##*?v=}
+  if [[ "$CSS_HASH" =~ ^[0-9a-f]{8}$ ]]; then ok "后台 CSS 指纹为 8 位 hex（$CSS_HASH）"; else bad "后台 CSS 指纹格式异常：$CSS_HASH"; fi
+  C=$(api GET "$CSS_URL")
+  need "后台 CSS（指纹 URL）→ 200" "$C" "200"
+  need "后台 CSS 指纹 URL 长缓存 immutable" "$(hdr cache-control)" "immutable"
+  C=$(api GET "/assets/admin/admin.css")
+  need "后台 CSS 裸 URL → 200" "$C" "200"
+  need "后台 CSS 裸 URL 仍短缓存" "$(hdr cache-control)" "max-age=3600"
 
   C=$(api POST /admin/plugins/comment-guard/toggle -b "$JAR" --data-urlencode "csrf_token=$TOK")
   need "启用内置 comment-guard → 303" "$C" "303"
@@ -1189,6 +1199,24 @@ PY
   C=$(api GET "$DURL_WIDE"); need "1200w 派生 URL → 200" "$C" "200"
   SZ1200=$(wc -c < "$TMP/body")
   if [ "$SZ768" -gt 0 ] && [ "$SZ768" -lt "$SZ1200" ]; then ok "768w 体积小于 1200w（$SZ768 B < $SZ1200 B）"; else bad "srcset 档位体积异常：768w=$SZ768 1200w=$SZ1200"; fi
+  # derived gc：保留静态页引用的 768w 缓存，删除孤儿与 tmp（先等静态页落盘，避免异步写盘竞态）
+  SPAGE="$TMP/data/static/img-srcset-probe/index.html"
+  for _ in $(seq 1 40); do
+    if [ -f "$SPAGE" ] && grep -q 'srcset=' "$SPAGE"; then break; fi
+    sleep 0.25
+  done
+  if [ -f "$SPAGE" ] && grep -q 'srcset=' "$SPAGE"; then ok "响应式正文图静态页已落盘（含 srcset）"; else bad "响应式正文图静态页未落盘或缺 srcset：$SPAGE"; fi
+  SIG768=$(printf '%s' "$DURL_768" | sed -n 's/.*[?&]s=\([a-f0-9]*\).*/\1/p')
+  SFILE="$TMP/data/derived/$SIG768.webp"
+  if [ -n "$SIG768" ] && [ -f "$SFILE" ]; then ok "768w 派生缓存落盘（$SIG768.webp）"; else bad "768w 派生缓存未落盘：$SFILE"; fi
+  printf 'orphan-derived-gc' > "$TMP/data/derived/0123456789abcdef.webp"
+  OUT=$("$BIN" --config "$TMP/config.toml" derived gc --dry-run 2>&1)
+  need "derived gc --dry-run 输出演练统计" "$OUT" "派生缓存清理演练"
+  if [ -f "$TMP/data/derived/0123456789abcdef.webp" ]; then ok "derived gc --dry-run 不删除文件"; else bad "derived gc --dry-run 误删文件"; fi
+  OUT=$("$BIN" --config "$TMP/config.toml" derived gc 2>&1)
+  need "derived gc 实际清理输出" "$OUT" "派生缓存清理完成"
+  if [ ! -f "$TMP/data/derived/0123456789abcdef.webp" ]; then ok "derived gc 删除孤儿文件"; else bad "derived gc 未删除孤儿文件"; fi
+  if [ -f "$SFILE" ]; then ok "derived gc 保留静态页引用的 768w 缓存"; else bad "derived gc 误删静态页引用的 768w 缓存"; fi
   # 原图档：不派生、不生成上传档位，正文恢复原图 URL；并把旧开关同步为 0
   C=$(api PUT /api/v1/options -H "Authorization: Bearer $TOKEN_API" -H "Content-Type: application/json" --data-binary '{"media_image_mode":"original"}')
   need "API 切到原图档 → 200" "$C" "200"
