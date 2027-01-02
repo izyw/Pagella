@@ -901,6 +901,7 @@ fn collect_static_refs(dir: &Path, refs: &mut HashSet<String>, files: &mut usize
 /// - `derived_dir` 中文件名为 `<sig>.<ext>`，签名被引用则保留；
 /// - 未被引用但 mtime 在 `keep_days` 天内（`--keep-days N`）也保留；
 /// - 其余删除（`dry_run=true` 只统计不动盘）；`static_dir` 不存在或为空时拒绝执行，避免误清空。
+///
 /// 派生图只是缓存：删错的 URL 下次访问会按媒体原图重新生成，不会影响原图与数据库。
 pub fn gc_derived(
     static_dir: &Path,
