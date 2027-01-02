@@ -1156,7 +1156,7 @@ const CONTENT_SRCSET_WIDTHS: &[u32] = &[480, 768, 1024, 1280, 1600, 2048];
 pub const CONTENT_IMG_SIZES: &str = "(max-width: 533px) calc(100vw - 32px), (max-width: 765px) 94vw, (max-width: 1047px) calc(100vw - 48px), (max-width: 1119px) calc(100vw - 384px), 736px";
 
 fn content_srcset_dims(w: u32, h: u32) -> Vec<(u32, u32)> {
-    let max_w = w.min(DERIVED_MAX_DIM).max(1);
+    let max_w = w.clamp(1, DERIVED_MAX_DIM);
     let scale_h = |cw: u32| -> u32 {
         let ch = ((u64::from(h) * u64::from(cw) + u64::from(w.max(1)) / 2) / u64::from(w.max(1))).max(1);
         (ch.min(u64::from(DERIVED_MAX_DIM)) as u32).max(1)
